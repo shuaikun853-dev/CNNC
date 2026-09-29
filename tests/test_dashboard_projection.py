@@ -1,4 +1,5 @@
 # tests/test_dashboard_projection.py
+import pytest
 from app.services.dashboard_projection import compute_overall_status
 
 
@@ -177,6 +178,44 @@ def test_project_remote_jobs_recovers_and_subtasks(tmp_path):
     assert j["state_cn"] == "执行中 · 自动恢复中" and j["recovering"] is True
     assert j["subtasks"] == {"finished": 45, "total": 120}
     assert j["crawl_total"] == 2 and j["crawl_success"] == 1
+
+
+@pytest.mark.parametrize("old_state", ["MANUAL_REQUIRED", "SUBMIT_UNKNOWN"])
+def test_local_success_projects_resolved_main_state_without_erasing_remote_history(tmp_path, old_state):
+    db = _make_db(tmp_path)
+    con = sqlite3.connect(db)
+    con.execute("UPDATE remote_jobs SET state=?, error_text='remote exact result missing' WHERE id=12", (old_state,))
+    con.execute("UPDATE crawl_work SET state='SUCCESS', result_json=? WHERE id=1", (
+        json.dumps({"page_price_value": "9.00", "page_price_status": "OK", "page_price_source": "本地兜底:nbdeli"}),
+    ))
+    con.execute("UPDATE crawl_work SET state='SUCCESS', result_json=? WHERE id=2", (
+        json.dumps({"page_price_value": "8.00", "page_price_status": "OK", "page_price_source": "招商局"}),
+    ))
+    con.commit(); con.close()
+    job = project_remote_jobs(db, "2026-08-26")[0]
+    assert job["state"] == old_state
+    assert job["state_cn"] == "本地兜底已完成"
+    assert job["local_resolution"]["mall_keys"] == ["京东商城"]
+    assert job["error_text"] == "remote exact result missing"
+
+
+def test_unsupported_terminal_url_projects_script_missing_not_manual(tmp_path):
+    db = _make_db(tmp_path)
+    con = sqlite3.connect(db)
+    error = "exact SQL result identity matched 0 of 1 candidate rows"
+    con.execute("UPDATE remote_jobs SET state='MANUAL_REQUIRED', mall_key='unsupported' WHERE id=12")
+    con.execute("DELETE FROM crawl_work WHERE id=2")
+    con.execute(
+        "UPDATE crawl_work SET state='MANUAL_REQUIRED', mall_key='unsupported', "
+        "exact_url='https://unsupported.example/item/1', error_text=? WHERE id=1", (error,),
+    )
+    con.commit(); con.close()
+    job = project_remote_jobs(db, "2026-08-26")[0]
+    assert job["state_cn"] == "缺少本地爬虫支持"
+    assert job["script_missing"] == [{
+        "mall_key": "unsupported", "host": "unsupported.example", "url_count": 1,
+        "next_action": "开发并验证生产可用的本地爬虫 adapter",
+    }]
 
 
 def test_project_remote_jobs_exposes_sanitized_submit_diagnostic(tmp_path):

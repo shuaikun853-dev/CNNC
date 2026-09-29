@@ -392,6 +392,7 @@ def run_redispatch(
     deadline_seconds=30.0,
     selected_backend="legacy",
     batch_facade=None,
+    prefer_local_handoff=False,
 ):
     summary = summary if summary is not None else _new_summary()
     summary["business_date"] = business_date
@@ -410,6 +411,7 @@ def run_redispatch(
             monotonic_value=time.monotonic,
             max_jobs_per_pass=max_jobs_per_pass,
             summary=summary,
+            prefer_local_handoff=prefer_local_handoff,
         )
     return summary
 
@@ -694,6 +696,22 @@ def test_redispatch_creates_new_job_and_records_linkage(tmp_path):
     )
     assert [row["remote_job_id"] for row in crawls] == [dead_job, int(new_job["id"])]
     assert all(str(row["sku_id"]).startswith("zhpq-") for row in crawls)
+
+
+def test_production_redispatch_defers_supported_dead_url_to_local_handoff(tmp_path):
+    runtime_root = tmp_path / "runtime"
+    paths = make_state_db(runtime_root, TODAY)
+    prewarm = CustomerPrewarmStore(runtime_root / "customer_prewarm.sqlite3")
+    url = "https://www.qx.com/1005056013.html"
+    _, dead_job = seed_manual_job(runtime_root, TODAY, _CountingAdapter(), mapping=COMIX, url=url)
+    candidate_id = seed_remote_candidate(prewarm, url, dead_job)
+    adapter = _CountingAdapter()
+    summary = run_redispatch(
+        runtime_root, paths, prewarm, adapter, prefer_local_handoff=True,
+    )
+    assert summary["redispatched_urls"] == 0
+    assert adapter.submit_calls == 0
+    assert prewarm.candidate_by_id(candidate_id)["remote_job_id"] == dead_job
 
 
 def test_redispatch_new_supported_request_uses_batch_without_mutating_dead_job(tmp_path):

@@ -427,7 +427,10 @@ def test_case1_cache_recheck_hit_makes_zero_remote_calls(tmp_path):
     cache = SharedCrawlCache(runtime_root / "shared_crawl_cache.sqlite3")
     url = "https://qx.com/product-1.html"
     candidate_id = make_candidate(prewarm, url)
-    cache.record_success(mall="comix", submitted_url=url, source="daily-internet", price="1.1")
+    cache.record_success(
+        mall="comix", submitted_url=url, source="daily-internet", price="1.1",
+        real_sku_id="1001", sku_status="CONFIRMED", title="完整缓存商品",
+    )
     adapter = _CountingAdapter()
 
     summary = run_pass(runtime_root, prewarm, cache, adapter=adapter)
@@ -453,7 +456,10 @@ def test_absorb_phase_flips_remote_dispatched_to_cache_hit(tmp_path):
     prewarm.record_candidate_result(
         candidate_id, cache_status=CACHE_STATUS_REMOTE_DISPATCHED, remote_job_id=55
     )
-    cache.record_success(mall="comix", submitted_url=url, source="daily-internet", price="2.2")
+    cache.record_success(
+        mall="comix", submitted_url=url, source="daily-internet", price="2.2",
+        real_sku_id="1002", sku_status="CONFIRMED", title="完整缓存商品",
+    )
     adapter = _CountingAdapter()
 
     summary = run_pass(runtime_root, prewarm, cache, adapter=adapter)
@@ -873,8 +879,8 @@ def test_batch_submit_unknown_not_found_reaches_dead_threshold_without_repost(tm
     assert job["recovery_attempts"] == RECONCILE_DEAD_THRESHOLD - 1
     assert calls == {"submit": 1, "harvest": RECONCILE_DEAD_THRESHOLD - 1}
 
-    # The threshold pass may create exactly one replacement through the
-    # existing redispatch owner; it is not a repeat POST of the unknown intent.
+    # Supported URLs hand off to the separately scheduled local runner at the
+    # dead threshold; the remote dispatcher must not create another task.
     run_pass(
         runtime_root,
         prewarm,
@@ -885,8 +891,8 @@ def test_batch_submit_unknown_not_found_reaches_dead_threshold_without_repost(tm
     )
     jobs = _state_rows(paths.state_path, "SELECT * FROM remote_jobs ORDER BY id")
     assert jobs[0]["recovery_attempts"] == RECONCILE_DEAD_THRESHOLD
-    assert len(jobs) == 2
-    assert calls == {"submit": 2, "harvest": RECONCILE_DEAD_THRESHOLD}
+    assert len(jobs) == 1
+    assert calls == {"submit": 1, "harvest": RECONCILE_DEAD_THRESHOLD}
 
 
 def test_batch_priority_callback_failure_records_retry_diagnostic(tmp_path):
@@ -1265,6 +1271,9 @@ def test_case12_alias_evidence_absorbs_original_lookup_url(tmp_path):
         submitted_url=lookup,
         original_url=original,
         returned_url=lookup + "?from=crawl",
+        real_sku_id="900",
+        sku_status="CONFIRMED",
+        title="别名完整商品",
         source="daily-internet",
         price="3.3",
     )
@@ -1306,7 +1315,10 @@ def test_case15_terminal_success_waits_for_cache_sync_then_absorbs(tmp_path):
     assert len(_crawl_rows(paths.state_path)) == 1  # 绝不重建
 
     # 模拟 Phase A 缓存同步落地。
-    cache.record_success(mall="comix", submitted_url=url, source="zhaoshang-history", price="9.9")
+    cache.record_success(
+        mall="comix", submitted_url=url, source="zhaoshang-history", price="9.9",
+        real_sku_id="15", sku_status="CONFIRMED", title="终态同步完整商品",
+    )
 
     second = run_pass(runtime_root, prewarm, cache, adapter=adapter)
     assert second["absorbed"] == 1
@@ -1676,3 +1688,44 @@ def test_remote_dispatched_priority_pending_job_confirmed_without_resubmit(tmp_p
     assert job["remote_identity"] == "comix|remote-rd|number-rd"
     crawl = _crawl_rows(paths.state_path)[0]
     assert crawl["state"] == "SUBMITTED"
+
+
+def test_dispatch_recheck_rejects_incomplete_positive_cache(tmp_path):
+    runtime_root = tmp_path / "runtime"
+    make_state_db(runtime_root, BUSINESS_DATE)
+    prewarm = CustomerPrewarmStore(runtime_root / "customer_prewarm.sqlite3")
+    cache = SharedCrawlCache(runtime_root / "shared_crawl_cache.sqlite3")
+    url = "https://qx.com/product-incomplete.html"
+    candidate_id = make_candidate(prewarm, url)
+    cache.record_success(
+        mall="comix", submitted_url=url, source="daily-internet", price="1.1",
+        real_sku_id="1003", sku_status="CONFIRMED", title=None,
+    )
+    adapter = _CountingAdapter()
+
+    summary = run_pass(runtime_root, prewarm, cache, adapter=adapter)
+
+    assert summary["cache_hit_after_recheck"] == 0
+    assert candidate_by_id(prewarm, candidate_id)["cache_status"] != CACHE_STATUS_CACHE_HIT
+
+
+def test_dispatch_absorb_rejects_incomplete_positive_cache(tmp_path):
+    runtime_root = tmp_path / "runtime"
+    make_state_db(runtime_root, BUSINESS_DATE)
+    prewarm = CustomerPrewarmStore(runtime_root / "customer_prewarm.sqlite3")
+    cache = SharedCrawlCache(runtime_root / "shared_crawl_cache.sqlite3")
+    url = "https://qx.com/product-incomplete-absorb.html"
+    candidate_id = make_candidate(prewarm, url)
+    prewarm.record_candidate_result(
+        candidate_id, cache_status=CACHE_STATUS_REMOTE_DISPATCHED, remote_job_id=55
+    )
+    cache.record_success(
+        mall="comix", submitted_url=url, source="daily-internet", price="2.2",
+        real_sku_id="1004", sku_status="CONFIRMED", title=None,
+    )
+    adapter = _CountingAdapter()
+
+    summary = run_pass(runtime_root, prewarm, cache, adapter=adapter)
+
+    assert summary["absorbed"] == 0
+    assert candidate_by_id(prewarm, candidate_id)["cache_status"] == CACHE_STATUS_REMOTE_DISPATCHED

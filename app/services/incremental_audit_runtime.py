@@ -2847,6 +2847,7 @@ def build_default_dependencies(
             run_dir=paths.run_dir,
             tick_id=tick_id,
             timeout_seconds=timeout_seconds,
+            runtime_root=paths.run_dir.parent.parent,
         )
     if enable_zhaoshang:
         if paths is None or business_date is None:

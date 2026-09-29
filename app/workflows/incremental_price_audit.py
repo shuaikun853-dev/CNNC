@@ -617,6 +617,18 @@ def _harvest_batch(
         state = str(evidence.get("state", "RUNNING"))
         remote_identity = str(evidence.get("remote_identity") or store.get_remote_job(job_id).get("remote_identity") or "")
         if not remote_identity:
+            if (
+                str(job.get("state")) == "SUBMIT_UNKNOWN"
+                and int(job.get("post_attempted") or 0) == 1
+                and str(evidence.get("reconcile_status") or "") == "NOT_FOUND"
+                and not str(evidence.get("reconcile_diagnostic") or "").strip()
+                and not evidence.get("manual_error")
+                and not evidence.get("retryable_error")
+            ):
+                store.bump_remote_job_recovery_attempt(
+                    token, job_id,
+                    diagnostic="exact remote task not found",
+                )
             max_attempts, max_elapsed_seconds, phase = claim_limits[job_id]
             store.record_harvest(token, job_id, elapsed_seconds=evidence_elapsed, max_attempts=max_attempts, max_elapsed_seconds=max_elapsed_seconds, phase=phase)
             continue
@@ -1358,11 +1370,14 @@ def _final_remote_check_for_local_fallback(
     deps: TickDependencies,
     budget: TickBudget,
     candidates: Sequence[Mapping[str, Any]],
-) -> set[int]:
+    *,
+    typed: bool = False,
+) -> set[int] | dict[int, str]:
     """Perform one final read-only remote query and persist exact prices only."""
     if deps.harvest is None or not candidates:
-        return set()
+        return {} if typed else set()
     candidate_ids = {int(candidate["id"]) for candidate in candidates}
+    outcomes = {crawl_id: "REMOTE_CHECK_FAILED" for crawl_id in candidate_ids}
     job_ids = sorted({
         int(candidate["remote_job_id"])
         for candidate in candidates
@@ -1376,11 +1391,59 @@ def _final_remote_check_for_local_fallback(
         ):
             jobs.append({**job, "crawl_work": store.crawl_work_for_job(job_id)})
     if not jobs:
-        return set()
+        return outcomes if typed else set()
+    # Priority-pending harvest can perform a controlled write. A final safety
+    # check must never use that path to decide whether a local child may run.
+    if typed:
+        jobs = [job for job in jobs if str(job.get("state")) != "PRIORITY_PENDING"]
+        if not jobs:
+            return outcomes
     result = deps.harvest(jobs, budget.callback_timeout(30.0)) or {}
     for job in jobs:
         job_id = int(job["id"])
         evidence = result.get(job_id) if job_id in result else result.get(str(job_id))
+        job_candidates = [candidate for candidate in candidates if int(candidate["remote_job_id"]) == job_id]
+        if typed and isinstance(evidence, Mapping):
+            if evidence.get("manual_error"):
+                error = str(evidence["manual_error"]).lower()
+                if "exact sql result identity matched 0 of" in error:
+                    for candidate in job_candidates:
+                        if str(candidate.get("state")) == "MANUAL_REQUIRED" and "exact sql result identity matched 0 of" in str(candidate.get("error_text") or "").lower():
+                            outcomes[int(candidate["id"])] = "SAFE_FOR_LOCAL"
+            elif str(evidence.get("reconcile_status") or "") == "NOT_FOUND":
+                from app.services.submit_reconcile_policy import submit_absence_ready
+
+                for candidate in job_candidates:
+                    outcomes[int(candidate["id"])] = (
+                        "SAFE_FOR_LOCAL" if submit_absence_ready(candidate)
+                        and not str(evidence.get("reconcile_diagnostic") or "").strip()
+                        else "SUBMIT_IDENTITY_UNCERTAIN"
+                    )
+            elif (
+                str(evidence.get("state") or "") == "TERMINAL_FAILED"
+                and not evidence.get("retryable_error")
+            ):
+                crawl_results = evidence.get("crawl_results")
+                if isinstance(crawl_results, Mapping):
+                    for candidate in job_candidates:
+                        exact = crawl_results.get(int(candidate["id"]))
+                        if exact is None:
+                            exact = crawl_results.get(str(candidate["id"]))
+                        if isinstance(exact, Mapping) and (exact.get("terminal") or exact.get("no_result")):
+                            outcomes[int(candidate["id"])] = "SAFE_FOR_LOCAL"
+            elif _is_successful_remote_price_check(evidence):
+                for candidate in job_candidates:
+                    outcomes[int(candidate["id"])] = "SAFE_FOR_LOCAL"
+                if str(evidence.get("state")) in {"RUNNING", "EXPORTED"}:
+                    for candidate in job_candidates:
+                        if str(candidate.get("eligible_reason")) == "TERMINAL_REMOTE_FAILURE":
+                            outcomes[int(candidate["id"])] = "REMOTE_STILL_ACTIVE"
+                crawl_results = evidence.get("crawl_results")
+                if isinstance(crawl_results, Mapping):
+                    for raw_id, crawl_result in crawl_results.items():
+                        crawl_id = int(raw_id)
+                        if crawl_id in outcomes and isinstance(crawl_result, Mapping) and (crawl_result.get("no_result") or crawl_result.get("terminal")):
+                            outcomes[crawl_id] = "SAFE_FOR_LOCAL"
         if not _is_successful_remote_price_check(evidence):
             continue
         crawl_results = evidence.get("crawl_results")
@@ -1396,13 +1459,19 @@ def _final_remote_check_for_local_fallback(
                 continue
             try:
                 store.complete_crawl_work(token, crawl_id, crawl_result)
+                if typed:
+                    outcomes[crawl_id] = "REMOTE_RESULT_WON"
             except RemoteIntentConflict:
                 try:
                     store.complete_terminal_crawl_from_final_remote_check(
                         token, crawl_id, job_id, crawl_result
                     )
+                    if typed:
+                        outcomes[crawl_id] = "REMOTE_RESULT_WON"
                 except (RemoteIntentConflict, ValueError):
                     continue
+    if typed:
+        return outcomes
     return {
         int(job["id"])
         for job in jobs
@@ -1608,7 +1677,8 @@ def run_harvest_only(
     :func:`_harvest` sweep over the durable eligible set, so a finished remote
     job is exported and ingested without waiting for the next hourly tick.
     Discovery, staging, planning, submission and finalization do not exist on
-    this path, and a day with no eligible remote job is a pure local no-op.
+    this path. Proven terminal failures may use the already-authorized local
+    fallback, but this path never creates a new remote job or finalizes.
     """
     counters = _empty_counters()
     trace: list[str] = []
@@ -1655,7 +1725,7 @@ def run_harvest_only(
             token
         )
         eligible = store.list_remote_jobs(token, states=_HARVESTABLE_REMOTE_STATES)
-        if not eligible:
+        if not eligible and deps.local_fallback is None:
             trace.append("noop:nothing_eligible")
             backlog = _backlog(store, token)
             return TickSummary(
@@ -1671,8 +1741,27 @@ def run_harvest_only(
             config.heavy_work_reserve_seconds,
             deps.monotonic,
         )
-        trace.append("harvest")
-        _harvest(store, token, deps, budget, counters, config)
+        if eligible:
+            trace.append("harvest")
+            _harvest(store, token, deps, budget, counters, config)
+        if deps.local_fallback is not None and deps.harvest is not None and budget.can_start_heavy():
+            trace.append("local_fallback")
+            fallback_now = deps.wall_clock()
+            fallback_tick_id = fallback_now.astimezone(UTC).isoformat(timespec="seconds")
+            local_metrics = run_incremental_local_fallback(
+                store, token, now=fallback_now, tick_id=fallback_tick_id,
+                final_remote_check=lambda candidates: _final_remote_check_for_local_fallback(
+                    store, token, deps, budget, candidates, typed=True,
+                ),
+                execute=lambda claims: _execute_local_fallback_with_budget(
+                    deps, budget, claims, fallback_tick_id,
+                ),
+                execution_budget_seconds=lambda: max(0.0, budget.remaining() - budget.reserve_seconds),
+            )
+            counters["local_fallback_pending"] = int(local_metrics["pending"])
+            counters["local_fallback_running"] = int(local_metrics["running"])
+            counters["local_fallback_success"] = int(local_metrics["success"])
+            counters["local_fallback_failed"] = int(local_metrics["failed"])
         trace.append("checkpoint")
         backlog = _backlog(store, token)
         if backlog["remote_manual"]:
@@ -1945,7 +2034,7 @@ def run_incremental_tick(
                 now=fallback_now,
                 tick_id=fallback_tick_id,
                 final_remote_check=lambda candidates: _final_remote_check_for_local_fallback(
-                    store, token, deps, budget, candidates
+                    store, token, deps, budget, candidates, typed=True
                 ),
                 execute=lambda claims: _execute_local_fallback_with_budget(
                     deps, budget, claims, fallback_tick_id

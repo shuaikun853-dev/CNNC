@@ -38,6 +38,7 @@ EXPECTED_TABLES = {
     "prewarm_document_evidence",
     "prewarm_remote_job_links",
     "prewarm_lifecycle_cursors",
+    "prewarm_local_jobs",
 }
 
 
@@ -83,6 +84,32 @@ def test_init_idempotent_table_names_stable(tmp_path):
     second = CustomerPrewarmStore(db)
     assert second.table_names() == EXPECTED_TABLES
     assert [r["document_id"] for r in second.pending_documents(10)] == ["D1"]
+
+
+def test_local_job_claim_columns_migrate_additively(tmp_path):
+    db = tmp_path / "legacy-prewarm.sqlite3"
+    with sqlite3.connect(db) as connection:
+        connection.execute(
+            """CREATE TABLE prewarm_local_jobs (
+                id INTEGER PRIMARY KEY, mall_key TEXT NOT NULL, lookup_url TEXT NOT NULL,
+                state TEXT NOT NULL, reason TEXT NOT NULL, attempt_count INTEGER NOT NULL,
+                claim_tick_id TEXT, crawler_revision TEXT, result_id INTEGER, error_text TEXT,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                UNIQUE(mall_key, lookup_url))"""
+        )
+        connection.execute(
+            """INSERT INTO prewarm_local_jobs
+               (mall_key, lookup_url, state, reason, attempt_count, claim_tick_id, created_at, updated_at)
+               VALUES ('zdet', 'https://b.zdet.net/mall/item?id=716', 'CLAIMED',
+                       'ROUTING_BLOCKED', 1, '2026-09-28T10:00:00+00:00',
+                       '2026-09-28T10:00:00+00:00', '2026-09-28T10:00:00+00:00')"""
+        )
+    store = CustomerPrewarmStore(db)
+    job = store.local_jobs()[0]
+    assert job["claim_at"] == job["updated_at"]
+    assert job["next_retry_at"] is None
+    assert store.recover_stale_local_claims("2026-09-28T10:30:00+00:00") == 1
+    assert store.local_jobs()[0]["state"] == "PENDING"
 
 
 def test_init_never_touches_sibling_files(tmp_path):

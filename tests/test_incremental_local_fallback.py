@@ -83,6 +83,10 @@ def checked_jobs(candidates):
     return {int(candidate["remote_job_id"]) for candidate in candidates}
 
 
+def checked_terminal_crawls(candidates):
+    return {int(candidate["id"]): "SAFE_FOR_LOCAL" for candidate in candidates}
+
+
 def test_schema_and_atomic_claim_allow_only_one_owner(tmp_path):
     store, token, rows, _job = setup_work(tmp_path)
     observed = store.observe_local_fallback_remote_checks(
@@ -145,6 +149,39 @@ def test_failed_final_remote_check_neither_stamps_nor_falls_back(tmp_path):
     assert local_calls == []
     assert store.list_local_fallback_work(token)[0]["last_remote_check_at"] is None
     assert store.get_crawl_work(rows[0]["id"])["state"] == "SUBMITTED"
+
+
+def test_1300_nbdeli_terminal_exact_failure_runs_before_sixty_minutes(tmp_path):
+    created = datetime(2026, 9, 28, 4, 0, 59, tzinfo=UTC)
+    tick = datetime(2026, 9, 28, 5, 0, 0, tzinfo=UTC)
+    store, token, rows, job = setup_work(tmp_path, state="MANUAL_REQUIRED", started=created)
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "UPDATE crawl_work SET exact_url=?, error_text=? WHERE id=?",
+            ("https://b2b.nbdeli.com/pcweb/detail?sku=154266598",
+             "exact SQL result identity matched 0 of 1 candidate rows", rows[0]["id"]),
+        )
+    calls = []
+    metrics = run_incremental_local_fallback(
+        store, token, now=tick, tick_id="13:00",
+        final_remote_check=lambda candidates: {int(candidates[0]["id"]): "SAFE_FOR_LOCAL"},
+        execute=lambda claims: calls.extend(claims) or {claims[0]["id"]: {"result": success_result("18.80")}},
+    )
+    assert len(calls) == 1 and metrics["success"] == 1
+    assert store.get_remote_job(job["id"])["state"] == "MANUAL_REQUIRED"
+    assert json.loads(store.get_crawl_work(rows[0]["id"])["result_json"])["page_price_source"] == "本地兜底:nbdeli"
+
+
+def test_identity_conflict_remains_manual_without_local_claim(tmp_path):
+    store, token, rows, _job = setup_work(tmp_path, state="MANUAL_REQUIRED", started=at(7, 59, 59))
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("UPDATE crawl_work SET error_text=? WHERE id=?", ("exact identity conflict", rows[0]["id"]))
+    run_incremental_local_fallback(
+        store, token, now=at(8, 30), tick_id="conflict",
+        final_remote_check=lambda candidates: {int(candidates[0]["id"]): "SAFE_FOR_LOCAL"},
+        execute=lambda _claims: pytest.fail("identity conflict cannot run crawler"),
+    )
+    assert store.get_crawl_work(rows[0]["id"])["state"] == "MANUAL_REQUIRED"
 
 
 def test_final_remote_result_wins_before_local_claim(tmp_path):
@@ -340,6 +377,63 @@ def test_final_remote_check_rejects_non_query_evidence(tmp_path, evidence):
     assert checked == set()
 
 
+def test_typed_final_check_accepts_fresh_exact_sql_no_match_for_terminal_job(tmp_path):
+    store, token, rows, job = setup_work(tmp_path, state="MANUAL_REQUIRED")
+    error = "exact SQL result identity matched 0 of 1 candidate rows"
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("UPDATE crawl_work SET error_text=? WHERE id=?", (error, rows[0]["id"]))
+    deps = TickDependencies(
+        discover=lambda _timeout: None,
+        harvest=lambda _jobs, _timeout: {int(job["id"]): {"manual_error": error}},
+    )
+    outcome = _final_remote_check_for_local_fallback(
+        store, token, deps, TickBudget(0, 60, 5, lambda: 0),
+        [store.get_crawl_work(rows[0]["id"])], typed=True,
+    )
+    assert outcome == {int(rows[0]["id"]): "SAFE_FOR_LOCAL"}
+
+
+def test_typed_final_check_accepts_exact_terminal_no_price_evidence(tmp_path):
+    store, token, rows, job = setup_work(tmp_path)
+    deps = TickDependencies(
+        discover=lambda _timeout: None,
+        harvest=lambda _jobs, _timeout: {int(job["id"]): {
+            "state": "TERMINAL_FAILED",
+            "crawl_results": {int(rows[0]["id"]): {"terminal": True}},
+        }},
+    )
+    outcome = _final_remote_check_for_local_fallback(
+        store, token, deps, TickBudget(0, 60, 5, lambda: 0),
+        [store.get_crawl_work(rows[0]["id"])], typed=True,
+    )
+    assert outcome == {int(rows[0]["id"]): "SAFE_FOR_LOCAL"}
+
+
+def test_typed_final_check_remote_price_wins_for_one_exact_url(tmp_path):
+    store, token, rows, job = setup_work(tmp_path, count=2, state="MANUAL_REQUIRED")
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("UPDATE crawl_work SET error_text=? WHERE remote_job_id=?", (
+            "exact SQL result identity matched 0 of 1 candidate rows", job["id"],
+        ))
+    remote_price = {"page_price_value": "7.50", "page_price_status": "OK", "page_price_source": "招商局"}
+    deps = TickDependencies(
+        discover=lambda _timeout: None,
+        harvest=lambda _jobs, _timeout: {int(job["id"]): {
+            "state": "COMPLETED", "remote_identity": "remote-job",
+            "crawl_results": {int(rows[0]["id"]): remote_price, int(rows[1]["id"]): {"no_result": True}},
+        }},
+    )
+    outcome = _final_remote_check_for_local_fallback(
+        store, token, deps, TickBudget(0, 60, 5, lambda: 0),
+        [store.get_crawl_work(row["id"]) for row in rows], typed=True,
+    )
+    assert outcome == {
+        int(rows[0]["id"]): "REMOTE_RESULT_WON",
+        int(rows[1]["id"]): "SAFE_FOR_LOCAL",
+    }
+    assert store.get_crawl_work(rows[0]["id"])["state"] == "SUCCESS"
+
+
 def test_failed_final_remote_check_cannot_persist_embedded_price(tmp_path):
     store, token, rows, job = setup_work(tmp_path)
     deps = TickDependencies(
@@ -475,7 +569,7 @@ def _assert_remote_terminal_local_success_supersedes_exact_price(tmp_path, termi
     seed_remote_terminal(store, token, rows[0], job, terminal_state)
     metrics = run_incremental_local_fallback(
         store, token, now=at(8, 30), tick_id="local",
-        final_remote_check=checked_jobs,
+        final_remote_check=checked_terminal_crawls,
         execute=lambda claims: {claims[0]["id"]: {"result": success_result("18.80")}},
     )
     crawl = store.get_crawl_work(rows[0]["id"])
@@ -499,7 +593,7 @@ def _assert_remote_terminal_local_failure_preserves_remote_evidence(tmp_path, te
     before = store.get_crawl_work(rows[0]["id"])
     run_incremental_local_fallback(
         store, token, now=at(8, 30), tick_id="local",
-        final_remote_check=checked_jobs,
+        final_remote_check=checked_terminal_crawls,
         execute=lambda claims: {claims[0]["id"]: {"error": "RISK_STOP", "retryable": False}},
     )
     after = store.get_crawl_work(rows[0]["id"])
@@ -554,7 +648,7 @@ def test_remote_terminal_local_retry_caps_at_two(tmp_path, terminal_state):
     for index, when in enumerate((at(8, 30), at(8, 31), at(8, 32))):
         run_incremental_local_fallback(
             store, token, now=when, tick_id=f"tick-{index}",
-            final_remote_check=checked_jobs,
+                final_remote_check=checked_terminal_crawls,
             execute=lambda claims: attempts.append(claims[0]["id"]) or {
                 claims[0]["id"]: {"error": "NETWORK_TIMEOUT", "retryable": True}
             },
@@ -612,16 +706,82 @@ def test_local_failure_paths_preserve_concurrent_terminal_remote_evidence(
     assert after["error_text"] == before["error_text"]
 
 
-def test_stale_submit_unknown_does_not_block_after_local_success(tmp_path):
-    store, token, rows, job = setup_work(tmp_path, state="SUBMIT_UNKNOWN")
+def test_submit_unknown_with_no_conclusive_absence_never_local_crawls(tmp_path):
+    store, token, rows, job = setup_work(
+        tmp_path, mall="ycw", state="SUBMIT_UNKNOWN",
+        started=datetime(2026, 9, 28, 3, 35, tzinfo=UTC),
+    )
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("UPDATE remote_jobs SET post_attempted=1, harvest_attempts=11, recovery_attempts=0, remote_identity=NULL WHERE id=?", (job["id"],))
+        conn.execute("UPDATE crawl_work SET exact_url=? WHERE id=?", ("https://www.ycw.cn/goods/item/id/1488986.html", rows[0]["id"]))
+    calls = []
     run_incremental_local_fallback(
-        store, token, now=at(8, 30), tick_id="local", final_remote_check=checked_jobs,
+        store, token, now=datetime(2026, 9, 28, 5, tzinfo=UTC), tick_id="13:00", final_remote_check=checked_terminal_crawls,
+        execute=lambda claims: calls.extend(claims) or {},
+    )
+    assert calls == []
+    assert store.get_crawl_work(rows[0]["id"])["state"] == "SUBMIT_UNKNOWN"
+
+
+def test_submit_unknown_four_misses_with_fresh_absence_closes_old_job(tmp_path):
+    store, token, rows, job = setup_work(
+        tmp_path, mall="ycw", state="SUBMIT_UNKNOWN",
+        started=datetime(2026, 9, 28, 3, 35, tzinfo=UTC),
+    )
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("UPDATE remote_jobs SET post_attempted=1, recovery_attempts=4, remote_identity=NULL WHERE id=?", (job["id"],))
+        conn.execute("UPDATE crawl_work SET exact_url=? WHERE id=?", ("https://www.ycw.cn/goods/item/id/1488986.html", rows[0]["id"]))
+    run_incremental_local_fallback(
+        store, token, now=datetime(2026, 9, 28, 5, tzinfo=UTC), tick_id="13:00", final_remote_check=checked_terminal_crawls,
         execute=lambda claims: {claims[0]["id"]: {"result": success_result("4.56")}},
     )
+    assert store.list_local_fallback_work(token)[0]["eligible_reason"] == "SUBMIT_ABSENCE_PROVEN"
     assert store.get_remote_job(job["id"])["state"] == "SUBMIT_UNKNOWN"
     backlog = _backlog(store, token, [])
     assert backlog["remote_unknown"] == 0
     assert backlog["crawl_pending"] == 0
+
+
+@pytest.mark.parametrize("evidence,expected", [
+    ({"state": "SUBMIT_UNKNOWN", "reconcile_status": "NOT_FOUND", "reconcile_diagnostic": ""}, 1),
+    ({"state": "SUBMIT_UNKNOWN", "reconcile_status": "NOT_FOUND", "reconcile_diagnostic": "partial lookup"}, 0),
+    ({"state": "SUBMIT_UNKNOWN", "retryable_error": "read timed out"}, 0),
+    ({"manual_error": "identity conflict"}, 0),
+])
+def test_only_conclusive_unknown_submit_absence_advances_durable_counter(tmp_path, evidence, expected):
+    store, token, _rows, job = setup_work(tmp_path, state="SUBMIT_UNKNOWN")
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("UPDATE remote_jobs SET post_attempted=1, remote_identity=NULL WHERE id=?", (job["id"],))
+    deps = TickDependencies(
+        discover=lambda _timeout: None,
+        harvest=lambda _jobs, _timeout: {int(job["id"]): evidence},
+        monotonic=lambda: 0,
+    )
+    _harvest(store, token, deps, TickBudget(0, 60, 5, lambda: 0),
+             {"crawl_harvested": 0}, TickConfig(business_date="2026-09-17"))
+    assert store.get_remote_job(job["id"])["recovery_attempts"] == expected
+
+
+@pytest.mark.parametrize("attempts,diagnostic,expected", [
+    (3, "", "SUBMIT_IDENTITY_UNCERTAIN"),
+    (4, "", "SAFE_FOR_LOCAL"),
+    (4, "partial lookup", "SUBMIT_IDENTITY_UNCERTAIN"),
+])
+def test_fresh_unknown_submit_final_check_requires_four_clean_misses(tmp_path, attempts, diagnostic, expected):
+    store, token, rows, job = setup_work(tmp_path, state="SUBMIT_UNKNOWN")
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("UPDATE remote_jobs SET post_attempted=1, recovery_attempts=?, remote_identity=NULL WHERE id=?", (attempts, job["id"]))
+    candidate = {**store.get_crawl_work(rows[0]["id"]), "post_attempted": 1, "recovery_attempts": attempts}
+    deps = TickDependencies(
+        discover=lambda _timeout: None,
+        harvest=lambda _jobs, _timeout: {int(job["id"]): {
+            "state": "SUBMIT_UNKNOWN", "reconcile_status": "NOT_FOUND", "reconcile_diagnostic": diagnostic,
+        }},
+    )
+    outcome = _final_remote_check_for_local_fallback(
+        store, token, deps, TickBudget(0, 60, 5, lambda: 0), [candidate], typed=True,
+    )
+    assert outcome[int(rows[0]["id"])] == expected
 
 
 def test_mixed_remote_and_local_success_does_not_keep_job_pending(tmp_path):
@@ -710,6 +870,18 @@ def write_output(path, rows):
     book.save(path)
 
 
+def test_crawler_output_additively_preserves_real_sku_and_title(tmp_path):
+    url = "https://www.qx.com/item/1005056013"
+    output = tmp_path / "comix-success.xlsx"
+    write_output(output, [["1005056013", "齐心测试商品", "17.00", url, "SUCCESS", ""]])
+    result = read_crawler_output(output, "comix", [url])[url]["result"]
+    assert result["page_sku_id"] == "1005056013"
+    assert result["page_title"] == "齐心测试商品"
+    assert result["page_price_value"] == Decimal("17.00")
+    assert result["page_price_status"] == "OK"
+    assert result["page_price_source"] == "本地兜底:comix"
+
+
 def fake_crawler_run(monkeypatch, *, site_outputs, exit_code):
     monkeypatch.setattr(fallback_module, "verify_crawler_revision", lambda _root: fallback_module.EXPECTED_CRAWLER_REVISION)
 
@@ -778,6 +950,21 @@ def test_execute_pinned_crawler_uses_pinned_python_runtime(tmp_path, monkeypatch
         crawler_root=tmp_path / "crawler",
     )
     assert result[3]["result"]["page_price_value"] == Decimal("19.20")
+
+
+def test_execute_pinned_crawler_lock_busy_never_launches_child(tmp_path, monkeypatch):
+    from app.services.global_crawler_lock import global_crawler_lock
+
+    runtime_root = tmp_path / "runtime"
+    lock = global_crawler_lock(runtime_root)
+    monkeypatch.setattr(fallback_module, "verify_crawler_revision", lambda _root: pytest.fail("revision probe after lock busy"))
+    monkeypatch.setattr(fallback_module.subprocess, "run", lambda *_args, **_kwargs: pytest.fail("child launched after lock busy"))
+    with lock:
+        result = execute_pinned_crawler(
+            [multi_site_claims()[0]], run_dir=runtime_root / "incremental_price_audit" / "day",
+            tick_id="locked", crawler_root=tmp_path / "crawler", runtime_root=runtime_root,
+        )
+    assert result[1] == {"deferred": True, "reason": "LOCK_BUSY"}
 
 
 def test_execute_pinned_crawler_exit3_preserves_completed_other_site_success(tmp_path, monkeypatch):

@@ -935,7 +935,12 @@ def test_historical_harvest_success_mirrors_cache_then_candidate_absorbs(tmp_pat
             )
             connection.execute(
                 "UPDATE crawl_work SET state='SUCCESS', result_json=? WHERE remote_job_id=?",
-                (json.dumps({"page_price_status": "OK", "page_price_value": "19.50"}), job_id),
+                (json.dumps({
+                    "page_price_status": "OK",
+                    "page_price_value": "19.50",
+                    "page_sku_id": "COMIX-19",
+                    "page_title": "跨日完整商品",
+                }), job_id),
             )
         return {"outcome": "REMOTE_EXISTING_HARVEST_COMPLETED", "create_calls": 0}
 
@@ -2714,7 +2719,10 @@ def test_recovered_historical_job_real_harvest_mirrors_and_absorbs(tmp_path):
                 HarvestStatus.EXPORTED,
                 result_by_identity={
                     (request.sku_id, request.url): {
-                        "page_price_status": "OK", "page_price_value": "21.00"
+                        "page_price_status": "OK",
+                        "page_price_value": "21.00",
+                        "page_sku_id": "COMIX-21",
+                        "page_title": "恢复完整商品",
                     }
                     for request in job.requests
                 },

@@ -76,6 +76,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from app.services.customer_prewarm_discovery import _open_state_db_readonly
+from app.services.customer_prewarm_cache_policy import is_usable_prewarm_cache_hit
 from app.services.customer_prewarm_store import (
     CACHE_STATUS_CACHE_HIT,
     CACHE_STATUS_MANUAL_SKIP,
@@ -306,6 +307,8 @@ def find_remote_work_for_url(
     mall_key: str,
     exact_url: str,
     backend_version: str | None = None,
+    *,
+    remote_job_id: int | None = None,
 ) -> dict[str, Any] | None:
     """Read-only (``mode=ro``) probe: what remote work already covers one URL?
 
@@ -338,8 +341,9 @@ def find_remote_work_for_url(
                LEFT JOIN remote_jobs j ON j.id = c.remote_job_id
                WHERE c.mall_key = ? AND c.exact_url = ?
                  AND (? IS NULL OR c.backend_version = ?)
+                 AND (? IS NULL OR c.remote_job_id = ?)
                ORDER BY c.id""",
-            (mall_key, exact_url.strip(), backend_version, backend_version),
+            (mall_key, exact_url.strip(), backend_version, backend_version, remote_job_id, remote_job_id),
         ).fetchall()
     finally:
         connection.close()
@@ -347,6 +351,7 @@ def find_remote_work_for_url(
     unfinished: dict[str, Any] | None = None
     terminal_success = False
     terminal_failed = False
+    terminal_no_result = False
     replannable_count = 0
     for row in rows:
         crawl_state = str(row["crawl_state"] or "")
@@ -370,12 +375,15 @@ def find_remote_work_for_url(
             terminal_success = True
         elif crawl_state == "TERMINAL_FAILED":
             terminal_failed = True
+        elif crawl_state == "NO_RESULT" and job_state == "COMPLETED":
+            terminal_no_result = True
         if not bound and crawl_state in _REPLANNABLE_CRAWL_STATES:
             replannable_count += 1
     return {
         "unfinished_bound": unfinished,
         "terminal_success": terminal_success,
         "terminal_failed": terminal_failed,
+        "terminal_no_result": terminal_no_result,
         "replannable_count": replannable_count,
     }
 
@@ -726,7 +734,7 @@ def _plan_only_report(
             except Exception as exc:  # noqa: BLE001 - probe failure keeps planning
                 phase_errors.append(f"recheck candidate {candidate_id}: {exc}")
                 continue
-            if hit is not None:
+            if is_usable_prewarm_cache_hit(hit):
                 summary["cache_hit_after_recheck"] += 1
                 continue
             try:
@@ -1210,7 +1218,7 @@ def _run_leased_pass(
             except Exception as exc:  # noqa: BLE001 - per-candidate isolation
                 phase_errors.append(f"absorb candidate {candidate_id}: {exc}")
                 continue
-            if hit is not None:
+            if is_usable_prewarm_cache_hit(hit):
                 if _record(
                     prewarm_store,
                     candidate_id,
@@ -1277,7 +1285,7 @@ def _run_leased_pass(
             except Exception as exc:  # noqa: BLE001 - recheck failure retries next pass
                 phase_errors.append(f"recheck candidate {candidate_id}: {exc}")
                 continue
-            if hit is not None:
+            if is_usable_prewarm_cache_hit(hit):
                 if _record(
                     prewarm_store,
                     candidate_id,
@@ -1598,6 +1606,7 @@ def _run_leased_pass(
                 monotonic_value=monotonic_value,
                 max_jobs_per_pass=max_jobs_per_pass,
                 summary=summary,
+                prefer_local_handoff=True,
             )
         except Exception as exc:  # noqa: BLE001 - stage isolation
             phase_errors.append(f"lifecycle redispatch: {type(exc).__name__}: {exc}")
