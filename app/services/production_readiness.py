@@ -234,7 +234,7 @@ def check_os(repo_root: Path, ctx: _CheckContext) -> CheckResult:
 
 
 def check_git(repo_root: Path, ctx: _CheckContext) -> CheckResult:
-    """git 仓库状态：可用性、分支、工作区脏行（过滤 .pyc 假脏）。"""
+    """git 仓库状态：可用性、分支、工作区脏行与已知运行产物。"""
     try:
         inside = ctx.runner.run(
             ["git", "-C", str(repo_root), "rev-parse", "--is-inside-work-tree"],
@@ -269,11 +269,21 @@ def check_git(repo_root: Path, ctx: _CheckContext) -> CheckResult:
 
     details: list[str] = []
     dirty_lines = [line for line in (status.stdout or "").splitlines() if line.strip()]
-    # .pyc 变更是运行稳态（pytest 重新编译），不算真实脏。
-    real_dirty = [line for line in dirty_lines if not _porcelain_path(line).endswith(".pyc")]
-    pyc_only = bool(dirty_lines) and not real_dirty
+    runtime_noise: list[str] = []
+    real_dirty: list[str] = []
+    for line in dirty_lines:
+        if _is_allowed_git_runtime_artifact(line):
+            runtime_noise.append(line)
+        else:
+            real_dirty.append(line)
+    pyc_count = sum(_porcelain_path(line).endswith(".pyc") for line in runtime_noise)
+    untracked_run_count = len(runtime_noise) - pyc_count
 
     details.append(f"HEAD: {(head.stdout or '').strip()[:12]}")
+    if runtime_noise:
+        details.append(
+            f"运行稳态产物: .pyc: {pyc_count}; untracked _run: {untracked_run_count}"
+        )
     if real_dirty:
         details.extend(f"dirty: {line}" for line in real_dirty[:5])
         if len(real_dirty) > 5:
@@ -286,11 +296,18 @@ def check_git(repo_root: Path, ctx: _CheckContext) -> CheckResult:
             f"当前分支 {branch_name or '(空)'} 与期望分支 {ctx.expected_branch} 不一致"
         )
     if real_dirty:
-        issues.append(f"工作区有 {len(real_dirty)} 条非 .pyc 脏行")
+        issues.append(f"工作区有 {len(real_dirty)} 条需关注的 Git 脏行")
     if issues:
         return CheckResult("Git repository", STATUS_WARN, "；".join(issues), details)
 
-    if pyc_only:
+    if runtime_noise:
+        if untracked_run_count:
+            return CheckResult(
+                "Git repository",
+                STATUS_PASS,
+                f"分支 {branch_name}，仅运行稳态产物",
+                details,
+            )
         details.append("仅 .pyc 假脏(运行稳态)")
         return CheckResult(
             "Git repository",
@@ -309,6 +326,19 @@ def _porcelain_path(line: str) -> str:
     if " -> " in raw:
         raw = raw.rsplit(" -> ", 1)[1]
     return raw.strip().strip('"')
+
+
+def _is_allowed_git_runtime_artifact(line: str) -> bool:
+    """只豁免既有 .pyc 变化和仓库根 _run/ 下的未跟踪产物。"""
+    path = _porcelain_path(line)
+    if path.endswith(".pyc"):
+        return True
+    if line[:2] != "??":
+        return False
+    normalized = path.replace("\\", "/")
+    return normalized.startswith("_run/") and not any(
+        part in (".", "..") for part in normalized.split("/")[1:]
+    )
 
 
 def _normalized_cim_properties(node: object) -> dict:

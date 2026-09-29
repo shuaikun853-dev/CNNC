@@ -37,15 +37,19 @@ python scripts/production_readiness_check.py --repo-root <路径> --expected-bra
 | 检查名 | 内容 | FAIL 条件示例 | WARN 条件示例 | UNKNOWN 条件示例 |
 |---|---|---|---|---|
 | Operating system | 生产平台 | - | 非 Windows（仅设计/测试环境） | - |
-| Git repository | 仓库可用性、分支、脏行 | - | 分支不是 `prod/closeout-20260818`；存在非 .pyc 脏行（仅列前 5 条） | git 不可用 / 查询非零 |
+| Git repository | 仓库可用性、分支、脏行 | - | 分支不是 `prod/closeout-20260818`；存在非运行稳态的 Git 脏行（仅列前 5 条） | git 不可用 / 查询非零 |
 | Python runtime | 版本与依赖包 | Python < 3.11；fastapi/uvicorn/pydantic/yaml/pytest/httpx/openpyxl/pymysql 缺失 | - | - |
 | Timezone | 系统时区、UTC+8、上海业务日期 | - | tzutil 非 `China Standard Time`；本地偏移非 +08:00；上海业务日期与本地日期不一致（Scheduler 与 Python 语义分裂风险） | tzutil 不可用 |
 | Task scheduler | 任务存在性与配置漂移 | `CNNC-PriceAudit-Incremental` 不存在 | trigger 数/时刻、IgnoreNew、PT32M、runner 脚本任一漂移；LastTaskResult 非 0（267009=从未运行记 INFO）；`CNNC-Dashboard-ReadOnly` 缺失 | 查询超时/异常；拿不到的字段不假装验证过 |
 | Auth state | data/ 凭据文件 | auth_state.json 缺失/非 JSON；model.env、detail_request.curl、latest_saas_sameAudit_queryAll.curl 缺失 | auth_state.json 超过 24 小时未刷新；cnnc_auth_ledger.jsonl 缺失 | - |
 | External tools | 外部工具与运行时目录 | 招商局外部工具（`EXTERNAL_TOOL_PATH` 常量指向的文件）缺失；powershell/git 不在 PATH | runtime/incremental_price_audit 缺失（首跑可接受） | 常量定义模块不可导入 |
 
-注意：`.pyc` 脏行属运行稳态（pytest 重新编译），不算真实脏，备注为
-"仅 .pyc 假脏(运行稳态)"。
+Git 脏行仅豁免既有的 `*.pyc` 运行稳态变化，以及 `git status --porcelain`
+状态**恰为 `??`**、路径位于仓库根目录 `_run/**` 的未跟踪运行产物。
+报告仍列出两类豁免项的数量。只忽略未跟踪 `_run/**`，不是忽略 `_run` 整目录：
+已跟踪 `_run` 文件的修改或删除、暂存的 `_run` 文件、其他位置的未跟踪文件
+（包括源码）以及已跟踪源码修改，仍会触发 WARN。`*.pyc` 单独出现时保留
+"仅 .pyc 假脏(运行稳态)" 的原有提示。
 
 ## 状态分级与退出码
 

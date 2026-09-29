@@ -209,6 +209,125 @@ def _build(repo: Path, runner: FakeRunner, clock=None) -> ReadinessReport:
     )
 
 
+def _report_for_git_status(tmp_path: Path, monkeypatch, dirty: str) -> ReadinessReport:
+    _make_green_repo(tmp_path)
+    tool = tmp_path / "external_tools" / "auto_crawl_task.py"
+    tool.parent.mkdir(parents=True, exist_ok=True)
+    tool.write_text("# stub external tool\n", encoding="utf-8")
+    monkeypatch.setattr(legacy_zhaoshang_adapter, "EXTERNAL_TOOL_PATH", tool)
+    return _build(tmp_path, FakeRunner(dirty=dirty), clock=lambda: datetime.now())
+
+
+def test_git_untracked_root_run_directory_is_runtime_noise(tmp_path: Path, monkeypatch) -> None:
+    report = _report_for_git_status(tmp_path, monkeypatch, "?? _run/scheduler_backup/\n")
+
+    git_check = _by_name(report, "Git repository")
+    assert git_check.status == STATUS_PASS
+    assert report.overall == "READY"
+    assert report.exit_code() == 0
+    assert "untracked _run: 1" in "\n".join(git_check.details)
+
+
+def test_git_untracked_root_run_file_is_runtime_noise(tmp_path: Path, monkeypatch) -> None:
+    report = _report_for_git_status(
+        tmp_path, monkeypatch, "?? _run/staples_plan_prod_relative.json\n"
+    )
+
+    git_check = _by_name(report, "Git repository")
+    assert git_check.status == STATUS_PASS
+    assert report.exit_code() == 0
+    assert "untracked _run: 1" in "\n".join(git_check.details)
+
+
+def test_git_pyc_and_untracked_run_mixed_are_runtime_noise(tmp_path: Path, monkeypatch) -> None:
+    report = _report_for_git_status(
+        tmp_path,
+        monkeypatch,
+        " M app/__pycache__/x.pyc\n?? _run/a/\n?? _run/b.json\n",
+    )
+
+    git_check = _by_name(report, "Git repository")
+    assert git_check.status == STATUS_PASS
+    assert report.exit_code() == 0
+    assert ".pyc: 1" in "\n".join(git_check.details)
+    assert "untracked _run: 2" in "\n".join(git_check.details)
+
+
+def test_git_tracked_source_change_still_warns(tmp_path: Path, monkeypatch) -> None:
+    report = _report_for_git_status(
+        tmp_path, monkeypatch, " M app/services/foo.py\n"
+    )
+
+    assert _by_name(report, "Git repository").status == STATUS_WARN
+    assert report.overall == "NOT READY"
+    assert report.exit_code() == 1
+
+
+def test_git_untracked_source_still_warns(tmp_path: Path, monkeypatch) -> None:
+    report = _report_for_git_status(
+        tmp_path, monkeypatch, "?? app/services/new_bug.py\n"
+    )
+
+    assert _by_name(report, "Git repository").status == STATUS_WARN
+    assert report.exit_code() == 1
+
+
+def test_git_other_untracked_file_still_warns(tmp_path: Path, monkeypatch) -> None:
+    report = _report_for_git_status(tmp_path, monkeypatch, "?? unexpected.txt\n")
+
+    assert _by_name(report, "Git repository").status == STATUS_WARN
+    assert report.exit_code() == 1
+
+
+def test_git_tracked_run_change_still_warns(tmp_path: Path, monkeypatch) -> None:
+    report = _report_for_git_status(
+        tmp_path, monkeypatch, " M _run/tracked_state.json\n"
+    )
+
+    assert _by_name(report, "Git repository").status == STATUS_WARN
+    assert report.exit_code() == 1
+
+
+def test_git_staged_run_file_still_warns(tmp_path: Path, monkeypatch) -> None:
+    report = _report_for_git_status(
+        tmp_path, monkeypatch, "A  _run/accidentally_staged.json\n"
+    )
+
+    assert _by_name(report, "Git repository").status == STATUS_WARN
+    assert report.exit_code() == 1
+
+
+def test_git_existing_production_run_artifacts_are_runtime_noise(tmp_path: Path, monkeypatch) -> None:
+    report = _report_for_git_status(
+        tmp_path,
+        monkeypatch,
+        "?? _run/scheduler_switch_backup_20260923_145930/\n"
+        "?? _run/scheduler_switch_backup_prewarm_20260923_150030/\n"
+        "?? _run/staples_plan_prod_relative.json\n",
+    )
+
+    git_check = _by_name(report, "Git repository")
+    assert git_check.status == STATUS_PASS
+    assert report.exit_code() == 0
+    assert "untracked _run: 3" in "\n".join(git_check.details)
+
+
+def test_git_non_root_run_path_still_warns(tmp_path: Path, monkeypatch) -> None:
+    report = _report_for_git_status(
+        tmp_path, monkeypatch, "?? app/_run/not_root.json\n"
+    )
+
+    assert _by_name(report, "Git repository").status == STATUS_WARN
+    assert report.exit_code() == 1
+
+
+def test_git_backslash_root_run_path_is_runtime_noise(tmp_path: Path, monkeypatch) -> None:
+    report = _report_for_git_status(tmp_path, monkeypatch, "?? _run\\job.json\n")
+
+    assert _by_name(report, "Git repository").status == STATUS_PASS
+    assert report.exit_code() == 0
+
+
 def test_all_green_ready(tmp_path: Path, monkeypatch) -> None:
     _make_green_repo(tmp_path)
     tool = tmp_path / "external_tools" / "auto_crawl_task.py"
