@@ -148,12 +148,9 @@ CLI 等价命令(与页面按钮走同一实现,供脚本/应急):
 
 ## 客户预热面板(Issue #13,2026-09-14)
 
-- 历史远端 job 仍保留原 `MANUAL_REQUIRED`/`SUBMIT_UNKNOWN`，但关联 exact URL 全部已有有效价格且至少一条由本地脚本解决时，主状态显示“本地兜底已完成”，原远端状态/错误只放诊断详情。未解决的 unknown-submit 显示“招商局任务提交状态不明 · 自动对账中”及已 POST、身份、对账次数/阈值和下一动作。明确远端无结果且 exact URL 全部不在 STEP1 本地能力范围时，job 主状态显示“缺少本地爬虫支持”，诊断列出商城、host、链接数及开发 adapter 的下一动作；身份冲突不归为脚本缺失。预爬 `STAPLES_PENDING` 只表示等待；仅 sidecar job 真正 RUNNING 才显示运行中。无生产可用脚本显示 `SCRIPT_MISSING`，不伪装为人工可操作事项。
-
 - 页面:`/dashboard/prewarm`,独立的只读投影页(主看板之外)。按业务日期取数
   (`?date=YYYY-MM-DD`,默认上海业务日),支持商城/SKU 状态等过滤;三库
   (customer_prewarm、共享爬取缓存、当日 `state.sqlite3`)一律 `mode=ro` 只读。
-- `customer-prewarm-local` 是独立来源类，页面显示“本地脚本预爬”并可按来源筛选；其完整缓存命中计入 `prewarm_new_success_count`，不计入每日互联网或手动重爬 KPI，也不归入“其他”或招商局预爬。
 - **GET 零业务写契约**:summary/links/detail 等 GET 绝不修改三个库的内容与哈希;
   WAL 库的只读连接可能物化瞬态 `-shm/-wal` 读辅助文件(SQLite 读端产物,
   同 `customer_prewarm_discovery` 记录的现象),不是业务写、不是内容变化。

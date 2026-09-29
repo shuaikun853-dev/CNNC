@@ -422,7 +422,7 @@ def test_p2_kpi_counts_mixed_fixture_exact_units(env):
     # Union semantics: STAPLES_PENDING status OR sidecar job PENDING/RETRY_WAIT,
     # one per candidate — candidates 7 (status), 8 (job) and 9 (status, despite
     # its FAILED job the status itself is still STAPLES_PENDING).
-    assert kpi["staples_running_count"] == 0
+    assert kpi["staples_running_count"] == 3
     assert kpi["failure_count"] == 4  # ROUTING_BLOCKED + MANUAL_SKIP + staples FAILED + remote FAILED
     assert kpi["url_parsed_unverified_count"] == 1
     assert kpi["unresolved_sku_count"] == 1
@@ -436,30 +436,8 @@ def test_p2_kpi_counts_mixed_fixture_exact_units(env):
         {"status": "PENDING_PREWARM", "label": "待预爬", "count": 1},
         {"status": "REMOTE_DISPATCHED", "label": "招商局已派发", "count": 2},
         {"status": "ROUTING_BLOCKED", "label": "路由受阻", "count": 1},
-        {"status": "STAPLES_PENDING", "label": "等待史泰博本地预爬", "count": 2},
+        {"status": "STAPLES_PENDING", "label": "史泰博预爬中", "count": 2},
     ]
-
-
-def test_staples_pending_without_job_is_queued_not_running(env):
-    rows = projection.list_prewarm_links(BUSINESS_DATE, runtime_root=env.runtime_root)["links"]
-    by_id = {row["candidate_id"]: row for row in rows}
-    assert by_id[env.ids["staples_pending"]]["cache_status_label"] == "等待史泰博本地预爬"
-    assert by_id[env.ids["staples_failed"]]["cache_status_label"] == "史泰博本地预爬失败"
-
-
-def test_local_script_missing_has_explicit_dashboard_label(tmp_path):
-    root, prewarm, _cache = _small_env(tmp_path)
-    url = "https://b.zdet.net/mall/item?id=42"
-    candidate_id = _seed_status_candidate(
-        prewarm, "D-local", url, "zdet", cache_status=CACHE_STATUS_ROUTING_BLOCKED,
-    )
-    prewarm.mark_local_script_missing("zdet", url, "zdet environment absent")
-    rows = projection.list_prewarm_links(BUSINESS_DATE, runtime_root=root)["links"]
-    row = next(row for row in rows if row["candidate_id"] == candidate_id)
-    assert row["cache_status_label"] == "缺少本地爬虫支持"
-    detail = projection.get_prewarm_link_detail(BUSINESS_DATE, candidate_id, runtime_root=root)
-    assert detail["cache_status_label"] == "缺少本地爬虫支持"
-    assert detail["local_job"]["state"] == "SCRIPT_MISSING"
 
 
 # ---- P3: duplicate document references -----------------------------------------
@@ -503,39 +481,6 @@ def test_p4_producer_classification_authority():
     assert classify("manual-recrawl-staples", None) == "manual-recrawl"
     assert classify("weird-mall-bot", None) == "other"
     assert classify("", None) == "other"
-
-
-def test_local_prewarm_producer_has_independent_class():
-    from app.services.shared_crawl_cache import PRODUCER_CUSTOMER_PREWARM_LOCAL
-
-    assert projection.classify_crawl_producer(
-        "本地兜底:comix", PRODUCER_CUSTOMER_PREWARM_LOCAL,
-    ) == "customer-prewarm-local"
-
-
-def test_local_prewarm_cache_hit_counts_only_as_new_prewarm_and_filters(tmp_path):
-    from app.services.shared_crawl_cache import PRODUCER_CUSTOMER_PREWARM_LOCAL
-
-    runtime_root, prewarm, shared = _small_env(tmp_path)
-    url = "https://www.qx.com/item/1005056013"
-    candidate_id = _seed_cache_hit(
-        prewarm, shared, "D-LOCAL", url, "comix", source="本地兜底:comix",
-        succeeded_at=TS_TODAY, sku_status="CONFIRMED", real_sku_id="1005056013",
-        title="测试商品", producer=PRODUCER_CUSTOMER_PREWARM_LOCAL,
-    )
-    kpi = projection.build_prewarm_dashboard_summary(BUSINESS_DATE, runtime_root=runtime_root)["kpi"]
-    assert kpi["prewarm_new_success_count"] == 1
-    assert kpi["daily_internet_hit_count"] == 0
-    assert kpi["manual_recrawl_hit_count"] == 0
-    selected = projection.list_prewarm_links(
-        BUSINESS_DATE, filters={"source": "customer-prewarm-local"}, runtime_root=runtime_root,
-    )
-    assert selected["pagination"]["total"] == 1
-    assert selected["links"][0]["candidate_id"] == candidate_id
-    assert selected["links"][0]["source_class"] == "customer-prewarm-local"
-    assert projection.list_prewarm_links(
-        BUSINESS_DATE, filters={"source": "other"}, runtime_root=runtime_root,
-    )["pagination"]["total"] == 0
 
 
 def test_p4_unknown_cache_source_is_classified_other_without_crash(tmp_path):
@@ -1500,26 +1445,3 @@ def test_read_paths_do_not_modify_store_files(env):
         for path in (env.prewarm_db, env.cache_db, env.state_db)
     }
     assert after == before
-
-
-def test_cache_enrichment_job_has_explicit_dashboard_status(tmp_path):
-    runtime_root, prewarm, shared = _small_env(tmp_path)
-    url = "https://www.qx.com/item/enrichment"
-    candidate_id = _seed_cache_hit(
-        prewarm, shared, "D-ENRICH", url, "comix",
-        source="daily-internet", sku_status="UNRESOLVED",
-        real_sku_id=None, title=None, price="20.00",
-    )
-    prewarm.ensure_local_job("comix", url, "CACHE_ENRICHMENT")
-
-    rows = projection.list_prewarm_links(BUSINESS_DATE, runtime_root=runtime_root)["links"]
-    row = next(item for item in rows if item["candidate_id"] == candidate_id)
-    assert row["cache_status"] == "CACHE_HIT"
-    assert row["cache_status_label"] == "等待本地补全"
-
-    detail = projection.get_prewarm_link_detail(
-        BUSINESS_DATE, candidate_id, runtime_root=runtime_root,
-    )
-    assert detail["cache_status"] == "CACHE_HIT"
-    assert detail["cache_status_label"] == "等待本地补全"
-    assert detail["local_job"]["reason"] == "CACHE_ENRICHMENT"

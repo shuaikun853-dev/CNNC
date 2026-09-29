@@ -157,7 +157,6 @@ def test_case19_plan_only_is_provably_zero_write_with_full_report(tmp_path, monk
         mall="comix",
         submitted_url="https://qx.com/product-19hit.html",
         source="daily-internet",
-        real_sku_id="19", sku_status="CONFIRMED", title="完整缓存商品19",
         price="1.9",
     )
     _make_candidate(prewarm, "https://qx.com/product-19reuse.html", mall="comix", document="D2")
@@ -503,7 +502,6 @@ def test_case_b_plan_only_reads_sandbox_stores_and_production_state(tmp_path, mo
         mall="comix",
         submitted_url="https://qx.com/product-b-hit.html",
         source="daily-internet",
-        real_sku_id="B-HIT", sku_status="CONFIRMED", title="完整缓存商品B",
         price="1.1",
     )
     state_path = _seed_unfinished_bound_job(production, BUSINESS_DATE, "comix", "https://qx.com/product-b-reuse.html")

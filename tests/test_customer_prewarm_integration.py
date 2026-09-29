@@ -69,7 +69,6 @@ from app.workflows.incremental_price_audit import (
     TickConfig,
     TickDependencies,
 )
-from app.services import customer_prewarm_lifecycle as _customer_prewarm_lifecycle  # noqa: F401
 from scripts.zhaoshang_mall_mapping import ZhaoshangMallMapping
 
 # ---- P0 哨兵:毒化全部招商局模块入口(照抄 Issue #11 模式) ---------------------
@@ -459,10 +458,7 @@ def test_case_c_cache_hit_is_permanent_across_both_passes(stack, tmp_path):
     adapter = _CountingAdapter()
 
     # comix → CACHE_HIT(#10 缓存复核吸收,dispatch Case1 语义)
-    stack.shared.record_success(
-        mall="comix", submitted_url=COMIX_URL, source="daily-internet", price="1.1",
-        real_sku_id="COMIX-1", sku_status="CONFIRMED", title="齐心完整缓存商品",
-    )
+    stack.shared.record_success(mall="comix", submitted_url=COMIX_URL, source="daily-internet", price="1.1")
     first = _dispatch_pass(stack.prewarm, stack.shared, tmp_path / "runtime", adapter)
     assert first["cache_hit_after_recheck"] == 1
     assert adapter.submit_calls == 0
@@ -566,7 +562,6 @@ def test_case_d_legacy_schema_additive_migration_preserves_rows(tmp_path):
             "staples_prewarm_jobs",
             "staples_prewarm_attempts",
             "prewarm_redispatch_intents",
-                "prewarm_local_jobs",
             "idx_prewarm_redispatch_intents_candidate_time",
             "idx_prewarm_remote_job_links_candidate_time",
         }

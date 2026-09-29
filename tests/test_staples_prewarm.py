@@ -1877,12 +1877,3 @@ def test_cli_live_happy_path_local_pass_end_to_end(tmp_path, monkeypatch, capsys
     candidate = CustomerPrewarmStore(db).candidate_by_id(cid)
     assert candidate["cache_status"] == CACHE_STATUS_CACHE_HIT
     assert ZHAOSHANG_INVOCATIONS == 0
-def test_staples_cli_respects_shared_global_crawler_lock(tmp_path, monkeypatch):
-    import scripts.staples_prewarm_run as cli
-    from app.services.global_crawler_lock import global_crawler_lock
-
-    runtime_root = tmp_path / "runtime" / "incremental_price_audit"
-    monkeypatch.setattr(cli, "_run_live", lambda *_args: pytest.fail("staples child started while global lock busy"))
-    with global_crawler_lock(runtime_root.parent):
-        result = cli.main(["--runtime-root", str(runtime_root), "--business-date", "2026-09-28"])
-    assert result == 0

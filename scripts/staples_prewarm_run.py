@@ -33,7 +33,6 @@ if str(ROOT) not in sys.path:
 
 from app.services.customer_prewarm_store import CustomerPrewarmStore
 from app.services.daily_audit_store import LeaseUnavailable, ProcessLock
-from app.services.global_crawler_lock import global_crawler_lock
 from app.services.incremental_audit_runtime import (
     DEFAULT_RUNTIME_ROOT,
     business_date_in_shanghai,
@@ -266,12 +265,6 @@ def main(argv: list[str] | None = None) -> int:
     if args.plan_only:
         return _run_plan_only(args, business_date, prewarm_path, cache_path)
 
-    global_lock = global_crawler_lock(runtime_root.parent)
-    try:
-        global_lock.acquire(owner={"pid": os.getpid(), "command": "staples_prewarm_run"})
-    except LeaseUnavailable:
-        print("SKIPPED_GLOBAL_CRAWLER_LOCK_BUSY")
-        return 0
     lock = ProcessLock(runtime_root / STAPLES_LOCK_NAME)
     try:
         lock.acquire(
@@ -285,13 +278,11 @@ def main(argv: list[str] | None = None) -> int:
         )
     except LeaseUnavailable:
         print("SKIPPED_ALREADY_RUNNING")
-        global_lock.release()
         return 0
     try:
         return _run_live(args, business_date, prewarm_path, cache_path, work_dir)
     finally:
         lock.release()
-        global_lock.release()
 
 
 if __name__ == "__main__":

@@ -69,10 +69,6 @@ from app.services.crawl_url_identity import (
     SKU_STATUS_UPSTREAM_PROVIDED,
     is_placeholder_code,
 )
-from app.services.customer_prewarm_cache_policy import (
-    is_usable_prewarm_cache_entry,
-    is_usable_prewarm_cache_hit,
-)
 from app.services.customer_prewarm_store import (
     CACHE_STATUS_CACHE_HIT,
     CACHE_STATUS_PENDING_PREWARM,
@@ -386,7 +382,7 @@ def process_document(
                     )
                     misses += 1
                     continue
-                if is_usable_prewarm_cache_hit(hit):
+                if hit is not None:
                     store.record_candidate_result(
                         candidate_id,
                         cache_status=CACHE_STATUS_CACHE_HIT,
@@ -459,7 +455,7 @@ def refresh_pending_candidates(
             errors.append(f"candidate {candidate_id}: {exc}")
             continue
         checked += 1
-        if not is_usable_prewarm_cache_hit(hit):
+        if hit is None:
             continue
         try:
             store.record_candidate_result(
@@ -749,13 +745,6 @@ def _sync_daily_internet_results_unlocked(
             else None
         )
         effective_producer = producer or PRODUCER_DAILY_INTERNET
-        incoming_entry = {
-            "price": result.get("page_price_value"),
-            "sku_status": sku_status,
-            "real_sku_id": real_sku_id,
-            "title": result.get("page_title"),
-        }
-        preserve_complete_current = not is_usable_prewarm_cache_entry(incoming_entry)
         try:
             row_out = shared_cache.record_success(
                 mall=mall_key,
@@ -771,11 +760,6 @@ def _sync_daily_internet_results_unlocked(
                 succeeded_at=succeeded_at,
                 payload=payload,
                 producer=effective_producer,
-                preserve_current_if=(
-                    is_usable_prewarm_cache_entry
-                    if preserve_complete_current
-                    else None
-                ),
             )
         except sqlite3.OperationalError:
             # 瞬时失败(库锁/繁忙):不记 ledger,下轮重试。
@@ -878,7 +862,6 @@ def upgrade_upstream_sku_evidence(
                     **(row.get("payload") or {}),
                     "sku_evidence_upgraded_from_result_id": int(row["id"]),
                 },
-                preserve_current_if=is_usable_prewarm_cache_entry,
             )
         except sqlite3.OperationalError:
             # 瞬时失败(库锁/繁忙):丢 claim,下一轮重试。

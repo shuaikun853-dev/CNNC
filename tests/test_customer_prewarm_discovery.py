@@ -223,7 +223,6 @@ def test_case1_historical_exact_hit(prewarm_store, shared_cache):
         submitted_url=url,
         real_sku_id="SKU-1",
         sku_status=SKU_STATUS_CONFIRMED,
-        title="历史完整商品",
         price="9.90",
         source="zhaoshang-history",
         succeeded_at="2026-09-01T00:00:00+00:00",
@@ -257,7 +256,6 @@ def test_case2_alias_hit(prewarm_store, shared_cache):
         returned_url="https://b2b.nbdeli.com/goods/200.html",
         real_sku_id="SKU-2",
         sku_status=SKU_STATUS_CONFIRMED,
-        title="别名完整商品",
         price="5.00",
         source="zhaoshang-history",
         succeeded_at="2026-09-01T00:00:00+00:00",
@@ -297,9 +295,7 @@ def test_case3_mall_parser_hit(prewarm_store, shared_cache):
         mall="ofs",
         submitted_url="https://www.ofs.cn/product-6287660.html",
         source="zhaoshang-history",
-        real_sku_id="6287660",
-        sku_status=SKU_STATUS_CONFIRMED,
-        title="欧菲斯完整商品",
+        sku_status=SKU_STATUS_UNRESOLVED,
         price="88.00",
         succeeded_at="2026-09-01T00:00:00+00:00",
     )
@@ -584,7 +580,6 @@ def test_case12_original_url_provenance_jslink(prewarm_store, shared_cache):
         submitted_url=rewritten,
         real_sku_id="SKU-12",
         sku_status=SKU_STATUS_CONFIRMED,
-        title="改写链接完整商品",
         price="12.00",
         source="zhaoshang-history",
         succeeded_at="2026-09-01T00:00:00+00:00",
@@ -666,7 +661,6 @@ def test_lookup_exception_becomes_retryable_miss(
         submitted_url=url,
         real_sku_id="SKU-L",
         sku_status=SKU_STATUS_CONFIRMED,
-        title="恢复后完整商品",
         price="1.10",
         source="zhaoshang-history",
         succeeded_at="2026-09-02T00:00:00+00:00",
@@ -683,7 +677,6 @@ def test_attach_failure_is_warning_not_error(prewarm_store, shared_cache, monkey
         submitted_url=url,
         real_sku_id="SKU-A",
         sku_status=SKU_STATUS_CONFIRMED,
-        title="引用附着完整商品",
         price="2.20",
         source="zhaoshang-history",
         succeeded_at="2026-09-01T00:00:00+00:00",
@@ -730,7 +723,6 @@ def test_refresh_pending_candidates(prewarm_store, shared_cache):
         submitted_url=miss_a,
         real_sku_id="S-A",
         sku_status=SKU_STATUS_CONFIRMED,
-        title="商品A",
         price="7.70",
         source="daily-internet",
         succeeded_at="2026-09-07T02:00:00+00:00",
@@ -740,7 +732,6 @@ def test_refresh_pending_candidates(prewarm_store, shared_cache):
         submitted_url=miss_b,
         real_sku_id="S-B",
         sku_status=SKU_STATUS_CONFIRMED,
-        title="商品B",
         price="7.71",
         source="daily-internet",
         succeeded_at="2026-09-07T02:00:00+00:00",
@@ -806,12 +797,7 @@ def test_run_prewarm_scan_phases_in_order(tmp_path, prewarm_store, shared_cache)
                 "mall_key": "nbdeli",
                 "sku_id": "S1",
                 "exact_url": url,
-                "result": {
-                    "page_price_status": "OK",
-                    "page_price_value": "6.6",
-                    "page_sku_id": "S1",
-                    "page_title": "同步完整商品",
-                },
+                "result": {"page_price_status": "OK", "page_price_value": "6.6"},
                 "task_name": "task-x",
             }
         ],
@@ -933,23 +919,3 @@ def test_sync_missing_state_db_returns_missing(prewarm_store, shared_cache, tmp_
 def test_daily_audit_store_schema_available(tmp_path):
     store = DailyAuditStore(tmp_path / "state.sqlite3")
     assert "crawl_work" in store.table_names()
-
-
-def test_refresh_pending_candidates_rejects_incomplete_positive_cache(tmp_path):
-    store = CustomerPrewarmStore(tmp_path / "prewarm.sqlite3")
-    cache = SharedCrawlCache(tmp_path / "cache.sqlite3")
-    url = "https://b2b.nbdeli.com/goods/incomplete.html"
-    row = store.upsert_link(
-        "DOC-INCOMPLETE", url, mall="nbdeli",
-        lookup_url=url, business_date=BUSINESS_DATE,
-    )
-    candidate_id = int(row["candidate"]["id"])
-    store.record_candidate_result(candidate_id, cache_status="PENDING_PREWARM")
-    cache.record_success(
-        "nbdeli", url, real_sku_id="122870175",
-        sku_status=SKU_STATUS_CONFIRMED, title=None,
-        price="19.90", source="daily-internet",
-    )
-    refreshed = refresh_pending_candidates(store, cache)
-    assert refreshed["hits"] == 0
-    assert store.candidate_by_id(candidate_id)["cache_status"] == "PENDING_PREWARM"

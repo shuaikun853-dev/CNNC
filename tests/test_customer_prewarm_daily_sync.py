@@ -210,7 +210,7 @@ def test_case9_daily_sync_then_customer_hit(tmp_path, prewarm_store, shared_cach
 
     assert entry["payload"]["request_sku_id"] == "SKU-A"
     assert entry["payload"]["source_event_key"] == _state_event_key(path, BUSINESS_DATE)
-    # UPSTREAM_PROVIDED 仍是历史证据，但不满足 Customer Prewarm 完整缓存标准。
+    # 客户 referenceLink 发现当轮即可复用刚同步的条目
     prewarm_store.upsert_document(BUSINESS_DATE, "DOC-1", "CAT-1")
     result = process_document(
         prewarm_store,
@@ -220,10 +220,8 @@ def test_case9_daily_sync_then_customer_hit(tmp_path, prewarm_store, shared_cach
         detail_fetch=_detail_fetch({"DOC-1": detail_payload([url])}),
     )
     assert result["detail_ok"] is True
-    assert result["hits"] == 0 and result["misses"] == 1
-    misses = prewarm_store.list_unique_cache_misses()
-    assert len(misses) == 1
-    assert misses[0]["cache_status"] == "PENDING_PREWARM"
+    assert result["hits"] == 1 and result["misses"] == 0
+    assert prewarm_store.list_unique_cache_misses() == []
 
 
 def test_daily_sync_persists_page_title_confirmed_sku_and_comment(tmp_path, prewarm_store, shared_cache):
@@ -1019,97 +1017,3 @@ def test_historical_r3_payload_upgrades_deterministically(
         "transient": 0,
     }
     assert len(shared_cache.history("nbdeli", url_real)) == 2
-
-
-def test_incomplete_daily_sync_cannot_displace_complete_local_current(
-    tmp_path, prewarm_store, shared_cache,
-):
-    url = "https://b2b.nbdeli.com/goods/complete-local.html"
-    local = shared_cache.record_success(
-        "nbdeli", url,
-        real_sku_id="LOCAL-1", sku_status=SKU_STATUS_CONFIRMED,
-        title="本地完整商品", price="17.00",
-        source="本地兜底:nbdeli", producer="customer-prewarm-local",
-        succeeded_at="2026-09-07T01:00:00+00:00",
-    )
-    path = make_state_db(
-        tmp_path, BUSINESS_DATE,
-        [_ok_row(
-            "nbdeli", "UPSTREAM-1", url, "20.00",
-            "2026-09-07T03:00:00+00:00", "daily-incomplete",
-        )],
-    )
-    summary = sync_daily_internet_results(
-        prewarm_store, shared_cache,
-        state_db_path=path, business_date=BUSINESS_DATE,
-    )
-    current = shared_cache.lookup_current("nbdeli", url)["entry"]
-    assert summary["ok_synced"] == 1
-    assert current["id"] == local["id"]
-    assert current["producer"] == "customer-prewarm-local"
-    assert current["sku_status"] == SKU_STATUS_CONFIRMED
-
-
-def test_complete_daily_sync_can_displace_older_complete_local_current(
-    tmp_path, prewarm_store, shared_cache,
-):
-    url = "https://b2b.nbdeli.com/goods/complete-remote.html"
-    local = shared_cache.record_success(
-        "nbdeli", url,
-        real_sku_id="LOCAL-2", sku_status=SKU_STATUS_CONFIRMED,
-        title="本地完整商品", price="17.00",
-        source="本地兜底:nbdeli", producer="customer-prewarm-local",
-        succeeded_at="2026-09-07T01:00:00+00:00",
-    )
-    row = _ok_row(
-        "nbdeli", "REQUEST-2", url, "19.00",
-        "2026-09-07T03:00:00+00:00", "daily-complete",
-    )
-    row["result"].update({
-        "page_sku_id": "REMOTE-2",
-        "page_title": "远端完整商品",
-    })
-    path = make_state_db(tmp_path, BUSINESS_DATE, [row])
-    summary = sync_daily_internet_results(
-        prewarm_store, shared_cache,
-        state_db_path=path, business_date=BUSINESS_DATE,
-    )
-    current = shared_cache.lookup_current("nbdeli", url)["entry"]
-    assert summary["ok_synced"] == 1
-    assert current["id"] != local["id"]
-    assert current["real_sku_id"] == "REMOTE-2"
-    assert current["title"] == "远端完整商品"
-    assert current["producer"] == "daily-internet"
-
-
-def test_upstream_upgrade_cannot_displace_complete_local_current(
-    tmp_path, prewarm_store, shared_cache,
-):
-    from app.services.customer_prewarm_cache_policy import is_usable_prewarm_cache_entry
-
-    url = "https://b2b.nbdeli.com/goods/r3-protected.html"
-    old = shared_cache.record_success(
-        "nbdeli", url, sku_status=SKU_STATUS_UNRESOLVED,
-        price="20.00", source=SOURCE,
-        succeeded_at="2030-01-01T00:00:00+00:00",
-        payload={"request_sku_id": "UPSTREAM-OLD"},
-    )
-    prewarm_store.ledger_claim(SOURCE, f"r3-protected-{old['id']}")
-    prewarm_store.ledger_complete(
-        SOURCE, f"r3-protected-{old['id']}", cache_result_id=int(old["id"])
-    )
-    local = shared_cache.record_success(
-        "nbdeli", url,
-        real_sku_id="LOCAL-PROTECTED", sku_status=SKU_STATUS_CONFIRMED,
-        title="完整本地商品", price="17.00",
-        source="本地兜底:nbdeli", producer="customer-prewarm-local",
-        succeeded_at="2026-09-28T00:00:00+00:00",
-        preserve_current_if=is_usable_prewarm_cache_entry,
-    )
-    assert shared_cache.lookup_current("nbdeli", url)["entry"]["id"] == local["id"]
-
-    upgrade_upstream_sku_evidence(prewarm_store, shared_cache, source=SOURCE)
-
-    current = shared_cache.lookup_current("nbdeli", url)["entry"]
-    assert current["id"] == local["id"]
-    assert current["sku_status"] == SKU_STATUS_CONFIRMED

@@ -132,7 +132,6 @@ from app.services.customer_reference_routing import (
 )
 from app.services.incremental_audit_runtime import DEFAULT_RUNTIME_ROOT
 from app.services.shared_crawl_cache import (
-    PRODUCER_CUSTOMER_PREWARM_LOCAL,
     PRODUCER_CUSTOMER_PREWARM_ZHAOSHANG,
     PRODUCER_DAILY_INTERNET,
     PRODUCER_MANUAL_RECRAWL_STAPLES,
@@ -143,7 +142,6 @@ from app.services.shared_crawl_cache import (
 from app.services.staples_prewarm import (
     STAPLES_JOB_STATE_FAILED,
     STAPLES_JOB_STATE_PENDING,
-    STAPLES_JOB_STATE_RUNNING,
     STAPLES_JOB_STATE_RETRY_WAIT,
 )
 
@@ -167,7 +165,7 @@ _REMOTE_RUNNING_JOB_STATES = frozenset(
 # remote_jobs states that will never progress further on their own.
 _REMOTE_TERMINAL_JOB_STATES = frozenset({"COMPLETED", "FAILED"})
 _FAILURE_CANDIDATE_STATUSES = frozenset({CACHE_STATUS_ROUTING_BLOCKED, CACHE_STATUS_MANUAL_SKIP})
-_STAPLES_RUNNING_JOB_STATES = frozenset({STAPLES_JOB_STATE_RUNNING})
+_STAPLES_RUNNING_JOB_STATES = frozenset({STAPLES_JOB_STATE_PENDING, STAPLES_JOB_STATE_RETRY_WAIT})
 
 # ---- source/producer classification (single authority, B3) ----------------------
 #
@@ -180,7 +178,6 @@ _STAPLES_RUNNING_JOB_STATES = frozenset({STAPLES_JOB_STATE_RUNNING})
 # Class values: the exact set the source filter and the UI select accept.
 CLASS_DAILY_INTERNET = "daily-internet"
 CLASS_CUSTOMER_PREWARM_ZHAOSHANG = "customer-prewarm-zhaoshang"
-CLASS_CUSTOMER_PREWARM_LOCAL = "customer-prewarm-local"
 CLASS_STAPLES_LOCAL_PREWARM = "staples-local-prewarm"
 CLASS_MANUAL_RECRAWL = "manual-recrawl"
 CLASS_OTHER = "other"
@@ -189,7 +186,6 @@ CLASS_OTHER = "other"
 _CLASS_BY_PRODUCER = {
     PRODUCER_DAILY_INTERNET: CLASS_DAILY_INTERNET,
     PRODUCER_CUSTOMER_PREWARM_ZHAOSHANG: CLASS_CUSTOMER_PREWARM_ZHAOSHANG,
-    PRODUCER_CUSTOMER_PREWARM_LOCAL: CLASS_CUSTOMER_PREWARM_LOCAL,
     PRODUCER_STAPLES_LOCAL: CLASS_STAPLES_LOCAL_PREWARM,
     PRODUCER_MANUAL_RECRAWL_STAPLES: CLASS_MANUAL_RECRAWL,
     PRODUCER_MANUAL_RECRAWL_ZHAOSHANG: CLASS_MANUAL_RECRAWL,
@@ -213,7 +209,7 @@ _SKU_LABELS = {
 _CACHE_STATUS_LABELS = {
     CACHE_STATUS_PENDING_LOOKUP: "待查询",
     CACHE_STATUS_PENDING_PREWARM: "待预爬",
-    CACHE_STATUS_STAPLES_PENDING: "等待史泰博本地预爬",
+    CACHE_STATUS_STAPLES_PENDING: "史泰博预爬中",
     CACHE_STATUS_REMOTE_DISPATCHED: "招商局已派发",
     CACHE_STATUS_REMOTE_REUSED: "招商局复用中",
     CACHE_STATUS_CACHE_HIT: "缓存命中",
@@ -700,7 +696,6 @@ def _candidate_view(paths: SimpleNamespace) -> dict[str, Any]:
         "candidates": [],
         "documents": {},
         "staples_jobs": {},
-        "local_jobs": {},
         "cache_by_identity": {},
         "cache_ro": None,
         "job_links": {},
@@ -712,13 +707,6 @@ def _candidate_view(paths: SimpleNamespace) -> dict[str, Any]:
         candidates = _scan(prewarm, "prewarm_store", available, reasons, _load_candidates)
         view["documents"] = _load_day_document_ids(view, prewarm)
         view["staples_jobs"] = _load_staples_jobs_best_effort(prewarm, reasons)
-        try:
-            view["local_jobs"] = {
-                (str(row["mall_key"]), str(row["lookup_url"])): dict(row)
-                for row in prewarm.execute("SELECT * FROM prewarm_local_jobs").fetchall()
-            }
-        except sqlite3.Error:
-            view["local_jobs"] = {}
         day_ids = _load_day_candidate_ids(view, prewarm)
         # Single scope cut: summary / list / detail all iterate these rows only.
         view["candidates"] = [
@@ -916,7 +904,7 @@ def build_prewarm_dashboard_summary(
                     )
                     if source_class == CLASS_DAILY_INTERNET:
                         kpi["daily_internet_hit_count"] += 1
-                    elif source_class in (CLASS_STAPLES_LOCAL_PREWARM, CLASS_CUSTOMER_PREWARM_ZHAOSHANG, CLASS_CUSTOMER_PREWARM_LOCAL):
+                    elif source_class in (CLASS_STAPLES_LOCAL_PREWARM, CLASS_CUSTOMER_PREWARM_ZHAOSHANG):
                         kpi["prewarm_new_success_count"] += 1
                     elif source_class == CLASS_MANUAL_RECRAWL:
                         kpi["manual_recrawl_hit_count"] += 1
@@ -926,7 +914,9 @@ def build_prewarm_dashboard_summary(
                             kpi["historical_cache_hit_count"] += 1
 
             staples_job = view["staples_jobs"].get(candidate_id) or {}
-            if staples_job.get("state") in _STAPLES_RUNNING_JOB_STATES:
+            if status == CACHE_STATUS_STAPLES_PENDING or (
+                staples_job.get("state") in _STAPLES_RUNNING_JOB_STATES
+            ):
                 kpi["staples_running_count"] += 1
 
             if status in _FAILURE_CANDIDATE_STATUSES:
@@ -1042,7 +1032,6 @@ def _build_link_row(
     current: Mapping[str, Any] | None,
     staples_job: Mapping[str, Any],
     remote_job: Mapping[str, Any],
-    local_job: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     if current is not None:
         source_class = classify_crawl_producer(current["source"], current.get("producer"))
@@ -1052,37 +1041,6 @@ def _build_link_row(
         source_class = None
         producer = None
         sku_status = None
-    label = cache_status_label(candidate["cache_status"])
-    if str(candidate["cache_status"]) == CACHE_STATUS_STAPLES_PENDING:
-        label = {
-            STAPLES_JOB_STATE_RUNNING: "史泰博本地预爬中",
-            STAPLES_JOB_STATE_FAILED: "史泰博本地预爬失败",
-            "SUCCESS": "史泰博本地预爬成功",
-        }.get(str(staples_job.get("state") or ""), "等待史泰博本地预爬")
-    elif local_job is not None:
-        local_state = str(local_job.get("state") or "")
-        if str(local_job.get("reason") or "") == "CACHE_ENRICHMENT":
-            label = {
-                "SCRIPT_MISSING": "缓存不完整·缺少本地补全能力",
-                "PENDING": "等待本地补全",
-                "CLAIMED": "本地补全中",
-                "RETRY_WAIT": "本地补全待重试",
-                "SUCCESS": "本地补全成功",
-                "FAILED": "本地补全失败",
-                "RISK_STOP": "本地补全风控暂停",
-                "CACHE_HIT": "缓存已补全",
-            }.get(local_state, label)
-        else:
-            label = {
-                "SCRIPT_MISSING": "缺少本地爬虫支持",
-                "PENDING": "等待本地预爬",
-                "CLAIMED": "本地预爬中",
-                "RETRY_WAIT": "本地预爬待重试",
-                "SUCCESS": "本地预爬成功",
-                "FAILED": "本地预爬失败",
-                "RISK_STOP": "本地预爬风控暂停",
-                "CACHE_HIT": "缓存命中",
-            }.get(local_state, label)
     return {
         "candidate_id": int(candidate["id"]),
         "document_ids": list(document_ids),
@@ -1090,7 +1048,7 @@ def _build_link_row(
         "mall": str(candidate["mall"] or ""),
         "original_url": str(candidate["original_url"] or ""),
         "cache_status": str(candidate["cache_status"]),
-        "cache_status_label": label,
+        "cache_status_label": cache_status_label(candidate["cache_status"]),
         "match_level": candidate["match_level"],
         "source_class": source_class,
         "producer": producer,
@@ -1152,8 +1110,6 @@ def list_prewarm_links(
                     current,
                     staples_job,
                     remote_job,
-                    view["local_jobs"].get((str(candidate["mall"]), str(candidate["lookup_url"])))
-                    or next((job for (mall, url), job in view["local_jobs"].items() if url == str(candidate["lookup_url"])), None),
                 )
             )
         total = len(rows)
@@ -1206,17 +1162,6 @@ def get_prewarm_link_detail(
         current = _current_cache_row(candidate, view)
         staples_job = view["staples_jobs"].get(wanted) or {}
         remote_job = _remote_job_for(view, candidate)
-        local_job = (
-            view["local_jobs"].get((str(candidate["mall"]), str(candidate["lookup_url"])))
-            or next(
-                (job for (_mall, url), job in view["local_jobs"].items()
-                 if url == str(candidate["lookup_url"])), None,
-            )
-        )
-        local_label = _build_link_row(
-            candidate, view["documents"].get(wanted) or [], current,
-            staples_job, remote_job, local_job,
-        )["cache_status_label"]
 
         history: list[dict[str, Any]] = []
         cache = view["connections"].get("shared_cache")
@@ -1285,7 +1230,7 @@ def get_prewarm_link_detail(
             "routing_url": candidate.get("routing_url"),
             "route": route,
             "cache_status": str(candidate["cache_status"]),
-            "cache_status_label": local_label,
+            "cache_status_label": cache_status_label(candidate["cache_status"]),
             "match_level": candidate["match_level"],
             "resolved_identity_id": candidate["resolved_identity_id"],
             "document_ids": list(view["documents"].get(wanted) or []),
@@ -1305,17 +1250,6 @@ def get_prewarm_link_detail(
                 "updated_at": staples_job.get("updated_at"),
             }
             if staples_job
-            else None,
-            "local_job": {
-                "state": local_job.get("state"),
-                "reason": local_job.get("reason"),
-                "attempt_count": local_job.get("attempt_count"),
-                "next_retry_at": local_job.get("next_retry_at"),
-                "crawler_revision": local_job.get("crawler_revision"),
-                "error_text": local_job.get("error_text"),
-                "updated_at": local_job.get("updated_at"),
-            }
-            if local_job
             else None,
             "available": dict(view["available"]),
             "degraded": degraded,

@@ -65,7 +65,6 @@ class AliasConflictError(RuntimeError):
 PRODUCER_DAILY_INTERNET = "daily-internet"
 PRODUCER_CUSTOMER_PREWARM_ZHAOSHANG = "customer-prewarm-zhaoshang"
 PRODUCER_STAPLES_LOCAL = "staples-local"
-PRODUCER_CUSTOMER_PREWARM_LOCAL = "customer-prewarm-local"
 PRODUCER_MANUAL_RECRAWL_STAPLES = "manual-recrawl-staples"
 PRODUCER_MANUAL_RECRAWL_ZHAOSHANG = "manual-recrawl-zhaoshang"
 
@@ -517,8 +516,6 @@ class SharedCrawlCache:
         payload: Mapping[str, Any] | None = None,
         document_id: str | None = None,
         producer: str | None = None,
-        preserve_valid_current: bool = False,
-        preserve_current_if: Callable[[Mapping[str, Any]], bool] | None = None,
     ) -> dict[str, Any]:
         """Record one successful crawl as a new append-only evidence row.
 
@@ -578,7 +575,6 @@ class SharedCrawlCache:
         now = self._utcnow()
 
         with self._transaction(immediate=True) as connection:
-            force_replace_current = False
             identity_id = self._resolve_or_create_identity(
                 connection,
                 mall_value,
@@ -587,23 +583,6 @@ class SharedCrawlCache:
                 returned=returned_value,
                 canonical=canonical_value,
             )
-            if preserve_valid_current or preserve_current_if is not None:
-                prior = connection.execute(
-                    "SELECT * FROM crawl_results WHERE identity_id=? AND is_current=1", (identity_id,),
-                ).fetchone()
-                if prior is not None:
-                    prior_result = self._result_row(prior)
-                    if preserve_current_if is not None:
-                        if preserve_current_if(prior_result):
-                            return prior_result  # type: ignore[return-value]
-                        force_replace_current = True
-                    if preserve_valid_current and prior["price"] is not None:
-                        try:
-                            prior_price = Decimal(str(prior["price"]))
-                        except (ValueError, ArithmeticError):
-                            prior_price = Decimal(0)
-                        if prior_price.is_finite() and prior_price > 0:
-                            return prior_result  # type: ignore[return-value]
 
             # Register every distinct URL of this success as an alias of the
             # identity; a URL owned by another identity fails the whole write.
@@ -665,7 +644,7 @@ class SharedCrawlCache:
 
             # Current election: the newest (succeeded_at, id) wins; a late
             # arrival with an older succeeded_at never steals current.
-            becomes_current = force_replace_current or current is None or (succeeded_value, new_id) > (
+            becomes_current = current is None or (succeeded_value, new_id) > (
                 str(current["succeeded_at"]),
                 int(current["id"]),
             )
