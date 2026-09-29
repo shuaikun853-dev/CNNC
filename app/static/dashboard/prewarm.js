@@ -93,6 +93,10 @@
     return "<b>" + esc(label) + "</b><span>" + valueHtml + "</span>";
   }
   function kvText(v) { return esc(v === null || v === undefined || v === "" ? "—" : v); }
+  function sourceClassLabel(value) {
+    const labels = {"customer-prewarm-local": "本地脚本预爬"};
+    return labels[value] || value;
+  }
 
   // ---- operator-context 引导(仅 POST 需要;GET 流程不依赖) ----
   function ensureToken() {
@@ -213,7 +217,7 @@
         '<td class="pw-url mono" title="' + esc(link.original_url || "") + '">' + esc(link.original_url || "—") + "</td>" +
         '<td><span class="' + cacheBadgeClass(link.cache_status) + '">' + esc(statusLabel) + "</span></td>" +
         "<td>" + kvText(link.match_level) + "</td>" +
-        "<td>" + kvText(link.source_class) + "</td>" +
+        "<td>" + kvText(sourceClassLabel(link.source_class)) + "</td>" +
         '<td class="pw-title">' + kvText(link.title) + "</td>" +
         '<td class="num">' + (link.price === null || link.price === undefined || link.price === "" ? "—" : esc(link.price)) + "</td>" +
         '<td class="mono">' + kvText(link.crawl_id) + "</td>" +
@@ -289,7 +293,7 @@
       kvRow("real_sku_id", kvText(cur.real_sku_id)) +
       kvRow("SKU状态", skuLabel ? '<span class="' + skuCls + '">' + esc(skuPrefix + skuLabel) + "</span>" : "—") +
       kvRow("评论数", kvText(cur.comment_count)) +
-      kvRow("来源", kvText(cur.source_class || cur.source)) +
+      kvRow("来源", kvText(sourceClassLabel(cur.source_class || cur.source))) +
       kvRow("成功时间", esc(fmtShanghaiDateTime(cur.succeeded_at)));
     const rj = (d && d.remote_job) || null;
     $("#pw-d-remote").innerHTML = rj
@@ -303,7 +307,7 @@
       : kvRow("—", "—");
     const hist = Array.isArray(d && d.history) ? d.history : [];
     $("#pw-history").innerHTML = hist.map((h) => {
-      const bits = [h.source_class, h.title, h.price, h.real_sku_id, h.sku_status_label || h.sku_status]
+      const bits = [sourceClassLabel(h.source_class), h.title, h.price, h.real_sku_id, h.sku_status_label || h.sku_status]
         .filter((x) => x !== null && x !== undefined && x !== "");
       return '<li' + (h.is_current ? ' class="current"' : "") + ">" +
         "<time>" + esc(fmtShanghaiDateTime(h.succeeded_at)) + "</time>" +

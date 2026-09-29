@@ -105,7 +105,7 @@ from scripts.zhaoshang_mall_mapping import ZhaoshangMallMapping
 
 # ---- lifecycle budget constants (plan WS-A) ---------------------------------
 
-RECONCILE_DEAD_THRESHOLD = 4
+from app.services.submit_reconcile_policy import RECONCILE_DEAD_THRESHOLD
 REDISPATCH_DAILY_CAP = 2
 HARVEST_PER_PASS = 3
 MANUAL_RECOVERY_PER_PASS = 1
@@ -392,6 +392,7 @@ def _collect_redispatch_candidates(
     dead_threshold: int,
     daily_cap: int,
     phase_errors: list[str],
+    prefer_local_handoff: bool = False,
 ) -> dict[str, Any]:
     """Dead-job candidates grouped by mall, plus the budget-blocked set.
 
@@ -439,6 +440,19 @@ def _collect_redispatch_candidates(
             ):
                 continue  # cache mirror/absorb owns an already successful URL
             mall = _candidate_mall(candidate, mappings)
+            if prefer_local_handoff:
+                from app.services.local_crawler_capability import capability_for_url
+                from app.services.submit_reconcile_policy import submit_absence_ready
+
+                url = str(candidate.get("lookup_url") or candidate.get("original_url") or "")
+                capability = capability_for_url(mall, url, "prewarm")
+                state = str(job_row.get("state") or "")
+                unknown_ready = (
+                    state == "SUBMIT_UNKNOWN"
+                    and submit_absence_ready(job_row)
+                )
+                if capability is not None and (state != "SUBMIT_UNKNOWN" or unknown_ready):
+                    continue
             if not any(m.mall_key == mall for m in mappings):
                 blocked.append({"candidate_id": candidate_id, "reason": "mall_mapping_missing"})
                 continue
@@ -992,6 +1006,7 @@ def run_redispatch_phase(
     summary: dict[str, Any],
     dead_threshold: int = RECONCILE_DEAD_THRESHOLD,
     daily_cap: int = REDISPATCH_DAILY_CAP,
+    prefer_local_handoff: bool = False,
 ) -> None:
     """Create fresh remote work for candidates whose bound job is dead.
 
@@ -1022,6 +1037,7 @@ def run_redispatch_phase(
         dead_threshold=dead_threshold,
         daily_cap=daily_cap,
         phase_errors=phase_errors,
+        prefer_local_handoff=prefer_local_handoff,
     )
     summary["redispatch_blocked"] = len(collected["blocked"])
     for blocked in collected["blocked"]:

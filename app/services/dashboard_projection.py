@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from typing import Mapping
+from urllib.parse import urlparse
 
 from app.services.customer_price_semantics import DETAIL_MAX_ATTEMPTS_DEFAULT
+from app.services.local_crawler_capability import capability_for_url
 from app.services.snapshot_membership import membership_source_id, snapshot_row_expression
 
 
@@ -344,6 +346,9 @@ from app.services.remote_running_recovery import (
     decode_recovery_evidence,
 )
 from app.services.remote_diagnostics import sanitize_remote_diagnostic
+from app.services.page_price_semantics import (
+    is_local_fallback_success, remote_job_is_closed_by_local_fallback,
+)
 from app.services.recovery.harvest import is_terminal_nonretryable_priority_manual_family
 # 生产语义权威:finalize 对 RECOVERY_EXHAUSTED durable proof 的接受判定唯一来源
 # (app/workflows/incremental_price_audit_finalize.py::_valid_recovery_exhausted_evidence)。
@@ -353,7 +358,7 @@ from app.workflows.incremental_price_audit_finalize import _valid_recovery_exhau
 _STATE_CN = {
     "SUBMIT_INTENT": ("等待提交", "wait"), "PRIORITY_PENDING": ("等待提优", "wait"),
     "SUBMITTED": ("等待执行", "wait"), "RUNNING": ("执行中", "run"), "EXPORTED": ("等待回收", "wait"),
-    "COMPLETED": ("已完成", "ok"), "SUBMIT_UNKNOWN": ("提交结果待确认", "warn"),
+    "COMPLETED": ("已完成", "ok"), "SUBMIT_UNKNOWN": ("招商局任务提交状态不明 · 自动对账中", "warn"),
     "MANUAL_REQUIRED": ("需要人工检查", "err"), "RECOVERY_EXHAUSTED": ("自动恢复已用尽", "err"),
     "SUPERSEDED": ("已被人工重建替代", "warn"),
 }
@@ -476,12 +481,15 @@ def project_remote_jobs(state_path: Path, business_date: str) -> list[dict]:
         if run is None:
             return []
         run_id = int(run["id"])
-        counts = {int(r["remote_job_id"] or 0): (int(r["total"]), int(r["success"]))
-                  for r in con.execute(
-                      """SELECT remote_job_id, COUNT(*) AS total,
-                                SUM(CASE WHEN state='SUCCESS' THEN 1 ELSE 0 END) AS success
-                         FROM crawl_work WHERE run_id=? AND remote_job_id IS NOT NULL GROUP BY remote_job_id""",
-                      (run_id,))}
+        crawls_by_job: dict[int, list[dict]] = {}
+        for crawl in con.execute(
+            "SELECT * FROM crawl_work WHERE run_id=? AND remote_job_id IS NOT NULL ORDER BY id", (run_id,),
+        ):
+            crawls_by_job.setdefault(int(crawl["remote_job_id"]), []).append(dict(crawl))
+        counts = {
+            job_id: (len(crawls), sum(crawl["state"] == "SUCCESS" for crawl in crawls))
+            for job_id, crawls in crawls_by_job.items()
+        }
         jobs = []
         for row in con.execute("SELECT * FROM remote_jobs WHERE run_id=? ORDER BY id", (run_id,)):
             evidence = decode_recovery_evidence(row["recovery_evidence_json"])
@@ -490,6 +498,62 @@ def project_remote_jobs(state_path: Path, business_date: str) -> list[dict]:
             recovering = str(row["state"]) == "RUNNING" and isinstance(restart, dict) \
                 and str(restart.get("phase")) == "ENABLE_CONFIRMED"
             cn, pill = _STATE_CN.get(str(row["state"]), (str(row["state"]), "warn"))
+            job_crawls = crawls_by_job.get(int(row["id"]), [])
+            local_resolution = None
+            script_missing: list[dict] = []
+            if remote_job_is_closed_by_local_fallback(job_crawls):
+                cn, pill = "本地兜底已完成", "ok"
+                local_crawls = [crawl for crawl in job_crawls if is_local_fallback_success(crawl)]
+                local_resolution = {
+                    "mall_keys": sorted({str(crawl["mall_key"]) for crawl in local_crawls}),
+                    "remote_state": str(row["state"]),
+                    "remote_error": sanitize_remote_diagnostic(row["error_text"]),
+                }
+                try:
+                    local_rows = con.execute(
+                        """SELECT f.crawler_revision, f.completed_at
+                             FROM local_fallback_work f
+                             JOIN crawl_work c ON c.id=f.crawl_work_id
+                            WHERE c.remote_job_id=? AND f.state='SUCCESS'""",
+                        (int(row["id"]),),
+                    ).fetchall()
+                    local_resolution["crawler_revisions"] = sorted({
+                        str(item["crawler_revision"]) for item in local_rows if item["crawler_revision"]
+                    })
+                    local_resolution["completed_at"] = max(
+                        (str(item["completed_at"]) for item in local_rows if item["completed_at"]),
+                        default=None,
+                    )
+                except sqlite3.Error:
+                    local_resolution["crawler_revisions"] = []
+                    local_resolution["completed_at"] = None
+            elif str(row["state"]) in {"MANUAL_REQUIRED", "TERMINAL_FAILED", "COMPLETED"}:
+                unresolved = [crawl for crawl in job_crawls if str(crawl["state"]) != "SUCCESS"]
+                missing: dict[tuple[str, str], int] = {}
+                for crawl in unresolved:
+                    state = str(crawl["state"])
+                    error = str(crawl.get("error_text") or "").lower()
+                    if state not in {"NO_RESULT", "TERMINAL_FAILED"} and not (
+                        state == "MANUAL_REQUIRED" and "exact sql result identity matched 0 of" in error
+                    ):
+                        break
+                    mall = str(crawl["mall_key"] or "")
+                    url = str(crawl["exact_url"] or "")
+                    parsed = urlparse(url)
+                    if parsed.scheme != "https" or not parsed.hostname:
+                        break
+                    if capability_for_url(mall, url, "step1") is not None:
+                        break
+                    key = (mall, parsed.hostname)
+                    missing[key] = missing.get(key, 0) + 1
+                else:
+                    if missing:
+                        cn, pill = "缺少本地爬虫支持", "warn"
+                        script_missing = [
+                            {"mall_key": mall, "host": host, "url_count": count,
+                             "next_action": "开发并验证生产可用的本地爬虫 adapter"}
+                            for (mall, host), count in sorted(missing.items())
+                        ]
             recovery_attempts = int(row["recovery_attempts"] or 0)
             exhausted_valid = None
             if str(row["state"]) == "RECOVERY_EXHAUSTED":
@@ -506,8 +570,10 @@ def project_remote_jobs(state_path: Path, business_date: str) -> list[dict]:
             jobs.append({
                 "id": int(row["id"]), "mall_key": str(row["mall_key"] or ""),
                 "task_name": str(row["task_name"] or ""), "state": str(row["state"]),
-                "state_cn": (cn + " · 自动恢复中") if recovering else cn,
-                "pill": "run" if recovering else pill, "subtasks": subtasks,
+                "state_cn": (cn + " · 自动恢复中") if recovering and local_resolution is None else cn,
+                "pill": "run" if recovering and local_resolution is None else pill, "subtasks": subtasks,
+                "local_resolution": local_resolution,
+                "script_missing": script_missing,
                 "created_at": row["created_at"], "updated_at": row["updated_at"],
                 "harvest_attempts": int(row["harvest_attempts"] or 0), "recovering": recovering,
                 "recovery_attempts": recovery_attempts,

@@ -149,6 +149,23 @@ CREATE TABLE IF NOT EXISTS prewarm_lifecycle_cursors (
     cursor_value TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS prewarm_local_jobs (
+    id INTEGER PRIMARY KEY,
+    mall_key TEXT NOT NULL,
+    lookup_url TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'PENDING',
+    reason TEXT NOT NULL,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    claim_tick_id TEXT,
+    claim_at TEXT,
+    next_retry_at TEXT,
+    crawler_revision TEXT,
+    result_id INTEGER,
+    error_text TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(mall_key, lookup_url)
+);
 """
 
 CACHE_STATUS_PENDING_LOOKUP = "PENDING_LOOKUP"
@@ -331,6 +348,16 @@ class CustomerPrewarmStore:
                 connection.execute(
                     "ALTER TABLE prewarm_candidates ADD COLUMN remote_job_id INTEGER"
                 )
+            local_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(prewarm_local_jobs)")
+            }
+            for name in ("claim_at", "next_retry_at"):
+                if name not in local_columns:
+                    connection.execute(f"ALTER TABLE prewarm_local_jobs ADD COLUMN {name} TEXT")
+            connection.execute(
+                """UPDATE prewarm_local_jobs SET claim_at=updated_at
+                   WHERE state='CLAIMED' AND claim_at IS NULL"""
+            )
             # Issue #13 Round 2 bootstrap: derive per-day observations from the
             # existing document-day evidence (prewarm_links × documents'
             # business_date).  INSERT OR IGNORE keeps this idempotent on every
@@ -930,6 +957,115 @@ class CustomerPrewarmStore:
                 "SELECT * FROM prewarm_candidates WHERE id=?", (int(candidate_id),)
             ).fetchone()
         return dict(row) if row is not None else None
+
+    def ensure_local_job(self, mall_key: str, lookup_url: str, reason: str) -> dict[str, Any]:
+        self._assert_writable()
+        mall = self._require_text(mall_key, "mall_key")
+        url = self._require_text(lookup_url, "lookup_url")
+        why = self._require_text(reason, "reason")
+        now = self._utcnow()
+        with self._transaction(immediate=True) as connection:
+            connection.execute(
+                """INSERT OR IGNORE INTO prewarm_local_jobs
+                   (mall_key,lookup_url,reason,created_at,updated_at) VALUES (?,?,?,?,?)""",
+                (mall, url, why, now, now),
+            )
+            row = connection.execute(
+                "SELECT * FROM prewarm_local_jobs WHERE mall_key=? AND lookup_url=?", (mall, url),
+            ).fetchone()
+            return dict(row)
+
+    def mark_local_script_missing(self, mall_key: str, lookup_url: str, reason: str) -> dict[str, Any]:
+        job = self.ensure_local_job(mall_key, lookup_url, reason)
+        with self._transaction(immediate=True) as connection:
+            connection.execute(
+                """UPDATE prewarm_local_jobs SET state='SCRIPT_MISSING', error_text=?, updated_at=?
+                    WHERE id=? AND state IN ('PENDING','SCRIPT_MISSING')""",
+                (reason, self._utcnow(), int(job["id"])),
+            )
+            return dict(connection.execute("SELECT * FROM prewarm_local_jobs WHERE id=?", (int(job["id"]),)).fetchone())
+
+    def make_local_job_available(self, job_id: int) -> None:
+        self._assert_writable()
+        with self._transaction(immediate=True) as connection:
+            connection.execute(
+                """UPDATE prewarm_local_jobs SET state='PENDING', error_text=NULL, updated_at=?
+                    WHERE id=? AND state='SCRIPT_MISSING'""",
+                (self._utcnow(), int(job_id)),
+            )
+
+    def local_jobs(self) -> list[dict[str, Any]]:
+        with self._reader() as connection:
+            return [dict(row) for row in connection.execute("SELECT * FROM prewarm_local_jobs ORDER BY id")]
+
+    def recover_stale_local_claims(self, tick_id: str, *, lease_seconds: int = 150, max_attempts: int = 3) -> int:
+        """A crashed attempt counts; only an expired foreign claim can be reused."""
+        self._assert_writable()
+        tick = self._require_text(tick_id, "tick_id")
+        cutoff = (datetime.fromisoformat(tick).astimezone(UTC) - timedelta(seconds=lease_seconds)).isoformat(timespec="microseconds")
+        with self._transaction(immediate=True) as connection:
+            changed = connection.execute(
+                """UPDATE prewarm_local_jobs
+                   SET state=CASE WHEN attempt_count>=? THEN 'FAILED' ELSE 'PENDING' END,
+                       error_text='CLAIM_LEASE_EXPIRED', claim_tick_id=NULL, claim_at=NULL,
+                       next_retry_at=NULL, updated_at=?
+                   WHERE state='CLAIMED' AND claim_at<=? AND claim_tick_id<>?""",
+                (max_attempts, tick, cutoff, tick),
+            )
+            return changed.rowcount
+
+    def claim_local_job(self, job_id: int, tick_id: str, *, max_attempts: int = 3) -> dict[str, Any] | None:
+        self._assert_writable()
+        tick = self._require_text(tick_id, "tick_id")
+        claim_at = datetime.fromisoformat(tick).astimezone(UTC).isoformat(timespec="microseconds")
+        with self._transaction(immediate=True) as connection:
+            changed = connection.execute(
+                """UPDATE prewarm_local_jobs
+                      SET state='CLAIMED', attempt_count=attempt_count+1,
+                          claim_tick_id=?, claim_at=?, next_retry_at=NULL, updated_at=?
+                    WHERE id=? AND attempt_count<? AND
+                          (state='PENDING' OR (state='RETRY_WAIT' AND next_retry_at<=?))""",
+                (tick, claim_at, claim_at, int(job_id), max_attempts, claim_at),
+            )
+            if changed.rowcount != 1:
+                return None
+            return dict(connection.execute("SELECT * FROM prewarm_local_jobs WHERE id=?", (int(job_id),)).fetchone())
+
+    def settle_local_job(
+        self, job_id: int, tick_id: str, *, state: str,
+        result_id: int | None = None, revision: str | None = None,
+        error: str | None = None, next_retry_at: str | None = None,
+    ) -> dict[str, Any]:
+        self._assert_writable()
+        if state not in {"SUCCESS", "FAILED", "RISK_STOP", "CACHE_HIT", "RETRY_WAIT"}:
+            raise ValueError("invalid local prewarm settlement")
+        if (state == "RETRY_WAIT") != (next_retry_at is not None):
+            raise ValueError("retry wait requires a next retry time")
+        with self._transaction(immediate=True) as connection:
+            changed = connection.execute(
+                """UPDATE prewarm_local_jobs
+                      SET state=?, result_id=?, crawler_revision=?, error_text=?,
+                          next_retry_at=?, claim_at=NULL, claim_tick_id=NULL, updated_at=?
+                    WHERE id=? AND state='CLAIMED' AND claim_tick_id=?""",
+                (state, result_id, revision, error, next_retry_at, tick_id, int(job_id), tick_id),
+            )
+            if changed.rowcount != 1:
+                raise RuntimeError("local prewarm claim was not owned by this pass")
+            return dict(connection.execute("SELECT * FROM prewarm_local_jobs WHERE id=?", (int(job_id),)).fetchone())
+
+    def defer_local_job(self, job_id: int, tick_id: str) -> None:
+        self._assert_writable()
+        with self._transaction(immediate=True) as connection:
+            changed = connection.execute(
+                """UPDATE prewarm_local_jobs
+                      SET state='PENDING', attempt_count=attempt_count-1,
+                          claim_tick_id=NULL, claim_at=NULL, next_retry_at=NULL, updated_at=?
+                    WHERE id=? AND state='CLAIMED' AND claim_tick_id=?""",
+                (self._utcnow(), int(job_id), tick_id),
+            )
+            if changed.rowcount != 1:
+                raise RuntimeError("local prewarm defer requires this pass's claim")
+
 
     def candidates(
         self, cache_status: str | None = None, *, limit: int | None = None

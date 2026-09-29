@@ -22,6 +22,7 @@ def test_prewarm_html_served_with_key_hooks():
     assert 'data-testid="history-timeline"' in text
     assert 'data-testid="recrawl-button"' in text
     assert 'id="recrawl-route-hint"' in text
+    assert '<option value="customer-prewarm-local">本地脚本预爬</option>' in text
     # 多页导航:预爬页激活项指向自身
     assert '<a class="nav-link active" href="/dashboard/prewarm">客户链接预爬</a>' in text
 
@@ -62,3 +63,5 @@ def test_prewarm_js_served_without_external_src():
     assert "reference_link_count" in text
     assert "X-Dashboard-Action-Token" in text
     assert "/dashboard/api/prewarm/links" in text
+    assert '"customer-prewarm-local": "本地脚本预爬"' in text
+    assert "sourceClassLabel(link.source_class)" in text

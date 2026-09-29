@@ -2977,6 +2977,8 @@ class DailyAuditStore:
             placeholders = ",".join("?" for _ in malls)
             rows = connection.execute(
                 f"""SELECT c.*, r.created_at AS remote_started_at,
+                            r.state AS remote_state, r.post_attempted,
+                            r.remote_identity, r.recovery_attempts,
                             f.id AS fallback_id, f.state AS fallback_state,
                             f.last_remote_check_at, f.attempt_count,
                             f.last_attempt_tick_id
@@ -3024,7 +3026,7 @@ class DailyAuditStore:
         max_attempts: int = 2,
     ) -> dict[str, Any] | None:
         """Atomically claim one exact URL; a second process receives ``None``."""
-        if eligible_reason not in {"DAYTIME_60M", "PEAK_3M", "AFTER_1800"}:
+        if eligible_reason not in {"DAYTIME_60M", "PEAK_3M", "AFTER_1800", "TERMINAL_REMOTE_FAILURE", "SUBMIT_ABSENCE_PROVEN"}:
             raise ValueError("unknown local fallback eligibility reason")
         claimed = self._utc_timestamp(claimed_at, field="claimed_at")
         assert claimed is not None
@@ -3037,6 +3039,19 @@ class DailyAuditStore:
             assert crawl is not None
             if crawl["state"] == "SUCCESS":
                 return None
+            if eligible_reason == "TERMINAL_REMOTE_FAILURE":
+                error = str(crawl["error_text"] or "").lower()
+                if crawl["state"] not in {"TERMINAL_FAILED", "NO_RESULT"} and not (
+                    crawl["state"] == "MANUAL_REQUIRED"
+                    and "exact sql result identity matched 0 of" in error
+                ):
+                    return None
+            if eligible_reason == "SUBMIT_ABSENCE_PROVEN":
+                from app.services.submit_reconcile_policy import submit_absence_ready
+
+                job = connection.execute("SELECT * FROM remote_jobs WHERE id=?", (crawl["remote_job_id"],)).fetchone()
+                if job is None or not submit_absence_ready(dict(job)):
+                    return None
             work = connection.execute(
                 "SELECT * FROM local_fallback_work WHERE crawl_work_id=?", (crawl_work_id,)
             ).fetchone()

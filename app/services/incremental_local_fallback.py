@@ -17,13 +17,17 @@ from zoneinfo import ZoneInfo
 
 from openpyxl import Workbook, load_workbook
 
-from app.services.daily_audit_store import DailyAuditStore, LeaseToken
+from app.services.daily_audit_store import DailyAuditStore, LeaseToken, LeaseUnavailable
+from app.services.global_crawler_lock import global_crawler_lock
 from app.services.page_price_semantics import valid_page_price_result
+from app.services.submit_reconcile_policy import submit_absence_ready
 from scripts.filesystem_safety import is_reparse_point
 
 DAYTIME_60M = "DAYTIME_60M"
 PEAK_3M = "PEAK_3M"
 AFTER_1800 = "AFTER_1800"
+TERMINAL_REMOTE_FAILURE = "TERMINAL_REMOTE_FAILURE"
+SUBMIT_ABSENCE_PROVEN = "SUBMIT_ABSENCE_PROVEN"
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 SUPPORTED_MALLS = frozenset({
     "nbdeli", "guangbo", "ofs", "lxwlmall", "qstbg", "ycw", "comix", "tima",
@@ -153,6 +157,16 @@ def eligibility_reason(
     return None
 
 
+def _proven_terminal_failure(row: Mapping[str, Any]) -> bool:
+    state = str(row.get("state") or "")
+    if state in {"TERMINAL_FAILED", "NO_RESULT"}:
+        return True
+    if state != "MANUAL_REQUIRED":
+        return False
+    error = str(row.get("error_text") or "").lower()
+    return "exact sql result identity matched 0 of" in error
+
+
 def _metrics(store: DailyAuditStore, token: LeaseToken) -> dict[str, Any]:
     rows = store.list_local_fallback_work(token)
     unique: dict[tuple[str, str], dict[str, Any]] = {}
@@ -231,6 +245,8 @@ def read_crawler_output(
     path: Path,
     site: str,
     expected_urls: Sequence[str],
+    *,
+    allowed_hosts: frozenset[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Strictly reconcile one child workbook with its locked exact URLs."""
     expected = list(expected_urls)
@@ -249,6 +265,8 @@ def read_crawler_output(
         if not required.issubset(headers):
             raise ValueError("本地 crawler 输出表头不完整")
         index = {name: headers.index(name) for name in required}
+        sku_index = headers.index("商城商品编码") if "商城商品编码" in headers else None
+        title_index = headers.index("商品标题") if "商品标题" in headers else None
         results: dict[str, dict[str, Any]] = {}
         for values in rows:
             url = str(values[index["商品链接"]] or "").strip()
@@ -256,7 +274,10 @@ def read_crawler_output(
                 continue
             if url in results:
                 raise ValueError(f"本地 crawler 输出 URL 重复: {url}")
-            if not _url_matches_site(url, site):
+            if not (
+                (urlparse(url).hostname or "").lower() in allowed_hosts
+                if allowed_hosts is not None else _url_matches_site(url, site)
+            ):
                 raise ValueError(f"本地 crawler 输出 URL 与站点不匹配: {site} {url}")
             status = str(values[index["采集状态"]] or "").strip().upper()
             reason = str(values[index["失败原因"]] or "").strip()
@@ -272,6 +293,8 @@ def read_crawler_output(
                         "page_price_value": price,
                         "page_price_status": "PRICE_IS_ZERO" if price == 0 else "OK",
                         "page_price_source": f"本地兜底:{site}",
+                        "page_sku_id": str(values[sku_index] or "").strip() if sku_index is not None else "",
+                        "page_title": str(values[title_index] or "").strip() if title_index is not None else "",
                     }
                 }
             else:
@@ -352,8 +375,32 @@ def execute_pinned_crawler(
     tick_id: str,
     crawler_root: Path = DEFAULT_CRAWLER_ROOT,
     timeout_seconds: float | Callable[[], float] = MAX_CHILD_TIMEOUT_SECONDS,
+    runtime_root: Path | None = None,
 ) -> Mapping[int, Mapping[str, Any]]:
-    """Run one locked multi-site child with an allowlisted environment."""
+    """Run one pinned child while holding the cross-workflow crawler lock."""
+    if not claims:
+        return {}
+    if not callable(timeout_seconds) and timeout_seconds < MIN_EXECUTION_WINDOW_SECONDS:
+        return {int(claim["id"]): {"deferred": True} for claim in claims}
+    lock = global_crawler_lock(runtime_root or Path(run_dir).parent)
+    try:
+        with lock:
+            return _execute_pinned_crawler_locked(
+                claims, run_dir=run_dir, tick_id=tick_id,
+                crawler_root=crawler_root, timeout_seconds=timeout_seconds,
+            )
+    except LeaseUnavailable:
+        return {int(claim["id"]): {"deferred": True, "reason": "LOCK_BUSY"} for claim in claims}
+
+
+def _execute_pinned_crawler_locked(
+    claims: Sequence[Mapping[str, Any]],
+    *,
+    run_dir: Path,
+    tick_id: str,
+    crawler_root: Path,
+    timeout_seconds: float | Callable[[], float],
+) -> Mapping[int, Mapping[str, Any]]:
     claim_list = [dict(claim) for claim in claims]
     if not claim_list:
         return {}
@@ -456,7 +503,7 @@ def run_incremental_local_fallback(
     *,
     now: datetime,
     tick_id: str,
-    final_remote_check: Callable[[Sequence[Mapping[str, Any]]], set[int]],
+    final_remote_check: Callable[[Sequence[Mapping[str, Any]]], set[int] | Mapping[int, str]],
     execute: Callable[[Sequence[Mapping[str, Any]]], Mapping[int, Mapping[str, Any]]],
     checked_remote_job_ids: set[int] | frozenset[int] = frozenset(),
     execution_budget_seconds: Callable[[], float] | None = None,
@@ -482,6 +529,10 @@ def run_incremental_local_fallback(
     in_peak = datetime_time(17, 0) <= local_time.timetz().replace(tzinfo=None) < datetime_time(18, 0)
     for row in observed:
         reason = eligibility_reason(current, row["remote_started_at"], row.get("last_remote_check_at"))
+        if str(row.get("remote_state")) == "SUBMIT_UNKNOWN" and not row.get("remote_identity"):
+            reason = SUBMIT_ABSENCE_PROVEN if submit_absence_ready(row) else None
+        if _proven_terminal_failure(row):
+            reason = TERMINAL_REMOTE_FAILURE
         exact_url = str(row["exact_url"])
         if exact_url in seen_urls:
             continue
@@ -519,9 +570,21 @@ def run_incremental_local_fallback(
     # requires proof that this exact remote job completed that final query.
     final_candidates = eligible
     final_checked: set[int] = set()
+    safe_crawl_ids: set[int] | None = None
     if final_candidates:
         try:
-            final_checked = {int(value) for value in final_remote_check(final_candidates)}
+            final_result = final_remote_check(final_candidates)
+            if isinstance(final_result, Mapping):
+                safe_crawl_ids = {
+                    int(crawl_id) for crawl_id, status in final_result.items()
+                    if status == "SAFE_FOR_LOCAL"
+                }
+                final_checked = {
+                    int(row["remote_job_id"]) for row in final_candidates
+                    if int(row["id"]) in safe_crawl_ids
+                }
+            else:
+                final_checked = {int(value) for value in final_result}
         except Exception:
             return _metrics(store, token)
         if final_checked:
@@ -540,6 +603,16 @@ def run_incremental_local_fallback(
                 store.defer_unstarted_local_fallback(token, int(claim["id"]), tick_id)
             return _metrics(store, token)
         if int(row["remote_job_id"]) not in final_checked:
+            continue
+        if safe_crawl_ids is not None and int(row["id"]) not in safe_crawl_ids:
+            continue
+        if row["eligible_reason"] == TERMINAL_REMOTE_FAILURE and (
+            safe_crawl_ids is None or not _proven_terminal_failure(row)
+        ):
+            continue
+        if row["eligible_reason"] == SUBMIT_ABSENCE_PROVEN and (
+            safe_crawl_ids is None or not submit_absence_ready(row)
+        ):
             continue
         current_work = store.get_crawl_work(int(row["id"]))
         if current_work is None or current_work["state"] == "SUCCESS":

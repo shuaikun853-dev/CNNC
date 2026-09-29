@@ -57,7 +57,12 @@ def _ok_crawl_row(mall_key, sku_id, exact_url, task_name="task-x"):
         "sku_id": sku_id,
         "exact_url": exact_url,
         "task_name": task_name,
-        "result": {"page_price_status": "OK", "page_price_value": "6.6"},
+        "result": {
+            "page_price_status": "OK",
+            "page_price_value": "6.6",
+            "page_sku_id": sku_id,
+            "page_title": f"完整商品-{sku_id}",
+        },
     }
 
 

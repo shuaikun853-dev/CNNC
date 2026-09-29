@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+import sqlite3
 
 import pytest
 
@@ -154,6 +155,38 @@ def test_harvest_only_with_no_eligible_remote_jobs_is_a_local_noop(tmp_path):
     assert [job_["state"] for job_ in jobs] == ["COMPLETED"]
     assert jobs[0]["harvest_attempts"] == 0
     assert [crawl["state"] for crawl in crawls] == ["PENDING"]
+
+
+def test_harvest_only_can_resolve_terminal_nbdeli_without_remote_create(tmp_path):
+    store = DailyAuditStore(tmp_path / "state.sqlite")
+    store.ensure_run(DATE)
+    token = store.acquire_lease(DATE, "seed", 60)
+    job = store.prepare_remote_intent(token, "nbdeli-job", "task", "hash", mall_key="nbdeli")
+    crawl = store.ensure_crawl_work(token, "nbdeli", "sku", "https://b2b.nbdeli.com/item/1", "legacy-v1", "fp", source_id="doc")
+    store.link_crawl_work_to_remote_job(token, crawl["id"], job["id"])
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("UPDATE remote_jobs SET state='MANUAL_REQUIRED', created_at=? WHERE id=?", (
+            "2026-08-11T08:15:59+00:00", job["id"],
+        ))
+        conn.execute("UPDATE crawl_work SET state='MANUAL_REQUIRED', error_text=? WHERE id=?", (
+            "exact SQL result identity matched 0 of 1 candidate rows", crawl["id"],
+        ))
+    store.release_lease(token)
+    deps = _forbidden_deps(Clock())
+    deps.harvest = lambda _jobs, _timeout: {int(job["id"]): {
+        "manual_error": "exact SQL result identity matched 0 of 1 candidate rows",
+    }}
+    launched = []
+    deps.local_fallback = lambda claims, _tick, _timeout: launched.extend(claims) or {
+        int(claims[0]["id"]): {"result": {
+            "page_price_value": "5.00", "page_price_status": "OK",
+            "page_price_source": "本地兜底:nbdeli",
+        }},
+    }
+    summary = run_harvest_only(store, ProcessLock(tmp_path / "lock"), _config(budget=120), deps)
+    assert summary.outcome == "HARVESTED"
+    assert len(launched) == 1
+    assert store.get_crawl_work(crawl["id"])["state"] == "SUCCESS"
 
 
 def test_harvest_only_checks_one_running_job_once_and_waits(tmp_path):
