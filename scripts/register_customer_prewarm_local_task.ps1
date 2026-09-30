@@ -23,14 +23,15 @@ $quotedRepo = '"' + $repo.Replace('"', '\"') + '"'
 $quotedPython = '"' + $PythonExe.Replace('"', '\"') + '"'
 $quotedRuntime = '"' + $runtime.Replace('"', '\"') + '"'
 $arguments = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File $quotedRunner -RepoRoot $quotedRepo -PythonExe $quotedPython -RuntimeRoot $quotedRuntime"
-$repeatInterval = New-TimeSpan -Minutes 30
+$firstRunDelaySeconds = 10
+$repeatInterval = New-TimeSpan -Minutes 5
 $repeatDuration = New-TimeSpan -Hours 23 -Minutes 59
 $plan = [pscustomobject]@{
     TaskName = $TaskName
     Command = $shell
     Arguments = $arguments
-    Trigger = 'Daily 00:10, repeat every 30 minutes through 23:40'
-    StartTimeLocal = '00:10'
+    Trigger = 'Daily from registration + 10 seconds, repeat every 5 minutes for 23h59m'
+    FirstRunDelaySeconds = $firstRunDelaySeconds
     RepetitionIntervalMinutes = [int]$repeatInterval.TotalMinutes
     RepetitionDurationMinutes = [int]$repeatDuration.TotalMinutes
     ExecutionTimeLimit = 'PT5M'
@@ -39,16 +40,16 @@ $plan = [pscustomobject]@{
 }
 if (-not $Apply) { $plan | ConvertTo-Json -Depth 4; exit 0 }
 Import-Module ScheduledTasks -ErrorAction Stop
-$now = [datetime]::Now
-$start = $now.Date.AddMinutes(10)
-if ($start -le $now) { $start = $start.AddDays(1) }
-$once = New-ScheduledTaskTrigger -Once -At $start -RepetitionInterval $repeatInterval -RepetitionDuration $repeatDuration
-$trigger = New-ScheduledTaskTrigger -Daily -At $start
-$trigger.Repetition = $once.Repetition
 $action = New-ScheduledTaskAction -Execute $shell -Argument $arguments -WorkingDirectory $repo
 $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
 $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 $principal = New-ScheduledTaskPrincipal -UserId $identity -LogonType Interactive -RunLevel Limited
 if ($PSCmdlet.ShouldProcess($TaskName, 'Register local-only customer prewarm task')) {
+    # Sample after setup/confirmation so the first boundary stays in the future.
+    $start = (Get-Date).AddSeconds($firstRunDelaySeconds)
+    $once = New-ScheduledTaskTrigger -Once -At $start -RepetitionInterval $repeatInterval -RepetitionDuration $repeatDuration
+    $trigger = New-ScheduledTaskTrigger -Daily -At $start
+    $trigger.Repetition = $once.Repetition
+    $trigger.Repetition.StopAtDurationEnd = $false
     Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
 }
