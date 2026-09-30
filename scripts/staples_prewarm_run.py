@@ -184,6 +184,7 @@ def _run_live(
             work_dir=work_dir,
             route_limit=int(args.route_limit),
             max_jobs=int(args.max_jobs),
+            business_date=business_date,
         )
     except Exception as exc:  # noqa: BLE001 - scheduler-facing failure
         print(

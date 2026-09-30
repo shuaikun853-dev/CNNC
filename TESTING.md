@@ -68,7 +68,8 @@ python -m pytest tests\test_daily_audit_store.py tests\test_cnnc_saas_snapshot_a
 # Issue #9 客户参考链接预爬旁路:提取等价/发现状态/缓存复用/每日同步幂等/STEP1 隔离/customer-only 恢复（失败尝试受 5min 节流；认证失败持久暂停且无人值守不刷新，人工核验成功后解锁）/scanner CLI 与 installer 文本门禁
 python -m pytest tests\test_customer_reference_links.py tests\test_customer_prewarm_store.py tests\test_customer_prewarm_discovery.py tests\test_customer_prewarm_daily_sync.py tests\test_zhaoshang_history_backfill.py tests\test_customer_prewarm_step1_isolation.py tests\test_customer_prewarm_customer_recovery.py tests\test_customer_prewarm_auth_pause.py tests\test_customer_prewarm_scan_cli.py tests\test_cnnc_auth_provider_autorenew.py tests\test_cnnc_auth_recover.py tests\test_cnnc_saas_snapshot_adapter.py -q
 # Issue #11 史泰博本地预爬:URL 识别/失败分类/状态机与 claim 租约/暂缓退避/缓存同步幂等/plan-only 零写与 live 单次有界执行(覆盖 app/services/staples_prewarm.py 与 scripts/staples_prewarm_run.py)
-python -m pytest tests\test_staples_prewarm.py -q
+# 同日修复:上海午夜/每日重观测优先、route与claim一致、固定bind上限、风险与远端gate不变；实际脱敏DOM片段→页面SKU来源与绑定→XLSX→完整cache→STEP3离线E2E，残缺旧缓存/待同步/新结果不伪报SUCCESS。固定47源快照校验、drift拒绝、单导航与无SKU拒绝在fake runner中验证，不用生产接口补fixture。
+python -m pytest tests\test_staples_prewarm.py tests\test_customer_prewarm_today_priority.py tests\test_staples_prewarm_completeness.py tests\test_staples_page_evidence.py tests\test_staples_verified_adapter.py tests\test_staples_verified_crawler.py -q
 # Issue #10×#11 集成契约:候选归属与 dispatcher 隔离/CACHE_HIT 终态/旧 schema additive 迁移保行/plan-only 双零写/同 DB 共存不互污染/STEP1 隔离
 python -m pytest tests\test_customer_prewarm_integration.py -q
 # Refresh v2 合并树交叉契约(Case H-K):客户缺席×prewarm intake 共存/intake 失败不破坏缺席收口/快照技术失败 fail-closed 不变缺席跳过/prewarm 在场时 finalize 投影 1:1 对齐
@@ -162,14 +163,12 @@ Get-ChildItem runtime -Recurse -Filter BATCH_STATE.md |
 - 驳回和通过都不是第一步默认动作；驳回仅限指定最终 Excel，受控通过可用指定最终 Excel，或用户在同一授权消息中明确指定为本轮结果表的 `saas_audit_review_*.xlsx`。两者都必须有候选数、清单 SHA-256、写前待审核对、逐批 `rspCode=0000` 证据和写后目标无遗留；驳回固定使用 `data/sass-bohui.curl`，`--fill-colors yellow-only --require-customer-price` 必须只选 F 列黄色且表头“客户价”非空的行；通过固定使用 `data/sass-tongguo.curl` 并排除 F 列红/黄色行，`--require-customer-price` 必须再排除表头“客户价”的空值和空白字符串，数值 0 视为非空。
 
 重点回归：
-
 ```powershell
 python -m pytest tests\test_work_01_saas_approval_json_audit.py -q -k "Zhaoshang or zero_price or model or curl or fallback"
 python -m pytest tests\test_zhaoshang_priority_boost.py -q
 ```
 
 ## 5. 第二步验收
-
 权威流程：`docs/runbooks/STEP_2_MONITOR_STATUS.md`。
 
 先验证帮助不会发网络请求：

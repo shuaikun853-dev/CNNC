@@ -167,6 +167,12 @@ jobs:
           tests/test_zhaoshang_history_backfill.py
           tests/test_cnnc_saas_snapshot_adapter.py
           tests/test_staples_prewarm.py
+          tests/test_customer_prewarm_today_priority.py
+          tests/test_staples_prewarm_completeness.py
+          tests/test_staples_verified_adapter.py
+          tests/test_staples_page_evidence.py
+          tests/test_staples_verified_crawler.py
+          tests/test_monitor_stb_fallback.py
           tests/test_customer_prewarm_integration.py
           tests/test_refresh_v2_cross_contract.py
           tests/test_prewarm_dashboard_projection.py

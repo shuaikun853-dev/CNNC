@@ -252,7 +252,7 @@ def _transient_outcome(url, diagnostic="页面超时", **overrides):
 
 
 def _success_outcome(url, *, price=12.5, title="史泰博商品", real_sku_id=UID,
-                     sku_status=SKU_STATUS_URL_PARSED_UNVERIFIED, comment_count=123,
+                     sku_status=SKU_STATUS_CONFIRMED, comment_count=123,
                      crawler_uid_raw=UID, **overrides):
     fields: dict[str, Any] = dict(
         status=STAPLES_OUTCOME_SUCCESS,
@@ -269,6 +269,12 @@ def _success_outcome(url, *, price=12.5, title="史泰博商品", real_sku_id=UI
     )
     fields.update(overrides)
     return StaplesCrawlOutcome(**fields)
+
+
+def _page_record(url=URL):
+    return {"price": 12.5, "title": "史泰博商品", "uid": UID, "comment": "123",
+            "page_sku_id": UID, "sku_evidence_source": "staples-main-product-code",
+            "sku_source_url": url, "sku_evidence_revision": "staples-product-code-v1"}
 
 
 def _write_result_xlsx(path, rows):
@@ -801,7 +807,8 @@ def test_route_budget_consumed_when_record_candidate_result_fails(stack):
 
 def test_case02_preseeded_cache_hit_absorbs_without_crawl(stack):
     cid = _seed_candidate(stack.prewarm)
-    stack.shared.record_success(STAPLES_CACHE_MALL_KEY, URL, source="seed", price=3.5)
+    stack.shared.record_success(STAPLES_CACHE_MALL_KEY, URL, source="seed", price=3.5,
+                                title="verified product", real_sku_id=UID, sku_status=SKU_STATUS_CONFIRMED)
     crawler = FakeCrawler()
     summary = _run(stack, crawler)
     assert crawler.calls == 0
@@ -828,7 +835,7 @@ def test_case03_crawl_success_records_cache_hit(stack):
     assert hit is not None
     entry = hit["entry"]
     assert entry["source"] == STAPLES_PREWARM_SOURCE
-    assert entry["sku_status"] == SKU_STATUS_URL_PARSED_UNVERIFIED
+    assert entry["sku_status"] == SKU_STATUS_CONFIRMED
     assert entry["real_sku_id"] == UID
     candidate = stack.prewarm.candidate_by_id(cid)
     assert candidate["cache_status"] == CACHE_STATUS_CACHE_HIT
@@ -1198,16 +1205,16 @@ def test_case14_confirmed_sku_stored_verbatim(stack):
     assert entry["real_sku_id"] == "888777666"
 
 
-def test_case15_upstream_provided_sku_stored_verbatim(stack):
+def test_case15_upstream_provided_sku_does_not_become_terminal_success(stack):
     _seed_candidate(stack.prewarm)
     outcome = _success_outcome(
         URL, real_sku_id="sku-xyz-1", sku_status=SKU_STATUS_UPSTREAM_PROVIDED, crawler_uid_raw=""
     )
     crawler = FakeCrawler(outcomes={URL: outcome})
     _run(stack, crawler)
-    entry = stack.shared.lookup_current(STAPLES_CACHE_MALL_KEY, URL)["entry"]
-    assert entry["sku_status"] == SKU_STATUS_UPSTREAM_PROVIDED
-    assert entry["real_sku_id"] == "sku-xyz-1"
+    assert stack.shared.lookup_current(STAPLES_CACHE_MALL_KEY, URL) is None
+    assert outcome.sku_status == SKU_STATUS_UPSTREAM_PROVIDED
+    assert outcome.real_sku_id == "sku-xyz-1"
 
 
 def test_case16_default_adapter_uid_becomes_url_parsed_unverified(stack):
@@ -1216,35 +1223,38 @@ def test_case16_default_adapter_uid_becomes_url_parsed_unverified(stack):
         records={URL: {"price": 12.5, "title": "史泰博商品", "uid": UID, "comment": "123"}}
     )
     crawler = _default_adapter(stack, executor, FakeFailureReader())
+    outcome = crawler.crawl([{"original_url": URL}])[URL]
     _run(stack, crawler)
-    entry = stack.shared.lookup_current(STAPLES_CACHE_MALL_KEY, URL)["entry"]
-    assert entry["sku_status"] == SKU_STATUS_URL_PARSED_UNVERIFIED
-    assert entry["real_sku_id"] == UID
-    assert stack.prewarm.candidate_by_id(cid)["cache_status"] == CACHE_STATUS_CACHE_HIT
+    assert outcome.sku_status == SKU_STATUS_URL_PARSED_UNVERIFIED
+    assert outcome.real_sku_id == UID
+    assert stack.shared.lookup_current(STAPLES_CACHE_MALL_KEY, URL) is None
+    assert stack.prewarm.candidate_by_id(cid)["cache_status"] == CACHE_STATUS_STAPLES_PENDING
 
 
 def test_case17_empty_uid_stays_unresolved(stack):
     _seed_candidate(stack.prewarm)
     executor = FakeExecutor(records={URL: {"price": 9.9, "title": "t", "uid": "", "comment": ""}})
     crawler = _default_adapter(stack, executor, FakeFailureReader())
+    outcome = crawler.crawl([{"original_url": URL}])[URL]
     _run(stack, crawler)
-    entry = stack.shared.lookup_current(STAPLES_CACHE_MALL_KEY, URL)["entry"]
-    assert entry["sku_status"] == SKU_STATUS_UNRESOLVED
-    assert entry["real_sku_id"] is None
+    assert outcome.sku_status == SKU_STATUS_UNRESOLVED
+    assert outcome.real_sku_id is None
+    assert stack.shared.lookup_current(STAPLES_CACHE_MALL_KEY, URL) is None
 
 
-def test_case18_placeholder_uid_never_stored_but_kept_in_payload(stack):
+def test_case18_placeholder_uid_never_stored_but_kept_in_outcome(stack):
     _seed_candidate(stack.prewarm)
     executor = FakeExecutor(
         records={URL: {"price": 9.9, "title": "t", "uid": "zhpq-abc123", "comment": "5"}}
     )
     crawler = _default_adapter(stack, executor, FakeFailureReader())
+    outcome = crawler.crawl([{"original_url": URL}])[URL]
     _run(stack, crawler)
-    entry = stack.shared.lookup_current(STAPLES_CACHE_MALL_KEY, URL)["entry"]
-    assert entry["sku_status"] == SKU_STATUS_UNRESOLVED
-    assert entry["real_sku_id"] is None
-    assert entry["payload"]["crawler_uid_raw"] == "zhpq-abc123"
-    assert entry["payload"]["url_evidence"]["original"] == URL
+    assert outcome.sku_status == SKU_STATUS_UNRESOLVED
+    assert outcome.real_sku_id is None
+    assert outcome.crawler_uid_raw == "zhpq-abc123"
+    assert outcome.original_url == URL
+    assert stack.shared.lookup_current(STAPLES_CACHE_MALL_KEY, URL) is None
 
 
 def test_case19_step1_files_stay_staples_free():
@@ -1266,7 +1276,8 @@ def test_case19_runner_absorbs_crawler_crash_and_transition_errors(stack, monkey
     assert job["state"] == STAPLES_JOB_STATE_RETRY_WAIT
     assert "kaboom" in job["last_error"]
     # 候选迁移失败:收集进 errors,绝不抛出
-    stack.shared.record_success(STAPLES_CACHE_MALL_KEY, URL, source="late-seed", price=1.0)
+    stack.shared.record_success(STAPLES_CACHE_MALL_KEY, URL, source="late-seed", price=1.0,
+                                title="verified product", real_sku_id=UID, sku_status=SKU_STATUS_CONFIRMED)
 
     def broken(candidate_id, **kwargs):
         raise ValueError("boom")
@@ -1281,7 +1292,7 @@ def test_case19_runner_absorbs_crawler_crash_and_transition_errors(stack, monkey
 def test_zhaoshang_tripwire_zero_after_full_pass(stack):
     cid = _seed_candidate(stack.prewarm)
     executor = FakeExecutor(
-        records={URL: {"price": 12.5, "title": "史泰博商品", "uid": UID, "comment": "123"}}
+        records={URL: _page_record()}
     )
     crawler = _default_adapter(stack, executor, FakeFailureReader())
     summary = _run(stack, crawler)
@@ -1835,7 +1846,7 @@ def test_cli_live_happy_path_local_pass_end_to_end(tmp_path, monkeypatch, capsys
         "nbdeli", "https://b2b.nbdeli.com/goods/1.html", source="seed"
     )
     executor = FakeExecutor(
-        records={URL: {"price": 12.5, "title": "史泰博商品", "uid": UID, "comment": "123"}}
+        records={URL: _page_record()}
     )
     created: list[Any] = []
 

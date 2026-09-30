@@ -4,12 +4,9 @@ This module routes stbchina.cn (史泰博) prewarm candidates to a LOCAL crawl
 path that is fully independent of the 招商局 (Zhaoshang) remote-task pipeline.
 
 P0 invariant: the Staples path must never import or invoke any 招商局
-capability.  This module intentionally imports only: ``json`` / ``re`` /
-``sqlite3`` / ``uuid`` / ``importlib`` / ``dataclasses`` / ``datetime`` /
-``pathlib`` / ``typing`` / ``urllib.parse`` plus
-``app.services.crawl_url_identity``,
-``app.services.customer_prewarm_store``, ``app.services.shared_crawl_cache``
-and - lazily, inside a method so importing this module never costs openpyxl -
+capability. This module uses standard-library helpers and the local URL,
+page-evidence, cache-policy and store modules, plus - lazily, inside a method
+so importing this module never costs openpyxl -
 ``scripts.monitor_stb_fallback`` (the existing, single stbchina wrapper that
 must be reused instead of writing a second crawler).
 
@@ -35,14 +32,17 @@ Responsibilities (library code never prints):
 - Plan-only read-only helpers: ``staples_plan_readonly`` opens both databases
   in sqlite ``mode=ro`` (never constructs store classes, never creates files).
 
-The stbchina ``uid`` comes from a URL ``itemId`` regex inside the crawler, so
-it is URL-derived evidence: stored as ``URL_PARSED_UNVERIFIED`` at best and
-never ``CONFIRMED``.  A zero/absent price is never treated as a success.
+The legacy ``uid`` remains URL-derived and never confirms a SKU. Customer
+prewarm uses the pinned runner's independently observed main product code,
+with source/revision and loaded-page binding. Terminal success requires the
+same complete CONFIRMED evidence that STEP3 consumes.
 """
 
 from __future__ import annotations
 
 import importlib
+import math
+from functools import partial
 import json
 import re
 import sqlite3
@@ -53,8 +53,10 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
 from urllib.parse import quote, urlparse
+from zoneinfo import ZoneInfo
 
 from app.services.crawl_url_identity import (
+    SKU_STATUS_CONFIRMED,
     SKU_STATUS_UNRESOLVED,
     SKU_STATUS_URL_PARSED_UNVERIFIED,
     is_placeholder_code,
@@ -66,6 +68,16 @@ from app.services.customer_prewarm_store import (
     CACHE_STATUS_STAPLES_PENDING,
 )
 from app.services.shared_crawl_cache import PRODUCER_STAPLES_LOCAL, AliasConflictError
+from app.services.customer_prewarm_cache_policy import (
+    is_usable_prewarm_cache_entry,
+    is_usable_prewarm_cache_hit,
+)
+from app.services.staples_page_evidence import (
+    STAPLES_SKU_EVIDENCE_SOURCE,
+    STAPLES_SKU_EVIDENCE_REVISION,
+    is_verified_staples_page_record,
+    StaplesRiskStopError,
+)
 
 # 既有权威 mall key(cnnc_same_product_import/config.py:186-187)。
 STAPLES_CACHE_MALL_KEY = "stbchina"
@@ -197,6 +209,9 @@ class StaplesCrawlOutcome:
     diagnostic: str = ""
     crawler_uid_raw: str = ""
     crawler_comment_raw: str = ""
+    sku_evidence_source: str = ""
+    sku_source_url: str = ""
+    sku_evidence_revision: str = ""
 
 
 def read_stbchina_failure_reasons(path: str | Path) -> dict[str, str]:
@@ -265,7 +280,7 @@ class StaplesLocalCrawler:
             # ``from scripts import ...``, which prefers an attribute already
             # bound on the package), so test injection is deterministic.
             self._monitor_module = importlib.import_module("scripts.monitor_stb_fallback")
-        return self._monitor_module.run_stbchina_fallback
+        return partial(self._monitor_module.run_stbchina_fallback, require_page_sku=True)
 
     def _default_failure_reader(self) -> Callable[[Path], dict[str, str]]:
         if self._failure_reader is not None:
@@ -297,6 +312,11 @@ class StaplesLocalCrawler:
         attempt_dir.mkdir(parents=True, exist_ok=True)
         try:
             records = executor(urls, attempt_dir) or {}
+        except StaplesRiskStopError:
+            return {
+                url: self._failure_outcome(url, STAPLES_OUTCOME_FINAL_FAILURE, "RISK_STOP")
+                for url in urls
+            }
         except Exception as exc:  # noqa: BLE001 - whole batch transient (Case 10)
             # 爬虫不可用/脚本失败都是瞬时:绝不因异常类名判 FINAL。
             diagnostic = str(exc).strip() or type(exc).__name__
@@ -356,7 +376,7 @@ class StaplesLocalCrawler:
             price = float(record.get("price"))
         except (TypeError, ValueError):
             price = None
-        if price is None or price <= 0:
+        if price is None or not math.isfinite(price) or price <= 0:
             # 0/缺价不是成功价:绝不写成功缓存(与 STEP1 PRICE_IS_ZERO 同判)。
             return self._failure_outcome(url, STAPLES_OUTCOME_TRANSIENT_FAILURE, "价格不可见")
         raw_uid = str(record.get("uid") or "").strip()
@@ -368,6 +388,12 @@ class StaplesLocalCrawler:
         else:
             real_sku_id = None
             sku_status = SKU_STATUS_UNRESOLVED
+        page_sku = str(record.get("page_sku_id") or "").strip()
+        source_url = str(record.get("sku_source_url") or "").strip()
+        page_confirmed = is_verified_staples_page_record(record, submitted_url=url)
+        if page_confirmed:
+            real_sku_id = page_sku
+            sku_status = SKU_STATUS_CONFIRMED
         raw_comment = str(record.get("comment") or "").strip()
         digits = re.sub(r"[^0-9]", "", raw_comment)
         comment_count = int(digits) if digits else None
@@ -376,7 +402,7 @@ class StaplesLocalCrawler:
             status=STAPLES_OUTCOME_SUCCESS,
             original_url=url,
             submitted_url=url,
-            returned_url=url,
+            returned_url=source_url if page_confirmed else url,
             canonical_url=None,
             title=title_value,
             price=price,
@@ -385,6 +411,9 @@ class StaplesLocalCrawler:
             sku_status=sku_status,
             crawler_uid_raw=raw_uid,
             crawler_comment_raw=raw_comment,
+            sku_evidence_source=STAPLES_SKU_EVIDENCE_SOURCE if page_confirmed else "",
+            sku_source_url=source_url if page_confirmed else "",
+            sku_evidence_revision=STAPLES_SKU_EVIDENCE_REVISION if page_confirmed else "",
         )
 
 
@@ -424,8 +453,6 @@ SELECT * FROM staples_prewarm_jobs
 WHERE state = 'PENDING'
    OR (state = 'RETRY_WAIT' AND (next_retry_at IS NULL OR next_retry_at <= ?))
    OR (state = 'RUNNING' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
-ORDER BY id
-LIMIT ?
 """
 
 
@@ -551,6 +578,7 @@ class StaplesPrewarmStore:
         now: datetime,
         lease_seconds: int = _DEFAULT_LEASE_SECONDS,
         submitted_url_of: Callable[[int], str] | None = None,
+        business_date: str | None = None,
     ) -> list[dict[str, Any]]:
         """Atomically claim up to ``limit`` runnable jobs for one worker.
 
@@ -559,6 +587,8 @@ class StaplesPrewarmStore:
         bumps ``attempt_count``, stamps a fresh ``claim_token`` and lease, and
         opens an attempts row.  ``submitted_url_of`` optionally supplies the
         candidate's original_url for the attempts row (best-effort).
+        ``business_date`` changes ordering only: observed candidates lead,
+        then historical FIFO fills remaining capacity; eligibility is unchanged.
         """
         if int(limit) <= 0:
             return []
@@ -568,10 +598,21 @@ class StaplesPrewarmStore:
             now_value + timedelta(seconds=int(lease_seconds))
         ).isoformat(timespec="microseconds")
         claimed: list[dict[str, Any]] = []
+        query = _CLAIM_QUERY
+        parameters: list[Any] = [now_text, now_text]
+        if business_date is not None:
+            query += """ ORDER BY CASE WHEN EXISTS (
+                SELECT 1 FROM prewarm_daily_observations observations
+                WHERE observations.business_date = ?
+                  AND observations.candidate_id = staples_prewarm_jobs.candidate_id
+            ) THEN 0 ELSE 1 END, id"""
+            parameters.append(business_date)
+        else:
+            query += " ORDER BY id"
+        query += " LIMIT ?"
+        parameters.append(int(limit))
         with self._transaction(immediate=True) as connection:
-            rows = connection.execute(
-                _CLAIM_QUERY, (now_text, now_text, int(limit))
-            ).fetchall()
+            rows = connection.execute(query, parameters).fetchall()
             for row in rows:
                 job_id = int(row["id"])
                 token = uuid.uuid4().hex
@@ -755,6 +796,9 @@ def _staples_success_payload(
         "comment_count": outcome.comment_count,
         "real_sku_id": outcome.real_sku_id,
         "sku_status": outcome.sku_status,
+        "sku_evidence_source": outcome.sku_evidence_source,
+        "sku_source_url": outcome.sku_source_url,
+        "sku_evidence_revision": outcome.sku_evidence_revision,
         "url_evidence": {
             "original": outcome.original_url,
             "submitted": outcome.submitted_url,
@@ -830,6 +874,7 @@ def run_staples_prewarm(
     route_limit: int = 200,
     max_jobs: int = 20,
     now: datetime | None = None,
+    business_date: str | None = None,
 ) -> dict[str, Any]:
     """One staples pass: route -> cache recheck -> cache-sync retry -> crawl.
 
@@ -840,6 +885,8 @@ def run_staples_prewarm(
     wait an extra pass.
     """
     now_value = (now if now is not None else datetime.now(UTC)).astimezone(UTC)
+    priority_day = business_date or now_value.astimezone(ZoneInfo("Asia/Shanghai")).date().isoformat()
+    priority_ids = prewarm_store.candidate_ids_for_business_date(priority_day)
     summary: dict[str, Any] = {
         "routed": 0,
         "recheck_hits": 0,
@@ -879,7 +926,11 @@ def run_staples_prewarm(
     # 会让后面的 Staples 候选永久饿死(Issue #11)。路由失败的候选下一 pass
     # 仍是 PENDING_PREWARM,会再次参与选择。
     eligible_examined = 0
-    for candidate in prewarm_store.candidates(CACHE_STATUS_PENDING_PREWARM, limit=None):
+    route_candidates = sorted(
+        prewarm_store.candidates(CACHE_STATUS_PENDING_PREWARM, limit=None),
+        key=lambda candidate: (int(candidate["id"]) not in priority_ids, int(candidate["id"])),
+    )
+    for candidate in route_candidates:
         url = str(candidate.get("original_url") or "").strip()
         if not is_staples_url(url):
             continue
@@ -907,7 +958,7 @@ def run_staples_prewarm(
         except Exception as exc:  # noqa: BLE001
             summary["errors"].append(f"recheck candidate {candidate_id}: {exc}")
             continue
-        if hit is None:
+        if not is_usable_prewarm_cache_hit(hit):
             continue
         summary["errors"].extend(
             _flip_candidate_to_cache_hit(prewarm_store, shared_cache, candidate, hit)
@@ -939,6 +990,8 @@ def run_staples_prewarm(
             evidence_raw = json.loads(job.get("success_payload_json") or "")
             if not isinstance(evidence_raw, Mapping):
                 raise ValueError("success payload is not an object")
+            if not is_usable_prewarm_cache_entry(evidence_raw):
+                raise ValueError("incomplete STEP3 cache evidence")
             _write_staples_success(shared_cache, evidence_raw)
         except sqlite3.OperationalError as exc:
             summary["cache_sync_pending"] += 1
@@ -968,7 +1021,7 @@ def run_staples_prewarm(
             summary["cache_sync_pending"] += 1
             summary["errors"].append(f"cache-sync lookup job {job_id}: {exc}")
             continue
-        if hit is None:
+        if not is_usable_prewarm_cache_hit(hit):
             # 写后 lookup 不到:绝不谎报 SUCCESS;保持待同步(success_payload 经
             # COALESCE 原样保留)并留下诊断,下一 pass 重新补同步。
             try:
@@ -1006,6 +1059,7 @@ def run_staples_prewarm(
     jobs = staples_store.claim_ready_jobs(
         int(max_jobs),
         now=now_value,
+        business_date=priority_day,
         submitted_url_of=lambda cid: (
             (prewarm_store.candidate_by_id(cid) or {}).get("original_url") or ""
         ),
@@ -1065,6 +1119,9 @@ def run_staples_prewarm(
                     job_id=job_id,
                     attempt_no=int(job["attempt_count"]),
                 )
+                if not is_usable_prewarm_cache_entry(evidence):
+                    _record_transient(job, "incomplete STEP3 cache evidence")
+                    continue
                 try:
                     _write_staples_success(shared_cache, evidence)
                 except sqlite3.OperationalError as exc:
@@ -1100,7 +1157,7 @@ def run_staples_prewarm(
                 except Exception as exc:  # noqa: BLE001
                     summary["errors"].append(f"post-crawl lookup job {job_id}: {exc}")
                     hit = None
-                if hit is None:
+                if not is_usable_prewarm_cache_hit(hit):
                     staples_store.complete_job(
                         job_id,
                         job["claim_token"],

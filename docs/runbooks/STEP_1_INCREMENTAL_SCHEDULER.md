@@ -511,6 +511,10 @@ python -m pytest tests\test_incremental_audit_runtime.py tests\test_incremental_
 
 首个边界只是计划启动机会，不保证当轮数据已采完；实际启动与完成仍受交互用户登录、`IgnoreNew`、共享 crawler 锁、远端精确对账及有界预算约束。`LOCK_BUSY` 不抢锁、不消耗尝试次数，留待下一个 5 分钟机会。仅完整可信结果写入共享缓存后，另行授权的第三步才能只读复用；本地预爬调度不自动执行 STEP3、导入或推送，也不改变 STEP1 状态与收口规则。
 
+Staples 路由与原子 claim、generic 非 canary 选择均优先当前上海业务日的 `prewarm_daily_observations` 候选，同桶维持 FIFO，余量才处理历史；历史 URL 当日重观测也属于当日桶，不使用首次发现日替代。Staples CLI 的 `--business-date` 同时传给路由和 claim；时间、次数、租约与远端安全门不变，排序不使 `SUBMIT_UNKNOWN` 提前获得执行资格。
+
+客户 Staples 预爬复用 `scripts/staples_verified_crawler.py` 与固定源快照 `E:\CodexData\package-cache\crawler-releases\staples-base-8687c322`，固定 manifest SHA-256 校验全部源文件后才能导入；不运行可变源码，不复制登录态。一次正常导航通过原风控门后，才从主详情 `#gdshow > .main` 内真实商品编码行采 SKU，并保留实际返回 URL、取证来源与 revision，原 URL `uid` 独立保留且不升级为 `CONFIRMED`。缺主标题、缺 SKU、模板占位、跳转或冲突均拒绝；历史残缺缓存、待同步证据及新结果都不能变成 `CACHE_HIT/SUCCESS`。只有完整 `CONFIRMED` SKU、标题和有限正价经过写后复检，才计成功并供 STEP3 复用。混合缺字段批次只复用完整成功行；首次 403/405/429、验证码或登录限制立即停止当次批次，整批转 `FAILED` 待人工、不自动重访，风险前成功的原始档保留但本轮不自动入缓存；这不是永久 host 禁用。此适配仅客户预爬启用，不改变既有 STEP3 人工脚本兜底入口。
+
 本地 job 的 `claim_at` 与 `next_retry_at` 是增量迁移列；旧 `CLAIMED` 的 `claim_at` 从原 `updated_at` 补齐。每轮仅回收超过 150 秒 lease 的外轮 claim，崩溃尝试计入最多 3 次；未到 lease 不回收，耗尽置 `FAILED` 且不伪造成功。`NETWORK`/`TIMEOUT`/`TEMPORARY` 错误进入 `RETRY_WAIT`，按 60、120 秒退避，第三次仍失败才终止；`LOCK_BUSY` 与执行前远端/缓存竞态退还本次尝试，403/429/验证码/登录/WAF 为 `RISK_STOP`、不自动重试。计划任务每轮最多取 5 条同类执行器的安全 claim，claim 后重查 cache 与 exact remote 证据，再一次批量启动 crawler；默认整轮 110 秒、child 最长 95 秒并留 10 秒结算，预算不足即不启动或退还 claim。Staples 普通失败记日志并继续 generic，最终返回非零；只有日志写入失败这类全局安全故障停止后续 child。
 
 - 预爬 CLI 与计划任务 wrapper 都支持 `--zhaoshang-backend legacy|batch` / `-ZhaoshangBackend legacy|batch`，默认仍为 `legacy`；本轮只增加参数能力，不修改现有 Windows Task。选择 `batch` 时，新请求逐 URL 复用价格审计的 `ALLOWED_MALLS` 与 `is_batch_submitted_url_supported` 门禁，合格链接标记 `batch-url-v1`，其余自动保留 `legacy-v1`；同一商城按 backend 分组，Batch 每片最多 100 条。`--plan-only` 只计算这一选择，不构造 adapter/facade、不触发 HTTP/SQL/state 写入。

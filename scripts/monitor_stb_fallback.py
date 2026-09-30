@@ -21,6 +21,11 @@ REQUIRED_DB_VARIABLES = (
 )
 STB_ROOT = Path(r"E:\.A2026\多商城爬取\multi_mall_crawler")
 STB_SCRIPT = STB_ROOT / "scripts" / "stbchina_fast_crawler.py"
+STB_VERIFIED_SCRIPT = Path(__file__).with_name("staples_verified_crawler.py")
+STB_VERIFIED_ROOT = Path(r"E:\CodexData\package-cache\crawler-releases\staples-base-8687c322")
+STB_SKU_PROOF_FIELDS = (
+    "page_sku_id", "sku_evidence_source", "sku_source_url", "sku_evidence_revision",
+)
 URL_RE = re.compile(r"https?://[^\s,，;；\n\r\t]+")
 
 
@@ -121,6 +126,9 @@ def read_stbchina_results(path):
                 "uid": str(row[columns.get("uid", -1)] or "").strip() if "uid" in columns else "",
                 "comment": normalize_comment_count(row[columns["评论数"]]) if "评论数" in columns else None,
             }
+            for field in STB_SKU_PROOF_FIELDS:
+                if field in columns:
+                    records[url][field] = str(row[columns[field]] or "").strip()
     finally:
         workbook.close()
     return records
@@ -184,25 +192,43 @@ def apply_detail_reference_results(rows, records):
     return changed
 
 
-def run_stbchina_fallback(urls, output_dir):
+def run_stbchina_fallback(urls, output_dir, *, require_page_sku=False):
     urls = list(dict.fromkeys(url for url in urls if is_stbchina_url(url)))
     if not urls:
         return {}
     output_dir = Path(output_dir)
+    if require_page_sku and os.name == "nt" and output_dir.resolve().drive.upper() != "E:":
+        raise RuntimeError("史泰博预爬输出必须位于 E 盘")
     input_path = output_dir / "stbchina_missing_urls.txt"
     result_path = output_dir / "stbchina_missing_result.xlsx"
     if result_path.exists():
         existing = read_stbchina_results(result_path)
-        if all(url in existing for url in urls):
+        if all(url in existing for url in urls) and (
+            not require_page_sku or all(
+                all(existing[url].get(field) for field in STB_SKU_PROOF_FIELDS)
+                for url in urls
+            )
+        ):
             return {url: existing[url] for url in urls}
-    if not STB_SCRIPT.exists():
+    script = STB_VERIFIED_SCRIPT if require_page_sku else STB_SCRIPT
+    cwd = STB_VERIFIED_ROOT if require_page_sku else STB_ROOT
+    if not script.exists() or not cwd.is_dir():
         raise RuntimeError("史泰博专用脚本不存在")
     input_path.write_text("\n".join(urls) + "\n", encoding="utf-8")
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
+    if require_page_sku:
+        temp_root = output_dir.resolve() / "process-temp"
+        temp_root.mkdir(parents=True, exist_ok=True)
+        env["TEMP"] = env["TMP"] = str(temp_root)
+        env["PYTHONPYCACHEPREFIX"] = str(output_dir.resolve() / "process-pycache")
+        env["PIP_CACHE_DIR"] = r"E:\CodexData\package-cache\pip"
+    command = [sys.executable, str(script), "--input", str(input_path), "--output", str(result_path)]
+    if require_page_sku:
+        command.extend(["--cookies-dir", str(STB_ROOT / "cookies")])
     proc = subprocess.run(
-        [sys.executable, str(STB_SCRIPT), "--input", str(input_path), "--output", str(result_path)],
-        cwd=STB_ROOT,
+        command,
+        cwd=cwd,
         env=env,
         capture_output=True,
         text=True,
@@ -210,7 +236,10 @@ def run_stbchina_fallback(urls, output_dir):
         errors="replace",
         timeout=900,
     )
-    if proc.returncode != 0:
+    if require_page_sku and proc.returncode == 3:
+        from app.services.staples_page_evidence import StaplesRiskStopError
+        raise StaplesRiskStopError("RISK_STOP")
+    if proc.returncode != 0 and not (require_page_sku and proc.returncode == 5):
         raise RuntimeError("史泰博专用脚本失败")
     if not result_path.exists():
         raise RuntimeError("史泰博专用脚本未生成结果文件")

@@ -160,7 +160,7 @@ class FakeCrawler:
 
 
 def _success_outcome(url, *, price=12.5, title="史泰博商品", real_sku_id=UID,
-                     sku_status=SKU_STATUS_URL_PARSED_UNVERIFIED, comment_count=123,
+                     sku_status=SKU_STATUS_CONFIRMED, comment_count=123,
                      crawler_uid_raw=UID, **overrides):
     fields: dict[str, Any] = dict(
         status=STAPLES_OUTCOME_SUCCESS,
@@ -707,7 +707,7 @@ def test_case_f_same_db_coexistence_without_cross_contamination(stack, tmp_path)
     """A(comix,#10 可路由)与 B(stbchina,#11 本地)同一 DB/同一缓存:先 #10
     pass 后 #11 pass——A 只带 #10 状态/remote_job_id 且无 sidecar 作业;B 只走
     STAPLES_PENDING→CACHE_HIT+sidecar SUCCESS;B 在 #10 pass 后整行不变,
-    A 在 #11 pass 后整行不变;双路径缓存身份各自独立,B 的 SKU 绝不 CONFIRMED。"""
+    A 在 #11 pass 后整行不变;双路径缓存身份各自独立,B 的 SKU 为真实页面证据。"""
     a_id = _seed_candidate(stack.prewarm, COMIX_URL, "DA", mall="comix")
     b_id = _seed_candidate(
         stack.prewarm, STAPLES_URL, "DB", mall=STAPLES_CACHE_MALL_KEY,
@@ -752,9 +752,8 @@ def test_case_f_same_db_coexistence_without_cross_contamination(stack, tmp_path)
     # A 路径 SKU:upstream 证据按原样保存(UPSTREAM_PROVIDED)
     assert hit_a["entry"]["sku_status"] == SKU_STATUS_UPSTREAM_PROVIDED
     assert hit_a["entry"]["real_sku_id"] == "qx-sku-1"
-    # B 路径 SKU:只能 URL 解析未验证,绝不能 CONFIRMED
-    assert hit_b["entry"]["sku_status"] == SKU_STATUS_URL_PARSED_UNVERIFIED
-    assert hit_b["entry"]["sku_status"] != SKU_STATUS_CONFIRMED
+    # B 路径成功 fixture 代表真实页面 SKU;URL-only 拒绝由完整性专项覆盖。
+    assert hit_b["entry"]["sku_status"] == SKU_STATUS_CONFIRMED
     assert hit_b["entry"]["source"] == "staples-local"
     # 跨 mall 身份互不命中
     assert stack.shared.lookup_current("comix", STAPLES_URL) is None

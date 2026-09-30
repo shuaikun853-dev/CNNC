@@ -21,7 +21,7 @@ from app.services.customer_prewarm_cache_policy import (
 )
 from app.services.customer_prewarm_store import CACHE_STATUS_CACHE_HIT, CustomerPrewarmStore
 from app.services.crawl_url_identity import SKU_STATUS_CONFIRMED
-from app.services.incremental_audit_runtime import runtime_paths
+from app.services.incremental_audit_runtime import business_date_in_shanghai, runtime_paths
 from app.services.incremental_local_fallback import execute_pinned_crawler
 from app.services.incremental_local_fallback import (
     DEFAULT_CRAWLER_PYTHON, DEFAULT_CRAWLER_ROOT, MIN_EXECUTION_WINDOW_SECONDS, _child_env,
@@ -279,7 +279,11 @@ def run_local_prewarm_pass(
         prewarm_store.recover_stale_local_claims(
             tick, lease_seconds=LOCAL_CLAIM_LEASE_SECONDS, max_attempts=LOCAL_MAX_ATTEMPTS,
         )
-        candidates = prewarm_store.candidates()
+        today_ids = prewarm_store.candidate_ids_for_business_date(business_date_in_shanghai(tick_time))
+        candidates = sorted(
+            prewarm_store.candidates(),
+            key=lambda candidate: (int(candidate["id"]) not in today_ids, int(candidate["id"])),
+        )
     seen: set[tuple[str, str]] = set()
     ready: list[tuple[dict[str, Any], Mapping[str, Any], LocalCrawlerCapability, int]] = []
     selected_kind: str | None = None
