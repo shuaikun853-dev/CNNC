@@ -288,6 +288,8 @@ def run_local_prewarm_pass(
     ready: list[tuple[dict[str, Any], Mapping[str, Any], LocalCrawlerCapability, int]] = []
     selected_kind: str | None = None
     for candidate in candidates:
+        if summary["claimed"] >= max_jobs:
+            break
         status = str(candidate["cache_status"])
         if status not in {"ROUTING_BLOCKED", "REMOTE_DISPATCHED", "REMOTE_REUSED", CACHE_STATUS_CACHE_HIT}:
             continue
@@ -305,18 +307,8 @@ def run_local_prewarm_pass(
             continue
         if deadline - time.monotonic() < LOCAL_REMOTE_PROOF_MAX_SECONDS + LOCAL_SETTLEMENT_RESERVE_SECONDS:
             break
-        if status not in {"ROUTING_BLOCKED", CACHE_STATUS_CACHE_HIT}:
-            try:
-                if proof(candidate) != "SAFE_FOR_LOCAL":
-                    continue
-            except Exception:
-                continue
-        elif enrichment and candidate.get("remote_job_id") is not None:
-            try:
-                if proof(candidate) not in {"SAFE_FOR_LOCAL", "REMOTE_RESULT_WON"}:
-                    continue
-            except Exception:
-                continue
+        if selected_kind is not None and cap is not None and cap.executor_kind != selected_kind:
+            continue
         if cap is None or not capability_ready(cap):
             prewarm_store.mark_local_script_missing(mall or "unmapped", url, "production-ready local crawler unavailable")
             summary["script_missing"] += 1
@@ -324,11 +316,27 @@ def run_local_prewarm_pass(
         key = (mall, url)
         if key in seen:
             continue
+        # Later probes must not consume an already-ready batch's execution window.
+        proof_budget = LOCAL_REMOTE_PROOF_MAX_SECONDS + LOCAL_SETTLEMENT_RESERVE_SECONDS
+        if ready:
+            proof_budget += MIN_EXECUTION_WINDOW_SECONDS
+        if status not in {"ROUTING_BLOCKED", CACHE_STATUS_CACHE_HIT}:
+            if deadline - time.monotonic() < proof_budget:
+                break
+            try:
+                if proof(candidate) != "SAFE_FOR_LOCAL":
+                    continue
+            except Exception:
+                continue
+        elif enrichment and candidate.get("remote_job_id") is not None:
+            if deadline - time.monotonic() < proof_budget:
+                break
+            try:
+                if proof(candidate) not in {"SAFE_FOR_LOCAL", "REMOTE_RESULT_WON"}:
+                    continue
+            except Exception:
+                continue
         seen.add(key)
-        if selected_kind is not None and cap.executor_kind != selected_kind:
-            continue
-        if summary["claimed"] >= max_jobs:
-            break
         if deadline - time.monotonic() < MIN_EXECUTION_WINDOW_SECONDS + LOCAL_SETTLEMENT_RESERVE_SECONDS:
             break
         if canary_scope is not None:
@@ -366,7 +374,7 @@ def run_local_prewarm_pass(
         current = prewarm_store.candidate_by_id(int(candidate["id"]))
         current_status = str((current or {}).get("cache_status") or "")
         if current_status in {"REMOTE_DISPATCHED", "REMOTE_REUSED"}:
-            if deadline - time.monotonic() < LOCAL_REMOTE_PROOF_MAX_SECONDS + LOCAL_SETTLEMENT_RESERVE_SECONDS:
+            if deadline - time.monotonic() < proof_budget:
                 safe = False
             else:
                 try:
@@ -376,7 +384,7 @@ def run_local_prewarm_pass(
         elif current_status == CACHE_STATUS_CACHE_HIT:
             if current.get("remote_job_id") is None:
                 safe = True
-            elif deadline - time.monotonic() < LOCAL_REMOTE_PROOF_MAX_SECONDS + LOCAL_SETTLEMENT_RESERVE_SECONDS:
+            elif deadline - time.monotonic() < proof_budget:
                 safe = False
             else:
                 try:

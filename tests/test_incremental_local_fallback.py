@@ -916,9 +916,9 @@ def test_zdet_is_excluded_from_incremental_fallback_but_uses_pinned_crawler_revi
     assert "zdet" not in SUPPORTED_MALLS
     assert "zdet" not in fallback_module.SITE_HOSTS
     assert not fallback_module._url_matches_site(url, "zdet")
-    assert fallback_module.EXPECTED_CRAWLER_REVISION == "9e4c1c1b182adcf3776a8ae5fcbbd6ba59a5911b"
+    assert fallback_module.EXPECTED_CRAWLER_REVISION == "46d41a3ef8a2e7821cede5a61053c7e704004c8c"
     assert fallback_module.DEFAULT_CRAWLER_ROOT == fallback_module.Path(
-        r"E:\.A中核运维\cnnc-mall-crawler-releases\multisite-prod-20260924"
+        r"E:\.A中核运维\cnnc-mall-crawler-releases\multisite-prod-20260930"
     )
     assert fallback_module.DEFAULT_CRAWLER_PYTHON == fallback_module.Path(
         r"E:\PythonEnvs\cnnc-mall-crawler-prod-9e4c1c\Scripts\python.exe"

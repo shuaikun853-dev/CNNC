@@ -699,6 +699,217 @@ def test_prewarm_local_one_executor_kind_per_pass(tmp_path):
     assert [[claim["mall_key"] for claim in batch] for batch in calls] == [["zdet"], ["comix"]]
 
 
+class LocalBudgetClock:
+    def __init__(self):
+        self.elapsed = 0.0
+
+    def monotonic(self):
+        return self.elapsed
+
+    def advance(self, seconds):
+        self.elapsed += seconds
+
+
+@pytest.mark.parametrize("ready_count", [1, 2])
+def test_ready_zdet_batch_executes_before_other_kind_remote_proofs(tmp_path, monkeypatch, ready_count):
+    from app.services import customer_prewarm_local as module
+
+    store, cache = stores(tmp_path)
+    clock = LocalBudgetClock()
+    monkeypatch.setattr(module.time, "monotonic", clock.monotonic)
+    ready_urls = [f"https://b.zdet.net/mall/item?id={730 + index}" for index in range(ready_count)]
+    for index, url in enumerate(ready_urls):
+        candidate(store, "zdet", url, document=f"ready-{index}")
+    for index in range(3):
+        candidate(store, "comix", f"https://www.qx.com/item/{740 + index}",
+                  document=f"other-{index}", status="REMOTE_DISPATCHED")
+    proofs = []
+    executions = []
+
+    def proof(row):
+        proofs.append(row["id"])
+        clock.advance(20)
+        return "SAFE_FOR_LOCAL"
+
+    def execute(claims):
+        executions.append(tuple(claims))
+        return {claim["id"]: {"result": complete_result(sku=claim["exact_url"].split("=")[-1])}
+                for claim in claims}
+
+    summary = run_local(store, cache, tmp_path, execute, remote_proof=proof, max_jobs=5)
+    assert summary["success"] == ready_count and summary["deferred"] == 0
+    assert len(executions) == 1
+    assert [claim["exact_url"] for claim in executions[0]] == ready_urls
+    assert proofs == []
+    assert all(job["state"] == "SUCCESS" and job["attempt_count"] == 1 for job in store.local_jobs())
+    assert len(store.local_jobs()) == ready_count
+    assert all(cache.lookup_current("zdet", url)["entry"]["sku_status"] == "CONFIRMED" for url in ready_urls)
+
+
+def test_ready_same_kind_batch_reserves_execution_before_later_double_proof(tmp_path, monkeypatch):
+    from app.services import customer_prewarm_local as module
+
+    store, cache = stores(tmp_path)
+    clock = LocalBudgetClock()
+    monkeypatch.setattr(module.time, "monotonic", clock.monotonic)
+    first = candidate(store, "zdet", "https://b.zdet.net/mall/item?id=750")
+    second = candidate(store, "zdet", "https://b.zdet.net/mall/item?id=751", document="D2", status="REMOTE_DISPATCHED")
+    third = candidate(store, "zdet", "https://b.zdet.net/mall/item?id=752", document="D3", status="REMOTE_DISPATCHED")
+    proofs = []
+    remaining_at_execute = []
+
+    def proof(row):
+        proofs.append(row["id"])
+        clock.advance(20)
+        return "SAFE_FOR_LOCAL"
+
+    def execute(claims):
+        remaining_at_execute.append(110 - clock.elapsed)
+        return {claim["id"]: {"result": complete_result(sku=claim["exact_url"].split("=")[-1])}
+                for claim in claims}
+
+    summary = run_local(store, cache, tmp_path, execute, remote_proof=proof, max_jobs=5)
+    assert summary["success"] == 2 and summary["deferred"] == 0
+    assert remaining_at_execute == [70]
+    assert proofs == [second, second]
+    assert store.candidate_by_id(first)["cache_status"] == "CACHE_HIT"
+    assert store.candidate_by_id(second)["cache_status"] == "CACHE_HIT"
+    assert store.candidate_by_id(third)["cache_status"] == "REMOTE_DISPATCHED"
+    assert [job["state"] for job in store.local_jobs()] == ["SUCCESS", "SUCCESS"]
+
+
+def test_ready_batch_keeps_execution_reserve_before_second_remote_preflight(tmp_path, monkeypatch):
+    from app.services import customer_prewarm_local as module
+
+    store, cache = stores(tmp_path)
+    clock = LocalBudgetClock()
+    monkeypatch.setattr(module.time, "monotonic", clock.monotonic)
+    first = candidate(store, "zdet", "https://b.zdet.net/mall/item?id=760")
+    second = candidate(store, "zdet", "https://b.zdet.net/mall/item?id=761", document="D2", status="REMOTE_DISPATCHED")
+    proofs = []
+    remaining_at_execute = []
+
+    def proof(row):
+        proofs.append(row["id"])
+        clock.advance(20)
+        return "SAFE_FOR_LOCAL"
+
+    def execute(claims):
+        remaining_at_execute.append(90 - clock.elapsed)
+        return {claim["id"]: {"result": complete_result(sku=claim["exact_url"].split("=")[-1])}
+                for claim in claims}
+
+    summary = run_local(store, cache, tmp_path, execute, remote_proof=proof, pass_budget_seconds=90)
+    assert summary["success"] == 1
+    assert remaining_at_execute == [70]
+    assert proofs == [second]
+    assert store.candidate_by_id(first)["cache_status"] == "CACHE_HIT"
+    assert store.candidate_by_id(second)["cache_status"] == "REMOTE_DISPATCHED"
+    assert store.local_jobs()[1]["state"] == "PENDING"
+    assert store.local_jobs()[1]["attempt_count"] == 0
+
+
+def test_max_jobs_ready_batch_flushes_without_probing_next_candidate(tmp_path, monkeypatch):
+    from app.services import customer_prewarm_local as module
+
+    store, cache = stores(tmp_path)
+    clock = LocalBudgetClock()
+    monkeypatch.setattr(module.time, "monotonic", clock.monotonic)
+    first_url = "https://b.zdet.net/mall/item?id=770"
+    candidate(store, "zdet", first_url)
+    candidate(store, "zdet", "https://b.zdet.net/mall/item?id=771", document="D2", status="REMOTE_DISPATCHED")
+    proofs = []
+    timeouts = []
+
+    def proof(row):
+        proofs.append(row["id"])
+        clock.advance(20)
+        return "SAFE_FOR_LOCAL"
+
+    def execute(claims, _root, *, timeout_seconds):
+        timeouts.append(timeout_seconds)
+        return {claim["id"]: {"result": complete_result(sku="770")} for claim in claims}
+
+    monkeypatch.setattr(module, "_default_execute", execute)
+    summary = module.run_local_prewarm_pass(
+        store, cache, runtime_root=tmp_path / "runtime", capability_ready=lambda _cap: True,
+        remote_proof=proof, max_jobs=1,
+    )
+    assert summary["success"] == 1
+    assert proofs == []
+    assert timeouts == [95]
+    assert len(store.local_jobs()) == 1
+    assert cache.lookup_current("zdet", first_url)["entry"]["real_sku_id"] == "770"
+
+
+def test_unavailable_executor_never_spends_remote_proof_budget(tmp_path):
+    from app.services.customer_prewarm_local import run_local_prewarm_pass
+
+    store, cache = stores(tmp_path)
+    candidate(store, "zdet", "https://b.zdet.net/mall/item?id=780", status="REMOTE_DISPATCHED")
+    proofs = []
+    summary = run_local_prewarm_pass(
+        store, cache, runtime_root=tmp_path / "runtime",
+        capability_ready=lambda _cap: False,
+        remote_proof=lambda row: proofs.append(row["id"]) or "SAFE_FOR_LOCAL",
+        execute=lambda _claims: pytest.fail("unavailable executor must not run"),
+    )
+    assert proofs == []
+    assert summary["claimed"] == 0 and summary["script_missing"] == 1
+    assert store.local_jobs()[0]["state"] == "SCRIPT_MISSING"
+    assert store.local_jobs()[0]["attempt_count"] == 0
+
+
+@pytest.mark.parametrize("second_proof", ["SUBMIT_IDENTITY_UNCERTAIN", "REMOTE_STILL_ACTIVE", "REMOTE_RESULT_WON"])
+def test_ready_batch_does_not_bypass_later_exact_remote_preflight(tmp_path, second_proof):
+    store, cache = stores(tmp_path)
+    first_url = "https://b.zdet.net/mall/item?id=790"
+    second_url = "https://b.zdet.net/mall/item?id=791"
+    candidate(store, "zdet", first_url)
+    second = candidate(store, "zdet", second_url, document="D2", status="REMOTE_DISPATCHED")
+    proofs = iter(("SAFE_FOR_LOCAL", second_proof))
+    executed_urls = []
+
+    def execute(claims):
+        executed_urls.extend(claim["exact_url"] for claim in claims)
+        return {claim["id"]: {"result": complete_result(sku="790")} for claim in claims}
+
+    summary = run_local(store, cache, tmp_path, execute, remote_proof=lambda _row: next(proofs))
+    assert summary["success"] == 1 and summary["deferred"] == 1
+    assert executed_urls == [first_url]
+    assert store.candidate_by_id(second)["cache_status"] == "REMOTE_DISPATCHED"
+    assert cache.lookup_current("zdet", second_url) is None
+    assert store.local_jobs()[1]["state"] == "PENDING"
+    assert store.local_jobs()[1]["attempt_count"] == 0
+
+
+def test_ready_batch_retains_second_cache_winner_before_remote_preflight(tmp_path):
+    store, cache = stores(tmp_path)
+    first_url = "https://b.zdet.net/mall/item?id=795"
+    second_url = "https://b.zdet.net/mall/item?id=796"
+    candidate(store, "zdet", first_url)
+    second = candidate(store, "zdet", second_url, document="D2", status="REMOTE_DISPATCHED")
+    proofs = []
+    executed_urls = []
+
+    def proof(row):
+        proofs.append(row["id"])
+        cache.record_success("zdet", second_url, real_sku_id="796", sku_status="CONFIRMED",
+                             title="remote winner", price="23.00", source="remote")
+        return "SAFE_FOR_LOCAL"
+
+    def execute(claims):
+        executed_urls.extend(claim["exact_url"] for claim in claims)
+        return {claim["id"]: {"result": complete_result(sku="795")} for claim in claims}
+
+    summary = run_local(store, cache, tmp_path, execute, remote_proof=proof)
+    assert summary["success"] == 1 and summary["cache_hits"] == 1
+    assert executed_urls == [first_url]
+    assert proofs == [second]
+    assert store.local_jobs()[1]["state"] == "CACHE_HIT"
+    assert cache.lookup_current("zdet", second_url)["entry"]["source"] == "remote"
+
+
 def test_generic_local_pass_leaves_staples_to_its_own_runner(tmp_path):
     store, cache = stores(tmp_path)
     candidate(store, "stbchina", "https://www.stbchina.cn/item/719")
