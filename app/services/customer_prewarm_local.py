@@ -290,6 +290,11 @@ def run_local_prewarm_pass(
     for candidate in candidates:
         if summary["claimed"] >= max_jobs:
             break
+        selection_budget = MIN_EXECUTION_WINDOW_SECONDS + LOCAL_SETTLEMENT_RESERVE_SECONDS
+        if ready:
+            selection_budget += LOCAL_REMOTE_PROOF_MAX_SECONDS
+            if deadline - time.monotonic() < selection_budget:
+                break
         status = str(candidate["cache_status"])
         if status not in {"ROUTING_BLOCKED", "REMOTE_DISPATCHED", "REMOTE_REUSED", CACHE_STATUS_CACHE_HIT}:
             continue
@@ -298,18 +303,28 @@ def run_local_prewarm_pass(
         cap = capability_for_url(str(candidate["mall"]), url, "prewarm") or capability_for_url("", url, "prewarm")
         if cap is not None and cap.executor_kind == "staples":
             continue
+        if ready:
+            if cap is None or cap.executor_kind != selected_kind:
+                continue
+            if not capability_ready(cap):
+                break
         mall = cap.mall_key if cap is not None else str(candidate["mall"])
         hit = _usable_hit(shared_cache, mall, url)
         if hit is not None:
+            if ready:
+                # Unclaimed cache maintenance can wait; execute the owned batch first.
+                break
             if canary_scope is None:
                 _absorb(prewarm_store, shared_cache, candidate, hit)
             summary["cache_hits"] += 1
             continue
+        if ready and deadline - time.monotonic() < selection_budget:
+            break
         if deadline - time.monotonic() < LOCAL_REMOTE_PROOF_MAX_SECONDS + LOCAL_SETTLEMENT_RESERVE_SECONDS:
             break
-        if selected_kind is not None and cap is not None and cap.executor_kind != selected_kind:
-            continue
         if cap is None or not capability_ready(cap):
+            if ready:
+                break
             prewarm_store.mark_local_script_missing(mall or "unmapped", url, "production-ready local crawler unavailable")
             summary["script_missing"] += 1
             continue
@@ -337,7 +352,7 @@ def run_local_prewarm_pass(
             except Exception:
                 continue
         seen.add(key)
-        if deadline - time.monotonic() < MIN_EXECUTION_WINDOW_SECONDS + LOCAL_SETTLEMENT_RESERVE_SECONDS:
+        if deadline - time.monotonic() < selection_budget:
             break
         if canary_scope is not None:
             current_candidate = prewarm_store.candidate_by_id(canary_scope.candidate_id)

@@ -778,7 +778,7 @@ def test_ready_same_kind_batch_reserves_execution_before_later_double_proof(tmp_
     assert [job["state"] for job in store.local_jobs()] == ["SUCCESS", "SUCCESS"]
 
 
-def test_ready_batch_keeps_execution_reserve_before_second_remote_preflight(tmp_path, monkeypatch):
+def test_ready_batch_keeps_execution_reserve_before_opening_second_claim(tmp_path, monkeypatch):
     from app.services import customer_prewarm_local as module
 
     store, cache = stores(tmp_path)
@@ -805,8 +805,10 @@ def test_ready_batch_keeps_execution_reserve_before_second_remote_preflight(tmp_
     assert proofs == [second]
     assert store.candidate_by_id(first)["cache_status"] == "CACHE_HIT"
     assert store.candidate_by_id(second)["cache_status"] == "REMOTE_DISPATCHED"
-    assert store.local_jobs()[1]["state"] == "PENDING"
-    assert store.local_jobs()[1]["attempt_count"] == 0
+    assert summary["claimed"] == 1 and summary["deferred"] == 0
+    assert len(store.local_jobs()) == 1
+    assert store.local_jobs()[0]["state"] == "SUCCESS"
+    assert store.local_jobs()[0]["attempt_count"] == 1
 
 
 def test_max_jobs_ready_batch_flushes_without_probing_next_candidate(tmp_path, monkeypatch):
@@ -908,6 +910,154 @@ def test_ready_batch_retains_second_cache_winner_before_remote_preflight(tmp_pat
     assert proofs == [second]
     assert store.local_jobs()[1]["state"] == "CACHE_HIT"
     assert cache.lookup_current("zdet", second_url)["entry"]["source"] == "remote"
+
+
+@pytest.mark.parametrize("maintenance_mall", ["zdet", "comix"])
+def test_ready_batch_executes_before_full_cached_candidate_absorption(tmp_path, monkeypatch, maintenance_mall):
+    from app.services import customer_prewarm_local as module
+
+    store, cache = stores(tmp_path)
+    clock = LocalBudgetClock()
+    monkeypatch.setattr(module.time, "monotonic", clock.monotonic)
+    first_url = "https://b.zdet.net/mall/item?id=800"
+    first = candidate(store, "zdet", first_url)
+    maintenance_ids = set()
+    for index in range(5):
+        url = (f"https://b.zdet.net/mall/item?id={810 + index}" if maintenance_mall == "zdet"
+               else f"https://www.qx.com/item/{810 + index}")
+        item_id = candidate(store, maintenance_mall, url, document=f"cached-{index}", status="CACHE_HIT")
+        maintenance_ids.add(item_id)
+        cache.record_success(maintenance_mall, url, real_sku_id=str(810 + index), sku_status="CONFIRMED",
+                             title="cached fixture", price="17.00", source="remote")
+    original_record = store.record_candidate_result
+    absorbed_ids = []
+
+    def slow_record(candidate_id, **kwargs):
+        if candidate_id in maintenance_ids:
+            absorbed_ids.append(candidate_id)
+            clock.advance(80)
+        return original_record(candidate_id, **kwargs)
+
+    monkeypatch.setattr(store, "record_candidate_result", slow_record)
+    executed_urls = []
+
+    def execute(claims):
+        executed_urls.extend(claim["exact_url"] for claim in claims)
+        return {claim["id"]: {"result": complete_result(sku="800")} for claim in claims}
+
+    summary = run_local(store, cache, tmp_path, execute)
+    assert summary["success"] == 1 and summary["deferred"] == 0
+    assert executed_urls == [first_url]
+    assert absorbed_ids == []
+    assert store.candidate_by_id(first)["cache_status"] == "CACHE_HIT"
+    assert len(store.local_jobs()) == 1 and store.local_jobs()[0]["attempt_count"] == 1
+    assert all(cache.document_references(f"cached-{index}") == [] for index in range(5))
+
+
+def test_ready_batch_does_not_spend_budget_on_unsupported_script_missing_writes(tmp_path, monkeypatch):
+    from app.services import customer_prewarm_local as module
+
+    store, cache = stores(tmp_path)
+    clock = LocalBudgetClock()
+    monkeypatch.setattr(module.time, "monotonic", clock.monotonic)
+    first_url = "https://b.zdet.net/mall/item?id=820"
+    candidate(store, "zdet", first_url)
+    for index in range(5):
+        candidate(store, "jd", f"https://item.jd.com/{830 + index}.html", document=f"unsupported-{index}")
+    original_missing = store.mark_local_script_missing
+    missing_writes = []
+
+    def slow_missing(mall, url, reason):
+        missing_writes.append(mall)
+        clock.advance(80)
+        return original_missing(mall, url, reason)
+
+    monkeypatch.setattr(store, "mark_local_script_missing", slow_missing)
+    summary = run_local(store, cache, tmp_path, lambda claims: {
+        claim["id"]: {"result": complete_result(sku="820")} for claim in claims
+    })
+    assert summary["success"] == 1 and summary["deferred"] == 0
+    assert missing_writes == []
+    assert [job["state"] for job in store.local_jobs()] == ["SUCCESS"]
+    assert store.local_jobs()[0]["attempt_count"] == 1
+
+
+def test_ready_batch_flushes_before_unavailable_same_kind_maintenance(tmp_path, monkeypatch):
+    from app.services import customer_prewarm_local as module
+
+    store, cache = stores(tmp_path)
+    clock = LocalBudgetClock()
+    monkeypatch.setattr(module.time, "monotonic", clock.monotonic)
+    for index in range(6):
+        candidate(store, "zdet", f"https://b.zdet.net/mall/item?id={840 + index}", document=f"same-{index}")
+    original_claim = store.claim_local_job
+    original_missing = store.mark_local_script_missing
+    first_claimed = []
+    missing_writes = []
+
+    def claim(*args, **kwargs):
+        value = original_claim(*args, **kwargs)
+        if value is not None:
+            first_claimed.append(value["id"])
+        return value
+
+    def slow_missing(mall, url, reason):
+        missing_writes.append(mall)
+        clock.advance(80)
+        return original_missing(mall, url, reason)
+
+    monkeypatch.setattr(store, "claim_local_job", claim)
+    monkeypatch.setattr(store, "mark_local_script_missing", slow_missing)
+    summary = module.run_local_prewarm_pass(
+        store, cache, runtime_root=tmp_path / "runtime",
+        capability_ready=lambda _cap: not first_claimed,
+        execute=lambda claims: {claim["id"]: {"result": complete_result(sku="840")} for claim in claims},
+    )
+    assert summary["success"] == 1 and summary["deferred"] == 0
+    assert missing_writes == []
+    assert [job["state"] for job in store.local_jobs()] == ["SUCCESS"]
+
+
+@pytest.mark.parametrize("lookup_cost, expected_success, expected_remaining, expected_reads", [
+    (20, 2, 70, 2), (30, 1, 80, 1),
+])
+def test_ready_batch_reserves_execution_before_later_cache_miss_reads(
+    tmp_path, monkeypatch, lookup_cost, expected_success, expected_remaining, expected_reads,
+):
+    from app.services import customer_prewarm_local as module
+
+    store, cache = stores(tmp_path)
+    clock = LocalBudgetClock()
+    monkeypatch.setattr(module.time, "monotonic", clock.monotonic)
+    first_url = "https://b.zdet.net/mall/item?id=850"
+    candidate(store, "zdet", first_url)
+    later_urls = [f"https://b.zdet.net/mall/item?id={851 + index}" for index in range(4)]
+    for index, url in enumerate(later_urls):
+        candidate(store, "zdet", url, document=f"later-{index}")
+    original_lookup = cache.lookup_current
+    selection_reads = []
+
+    def slow_lookup(mall, url):
+        if url in later_urls:
+            selection_reads.append(url)
+            clock.advance(lookup_cost)
+        return original_lookup(mall, url)
+
+    monkeypatch.setattr(cache, "lookup_current", slow_lookup)
+    remaining_at_execute = []
+
+    def execute(claims):
+        remaining_at_execute.append(110 - clock.elapsed)
+        # The simulated cost belongs to selection; settlement uses normal reads.
+        monkeypatch.setattr(cache, "lookup_current", original_lookup)
+        return {claim["id"]: {"result": complete_result(sku=claim["exact_url"].split("=")[-1])}
+                for claim in claims}
+
+    summary = run_local(store, cache, tmp_path, execute)
+    assert summary["success"] == expected_success and summary["deferred"] == 0
+    assert remaining_at_execute == [expected_remaining]
+    assert selection_reads == [later_urls[0]] * expected_reads
+    assert [job["state"] for job in store.local_jobs()] == ["SUCCESS"] * expected_success
 
 
 def test_generic_local_pass_leaves_staples_to_its_own_runner(tmp_path):
