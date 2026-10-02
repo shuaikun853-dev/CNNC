@@ -931,9 +931,12 @@ def test_ready_batch_executes_before_full_cached_candidate_absorption(tmp_path, 
                              title="cached fixture", price="17.00", source="remote")
     original_record = store.record_candidate_result
     absorbed_ids = []
+    events = []
 
     def slow_record(candidate_id, **kwargs):
         if candidate_id in maintenance_ids:
+            assert store.local_jobs()[0]["state"] == "SUCCESS"
+            events.append("maintenance")
             absorbed_ids.append(candidate_id)
             clock.advance(80)
         return original_record(candidate_id, **kwargs)
@@ -942,16 +945,20 @@ def test_ready_batch_executes_before_full_cached_candidate_absorption(tmp_path, 
     executed_urls = []
 
     def execute(claims):
+        assert absorbed_ids == []
+        events.append("execute")
         executed_urls.extend(claim["exact_url"] for claim in claims)
         return {claim["id"]: {"result": complete_result(sku="800")} for claim in claims}
 
     summary = run_local(store, cache, tmp_path, execute)
     assert summary["success"] == 1 and summary["deferred"] == 0
     assert executed_urls == [first_url]
-    assert absorbed_ids == []
+    assert absorbed_ids == ([min(maintenance_ids)] if maintenance_mall == "zdet" else [])
+    assert events == (["execute", "maintenance"] if maintenance_mall == "zdet" else ["execute"])
     assert store.candidate_by_id(first)["cache_status"] == "CACHE_HIT"
     assert len(store.local_jobs()) == 1 and store.local_jobs()[0]["attempt_count"] == 1
-    assert all(cache.document_references(f"cached-{index}") == [] for index in range(5))
+    assert len(cache.document_references("cached-0")) == int(maintenance_mall == "zdet")
+    assert all(cache.document_references(f"cached-{index}") == [] for index in range(1, 5))
 
 
 def test_ready_batch_does_not_spend_budget_on_unsupported_script_missing_writes(tmp_path, monkeypatch):
@@ -994,6 +1001,7 @@ def test_ready_batch_flushes_before_unavailable_same_kind_maintenance(tmp_path, 
     original_missing = store.mark_local_script_missing
     first_claimed = []
     missing_writes = []
+    events = []
 
     def claim(*args, **kwargs):
         value = original_claim(*args, **kwargs)
@@ -1002,20 +1010,29 @@ def test_ready_batch_flushes_before_unavailable_same_kind_maintenance(tmp_path, 
         return value
 
     def slow_missing(mall, url, reason):
+        assert store.local_jobs()[0]["state"] == "SUCCESS"
+        events.append("maintenance")
         missing_writes.append(mall)
         clock.advance(80)
         return original_missing(mall, url, reason)
 
     monkeypatch.setattr(store, "claim_local_job", claim)
     monkeypatch.setattr(store, "mark_local_script_missing", slow_missing)
+
+    def execute(claims):
+        assert missing_writes == []
+        events.append("execute")
+        return {claim["id"]: {"result": complete_result(sku="840")} for claim in claims}
+
     summary = module.run_local_prewarm_pass(
         store, cache, runtime_root=tmp_path / "runtime",
         capability_ready=lambda _cap: not first_claimed,
-        execute=lambda claims: {claim["id"]: {"result": complete_result(sku="840")} for claim in claims},
+        execute=execute,
     )
     assert summary["success"] == 1 and summary["deferred"] == 0
-    assert missing_writes == []
-    assert [job["state"] for job in store.local_jobs()] == ["SUCCESS"]
+    assert missing_writes == ["zdet"] and events == ["execute", "maintenance"]
+    assert [job["state"] for job in store.local_jobs()] == ["SUCCESS", "SCRIPT_MISSING"]
+    assert [job["attempt_count"] for job in store.local_jobs()] == [1, 0]
 
 
 @pytest.mark.parametrize("lookup_cost, expected_success, expected_remaining, expected_reads", [
@@ -1058,6 +1075,488 @@ def test_ready_batch_reserves_execution_before_later_cache_miss_reads(
     assert remaining_at_execute == [expected_remaining]
     assert selection_reads == [later_urls[0]] * expected_reads
     assert [job["state"] for job in store.local_jobs()] == ["SUCCESS"] * expected_success
+
+
+@pytest.mark.parametrize("maintenance_kind", ["cache", "script_missing"])
+def test_two_phase_executes_later_zdet_before_two_heavy_maintenance_items(
+    tmp_path, monkeypatch, maintenance_kind,
+):
+    from app.services import customer_prewarm_local as module
+
+    store, cache = stores(tmp_path)
+    clock = LocalBudgetClock()
+    monkeypatch.setattr(module.time, "monotonic", clock.monotonic)
+    maintenance_ids = []
+    for index in range(2):
+        mall = "zdet" if maintenance_kind == "cache" else "jd"
+        url = (f"https://b.zdet.net/mall/item?id={880 + index}" if mall == "zdet"
+               else f"https://item.jd.com/{880 + index}.html")
+        maintenance_ids.append(candidate(store, mall, url, document=f"maintenance-{index}"))
+        if maintenance_kind == "cache":
+            cache.record_success(mall, url, real_sku_id=str(880 + index), sku_status="CONFIRMED",
+                                 title="cached fixture", price="17.00", source="remote")
+    later_url = "https://b.zdet.net/mall/item?id=882"
+    later = candidate(store, "zdet", later_url, document="later")
+    events = []
+    states_at_maintenance = []
+    original_record = store.record_candidate_result
+    original_missing = store.mark_local_script_missing
+
+    def maintain():
+        events.append("maintenance")
+        jobs = [job for job in store.local_jobs() if job["lookup_url"] == later_url]
+        states_at_maintenance.append(jobs[0]["state"] if jobs else None)
+        clock.advance(80)
+
+    def record(candidate_id, **kwargs):
+        if candidate_id in maintenance_ids:
+            maintain()
+        return original_record(candidate_id, **kwargs)
+
+    def missing(*args, **kwargs):
+        maintain()
+        return original_missing(*args, **kwargs)
+
+    monkeypatch.setattr(store, "record_candidate_result", record)
+    monkeypatch.setattr(store, "mark_local_script_missing", missing)
+
+    def execute(claims):
+        events.append("execute")
+        assert [claim["exact_url"] for claim in claims] == [later_url]
+        return {claim["id"]: {"result": complete_result(sku="882")} for claim in claims}
+
+    summary = run_local(store, cache, tmp_path, execute)
+    assert summary["success"] == 1 and summary["deferred"] == 0
+    assert events[0] == "execute" and "maintenance" in events[1:]
+    assert states_at_maintenance == ["SUCCESS"] * len(states_at_maintenance)
+    assert store.candidate_by_id(later)["cache_status"] == "CACHE_HIT"
+    assert next(job for job in store.local_jobs() if job["lookup_url"] == later_url)["attempt_count"] == 1
+
+
+def test_two_phase_without_jobs_drains_cache_and_missing_maintenance(tmp_path):
+    store, cache = stores(tmp_path)
+    cached_url = "https://b.zdet.net/mall/item?id=890"
+    cached = candidate(store, "zdet", cached_url, document="cached-doc")
+    cache.record_success("zdet", cached_url, real_sku_id="890", sku_status="CONFIRMED",
+                         title="cached fixture", price="17.00", source="remote")
+    candidate(store, "jd", "https://item.jd.com/891.html", document="missing-doc")
+    summary = run_local(store, cache, tmp_path, lambda _claims: pytest.fail("no executable jobs"))
+    assert summary["claimed"] == 0 and summary["cache_hits"] == 1 and summary["script_missing"] == 1
+    assert store.candidate_by_id(cached)["cache_status"] == "CACHE_HIT"
+    assert len(cache.document_references("cached-doc")) == 1
+    assert [job["state"] for job in store.local_jobs()] == ["SCRIPT_MISSING"]
+
+
+def test_two_phase_maintenance_stops_before_next_item_when_deadline_is_spent(tmp_path, monkeypatch):
+    from app.services import customer_prewarm_local as module
+
+    store, cache = stores(tmp_path)
+    clock = LocalBudgetClock()
+    monkeypatch.setattr(module.time, "monotonic", clock.monotonic)
+    cached_ids = []
+    for index in range(3):
+        url = f"https://b.zdet.net/mall/item?id={900 + index}"
+        cached_ids.append(candidate(store, "zdet", url, document=f"cached-{index}"))
+        cache.record_success("zdet", url, real_sku_id=str(900 + index), sku_status="CONFIRMED",
+                             title="cached fixture", price="17.00", source="remote")
+    original_record = store.record_candidate_result
+    maintained = []
+
+    def record(candidate_id, **kwargs):
+        maintained.append(candidate_id)
+        result = original_record(candidate_id, **kwargs)
+        clock.advance(101)
+        return result
+
+    monkeypatch.setattr(store, "record_candidate_result", record)
+    summary = run_local(store, cache, tmp_path, lambda _claims: pytest.fail("no executable jobs"))
+    assert maintained == [cached_ids[0]]
+    assert summary["cache_hits"] == 1
+    assert store.candidate_by_id(cached_ids[1])["cache_status"] == "ROUTING_BLOCKED"
+    assert store.candidate_by_id(cached_ids[2])["cache_status"] == "ROUTING_BLOCKED"
+
+
+def test_two_phase_checks_deadline_again_after_fresh_maintenance_lookup(tmp_path, monkeypatch):
+    from app.services import customer_prewarm_local as module
+
+    store, cache = stores(tmp_path)
+    clock = LocalBudgetClock()
+    monkeypatch.setattr(module.time, "monotonic", clock.monotonic)
+    url = "https://b.zdet.net/mall/item?id=910"
+    cached = candidate(store, "zdet", url, document="cached-doc")
+    cache.record_success("zdet", url, real_sku_id="910", sku_status="CONFIRMED",
+                         title="cached fixture", price="17.00", source="remote")
+    original_lookup = cache.lookup_current
+    reads = []
+
+    def lookup(mall, target):
+        reads.append(target)
+        result = original_lookup(mall, target)
+        if len(reads) == 2:
+            clock.advance(101)
+        return result
+
+    monkeypatch.setattr(cache, "lookup_current", lookup)
+    summary = run_local(store, cache, tmp_path, lambda _claims: pytest.fail("no executable jobs"))
+    assert reads == [url, url]
+    assert summary["cache_hits"] == 0
+    assert store.candidate_by_id(cached)["cache_status"] == "ROUTING_BLOCKED"
+    assert cache.document_references("cached-doc") == []
+
+
+@pytest.mark.parametrize("lookup_cost, expected_adopted", [(20, 2), (80, 0)])
+def test_two_phase_cache_only_collection_preserves_maintenance_budget(
+    tmp_path, monkeypatch, lookup_cost, expected_adopted,
+):
+    from app.services import customer_prewarm_local as module
+
+    store, cache = stores(tmp_path)
+    clock = LocalBudgetClock()
+    monkeypatch.setattr(module.time, "monotonic", clock.monotonic)
+    cached_ids = []
+    for index in range(10):
+        url = f"https://b.zdet.net/mall/item?id={970 + index}"
+        cached_ids.append(candidate(store, "zdet", url, document=f"cached-{index}"))
+        cache.record_success("zdet", url, real_sku_id=str(970 + index), sku_status="CONFIRMED",
+                             title="cached fixture", price="17.00", source="remote")
+    original_lookup = cache.lookup_current
+    original_record = store.record_candidate_result
+    original_attach = cache.attach_document_reference
+    operation_starts = []
+
+    def lookup(mall, url):
+        operation_starts.append(("lookup", clock.elapsed))
+        result = original_lookup(mall, url)
+        clock.advance(lookup_cost)
+        return result
+
+    def record(*args, **kwargs):
+        operation_starts.append(("record", clock.elapsed))
+        return original_record(*args, **kwargs)
+
+    def attach(*args, **kwargs):
+        operation_starts.append(("attach", clock.elapsed))
+        return original_attach(*args, **kwargs)
+
+    monkeypatch.setattr(cache, "lookup_current", lookup)
+    monkeypatch.setattr(store, "record_candidate_result", record)
+    monkeypatch.setattr(cache, "attach_document_reference", attach)
+    summary = run_local(store, cache, tmp_path, lambda _claims: pytest.fail("cache-only pass"))
+    assert summary["cache_hits"] == expected_adopted and summary["claimed"] == 0
+    assert all(start < 110 for _operation, start in operation_starts)
+    assert [store.candidate_by_id(item_id)["cache_status"] for item_id in cached_ids] == (
+        ["CACHE_HIT"] * expected_adopted + ["ROUTING_BLOCKED"] * (10 - expected_adopted)
+    )
+    assert sum(bool(cache.document_references(f"cached-{index}")) for index in range(10)) == expected_adopted
+
+
+def test_two_phase_stops_before_lookup_after_slow_fresh_candidate_read(tmp_path, monkeypatch):
+    from app.services import customer_prewarm_local as module
+
+    store, cache = stores(tmp_path)
+    clock = LocalBudgetClock()
+    monkeypatch.setattr(module.time, "monotonic", clock.monotonic)
+    url = "https://b.zdet.net/mall/item?id=985"
+    cached = candidate(store, "zdet", url, document="cached-doc")
+    cache.record_success("zdet", url, real_sku_id="985", sku_status="CONFIRMED",
+                         title="cached fixture", price="17.00", source="remote")
+    original_candidate = store.candidate_by_id
+    original_lookup = cache.lookup_current
+    lookup_starts = []
+
+    def read_candidate(candidate_id):
+        result = original_candidate(candidate_id)
+        clock.advance(101)
+        return result
+
+    def lookup(mall, target):
+        lookup_starts.append(clock.elapsed)
+        return original_lookup(mall, target)
+
+    monkeypatch.setattr(store, "candidate_by_id", read_candidate)
+    monkeypatch.setattr(cache, "lookup_current", lookup)
+    summary = run_local(store, cache, tmp_path, lambda _claims: pytest.fail("cache-only pass"))
+    assert lookup_starts == [0]
+    assert summary["cache_hits"] == 0
+    assert original_candidate(cached)["cache_status"] == "ROUTING_BLOCKED"
+    assert cache.document_references("cached-doc") == []
+
+
+def test_two_phase_bounds_each_document_reference_in_cache_maintenance(tmp_path, monkeypatch):
+    from app.services import customer_prewarm_local as module
+
+    store, cache = stores(tmp_path)
+    clock = LocalBudgetClock()
+    monkeypatch.setattr(module.time, "monotonic", clock.monotonic)
+    url = "https://b.zdet.net/mall/item?id=920"
+    cached = candidate(store, "zdet", url, document="reference-0")
+    for index in range(1, 4):
+        store.upsert_link(f"reference-{index}", url, mall="zdet", lookup_url=url, business_date=DATE)
+    cache.record_success("zdet", url, real_sku_id="920", sku_status="CONFIRMED",
+                         title="cached fixture", price="17.00", source="remote")
+    original_attach = cache.attach_document_reference
+    attached = []
+
+    def attach(document_id, **kwargs):
+        attached.append(document_id)
+        result = original_attach(document_id, **kwargs)
+        clock.advance(55)
+        return result
+
+    monkeypatch.setattr(cache, "attach_document_reference", attach)
+    summary = run_local(store, cache, tmp_path, lambda _claims: pytest.fail("no executable jobs"))
+    assert attached == ["reference-0", "reference-1"]
+    assert summary["cache_hits"] == 1 and store.candidate_by_id(cached)["cache_status"] == "CACHE_HIT"
+    assert cache.document_references("reference-2") == []
+    assert cache.document_references("reference-3") == []
+    second = run_local(store, cache, tmp_path, lambda _claims: pytest.fail("cache-only pass"))
+    assert second["cache_hits"] == 1
+    assert attached == [f"reference-{index}" for index in range(4)]
+    assert all(len(cache.document_references(f"reference-{index}")) == 1 for index in range(4))
+    third = run_local(store, cache, tmp_path, lambda _claims: pytest.fail("cache-only pass"))
+    assert third["cache_hits"] == 1 and len(attached) == 4
+
+
+@pytest.mark.parametrize("mismatch", ["identity_id", "mall", "original_url"])
+def test_two_phase_does_not_skip_inexact_existing_document_references(tmp_path, monkeypatch, mismatch):
+    store, cache = stores(tmp_path)
+    url = "https://b.zdet.net/mall/item?id=925"
+    candidate(store, "zdet", url, document="cached-doc")
+    cache.record_success("zdet", url, real_sku_id="925", sku_status="CONFIRMED",
+                         title="cached fixture", price="17.00", source="remote")
+    cache.attach_document_reference("cached-doc", mall="zdet", url=url, source="detail")
+    original_references = cache.document_references
+    original_attach = cache.attach_document_reference
+    attached = []
+
+    def references(document_id):
+        rows = original_references(document_id)
+        for row in rows:
+            row[mismatch] = -1 if mismatch == "identity_id" else "different fixture key"
+        return rows
+
+    def attach(document_id, **kwargs):
+        attached.append(document_id)
+        if mismatch == "identity_id":
+            from app.services.shared_crawl_cache import AliasConflictError
+            raise AliasConflictError("fixture conflicting document identity")
+        return original_attach(document_id, **kwargs)
+
+    monkeypatch.setattr(cache, "document_references", references)
+    monkeypatch.setattr(cache, "attach_document_reference", attach)
+    if mismatch == "identity_id":
+        from app.services.shared_crawl_cache import AliasConflictError
+        with pytest.raises(AliasConflictError, match="fixture conflicting document identity"):
+            run_local(store, cache, tmp_path, lambda _claims: pytest.fail("cache-only pass"))
+    else:
+        summary = run_local(store, cache, tmp_path, lambda _claims: pytest.fail("cache-only pass"))
+        assert summary["cache_hits"] == 1
+    assert attached == ["cached-doc"]
+    assert original_references("cached-doc")[0]["source"] == "detail"
+
+
+def test_two_phase_existing_reference_preserves_first_source_without_another_transaction(tmp_path, monkeypatch):
+    store, cache = stores(tmp_path)
+    url = "https://b.zdet.net/mall/item?id=927"
+    candidate(store, "zdet", url, document="cached-doc")
+    cache.record_success("zdet", url, real_sku_id="927", sku_status="CONFIRMED",
+                         title="cached fixture", price="17.00", source="remote")
+    cache.attach_document_reference("cached-doc", mall="zdet", url=url, source="first-source")
+    prior = cache.document_references("cached-doc")
+    monkeypatch.setattr(cache, "attach_document_reference", lambda *_args, **_kwargs: pytest.fail("exact reference needs no transaction"))
+    summary = run_local(store, cache, tmp_path, lambda _claims: pytest.fail("cache-only pass"))
+    assert summary["cache_hits"] == 1
+    assert cache.document_references("cached-doc") == prior
+
+
+def test_two_phase_stops_attach_after_slow_existing_reference_read(tmp_path, monkeypatch):
+    from app.services import customer_prewarm_local as module
+
+    store, cache = stores(tmp_path)
+    clock = LocalBudgetClock()
+    monkeypatch.setattr(module.time, "monotonic", clock.monotonic)
+    url = "https://b.zdet.net/mall/item?id=928"
+    item_id = candidate(store, "zdet", url, document="cached-doc")
+    cache.record_success("zdet", url, real_sku_id="928", sku_status="CONFIRMED",
+                         title="cached fixture", price="17.00", source="remote")
+    original_references = cache.document_references
+
+    def references(document_id):
+        rows = original_references(document_id)
+        clock.advance(101)
+        return rows
+
+    monkeypatch.setattr(cache, "document_references", references)
+    summary = run_local(store, cache, tmp_path, lambda _claims: pytest.fail("cache-only pass"))
+    assert summary["cache_hits"] == 1 and store.candidate_by_id(item_id)["cache_status"] == "CACHE_HIT"
+    assert original_references("cached-doc") == []
+
+
+def test_owned_absorption_keeps_original_reference_writes_without_maintenance_deadline(tmp_path, monkeypatch):
+    from app.services import customer_prewarm_local as module
+
+    store, cache = stores(tmp_path)
+    url = "https://b.zdet.net/mall/item?id=926"
+    item_id = candidate(store, "zdet", url, document="owned-doc")
+    cache.record_success("zdet", url, real_sku_id="926", sku_status="CONFIRMED",
+                         title="cached fixture", price="17.00", source="remote")
+    cache.attach_document_reference("owned-doc", mall="zdet", url=url, source="detail")
+    original_attach = cache.attach_document_reference
+    attached = []
+
+    def attach(document_id, **kwargs):
+        attached.append(document_id)
+        return original_attach(document_id, **kwargs)
+
+    monkeypatch.setattr(cache, "attach_document_reference", attach)
+    monkeypatch.setattr(cache, "document_references", lambda _document_id: pytest.fail("owned path must not read maintenance references"))
+    module._absorb(store, cache, store.candidate_by_id(item_id), cache.lookup_current("zdet", url))
+    assert attached == ["owned-doc"]
+
+
+@pytest.mark.parametrize("replacement_complete", [True, False])
+def test_two_phase_rereads_cache_changed_during_execution(tmp_path, monkeypatch, replacement_complete):
+    from app.services import customer_prewarm_local as module
+
+    store, cache = stores(tmp_path)
+    cached_url = "https://b.zdet.net/mall/item?id=930"
+    cached = candidate(store, "zdet", cached_url, document="cached-doc")
+    prior = cache.record_success("zdet", cached_url, real_sku_id="930", sku_status="CONFIRMED",
+                                 title="old fixture", price="17.00", source="old")
+    candidate(store, "zdet", "https://b.zdet.net/mall/item?id=931", document="ready-doc")
+    original_absorb = module._absorb
+    adopted = []
+    winner = []
+
+    def absorb(prewarm_store, shared_cache, row, hit, **kwargs):
+        if row["id"] == cached:
+            adopted.append(hit["entry"]["id"])
+        return original_absorb(prewarm_store, shared_cache, row, hit, **kwargs)
+
+    monkeypatch.setattr(module, "_absorb", absorb)
+
+    def execute(claims):
+        assert cache.document_references("cached-doc") == []
+        winner.append(cache.record_success(
+            "zdet", cached_url, real_sku_id="930",
+            sku_status="CONFIRMED" if replacement_complete else "UPSTREAM_PROVIDED",
+            title="new fixture", price="23.00", source="new",
+        ))
+        return {claim["id"]: {"result": complete_result(sku="931")} for claim in claims}
+
+    summary = run_local(store, cache, tmp_path, execute)
+    assert summary["success"] == 1
+    assert winner[0]["id"] != prior["id"]
+    assert adopted == ([winner[0]["id"]] if replacement_complete else [])
+    assert summary["cache_hits"] == int(replacement_complete)
+    assert store.candidate_by_id(cached)["cache_status"] == (
+        "CACHE_HIT" if replacement_complete else "ROUTING_BLOCKED"
+    )
+    assert len(cache.document_references("cached-doc")) == int(replacement_complete)
+
+
+def test_two_phase_skips_missing_maintenance_when_capability_recovers_during_execution(tmp_path):
+    from app.services import customer_prewarm_local as module
+
+    store, cache = stores(tmp_path)
+    missing_url = "https://www.qx.com/item/940"
+    candidate(store, "comix", missing_url, document="missing-doc")
+    ready_url = "https://b.zdet.net/mall/item?id=941"
+    candidate(store, "zdet", ready_url, document="ready-doc")
+    recovered = []
+
+    def execute(claims):
+        assert [job["mall_key"] for job in store.local_jobs()] == ["zdet"]
+        recovered.append(True)
+        return {claim["id"]: {"result": complete_result(sku="941")} for claim in claims}
+
+    summary = module.run_local_prewarm_pass(
+        store, cache, runtime_root=tmp_path / "runtime", execute=execute,
+        capability_ready=lambda cap: cap.executor_kind == "zdet" or bool(recovered),
+    )
+    assert summary["success"] == 1 and summary["script_missing"] == 0
+    assert [job["state"] for job in store.local_jobs()] == ["SUCCESS"]
+
+
+def test_two_phase_existing_missing_job_recovers_same_id_once_when_capability_returns(tmp_path):
+    from app.services import customer_prewarm_local as module
+
+    store, cache = stores(tmp_path)
+    url = "https://www.qx.com/item/942"
+    item_id = candidate(store, "comix", url)
+    missing = module.run_local_prewarm_pass(
+        store, cache, runtime_root=tmp_path / "runtime", capability_ready=lambda _cap: False,
+        execute=lambda _claims: pytest.fail("missing capability cannot execute"),
+    )
+    job_id = store.local_jobs()[0]["id"]
+    assert missing["script_missing"] == 1
+    assert store.local_jobs()[0]["state"] == "SCRIPT_MISSING"
+    assert store.local_jobs()[0]["attempt_count"] == 0
+    executions = []
+
+    def execute(claims):
+        executions.append(tuple(claims))
+        return {claim["id"]: {"result": complete_result(sku="942")} for claim in claims}
+
+    recovered = run_local(store, cache, tmp_path, execute)
+    cached = run_local(store, cache, tmp_path, execute)
+    assert recovered["success"] == 1 and cached["claimed"] == 0
+    assert len(executions) == 1 and [claim["id"] for claim in executions[0]] == [job_id]
+    assert len(store.local_jobs()) == 1
+    assert store.local_jobs()[0]["id"] == job_id
+    assert store.local_jobs()[0]["state"] == "SUCCESS" and store.local_jobs()[0]["attempt_count"] == 1
+    assert store.candidate_by_id(item_id)["cache_status"] == "CACHE_HIT"
+
+
+def test_two_phase_skips_queued_candidate_identity_drift(tmp_path, monkeypatch):
+    from app.services import customer_prewarm_local as module
+
+    store, cache = stores(tmp_path)
+    cached_url = "https://b.zdet.net/mall/item?id=950"
+    cached = candidate(store, "zdet", cached_url, document="cached-doc")
+    cache.record_success("zdet", cached_url, real_sku_id="950", sku_status="CONFIRMED",
+                         title="cached fixture", price="17.00", source="remote")
+    candidate(store, "zdet", "https://b.zdet.net/mall/item?id=951", document="ready-doc")
+    drift = []
+    original_candidate = store.candidate_by_id
+
+    def read_candidate(candidate_id):
+        result = original_candidate(candidate_id)
+        if candidate_id == cached and drift:
+            result["lookup_url"] = "https://b.zdet.net/mall/item?id=999"
+        return result
+
+    monkeypatch.setattr(store, "candidate_by_id", read_candidate)
+
+    def execute(claims):
+        drift.append(True)
+        return {claim["id"]: {"result": complete_result(sku="951")} for claim in claims}
+
+    summary = run_local(store, cache, tmp_path, execute)
+    assert summary["success"] == 1 and summary["cache_hits"] == 0
+    assert original_candidate(cached)["cache_status"] == "ROUTING_BLOCKED"
+    assert cache.document_references("cached-doc") == []
+
+
+@pytest.mark.parametrize("protected_state", ["RISK_STOP", "FAILED", "CLAIMED"])
+def test_two_phase_missing_maintenance_never_resets_or_counts_protected_jobs(tmp_path, protected_state):
+    from app.services import customer_prewarm_local as module
+
+    store, cache = stores(tmp_path)
+    url = "https://www.qx.com/item/960"
+    candidate(store, "comix", url)
+    job = store.ensure_local_job("comix", url, "REMOTE_TERMINAL")
+    tick = datetime.now(UTC)
+    store.claim_local_job(job["id"], tick.isoformat())
+    if protected_state != "CLAIMED":
+        store.settle_local_job(job["id"], tick.isoformat(), state=protected_state, error="fixture terminal")
+    summary = module.run_local_prewarm_pass(
+        store, cache, runtime_root=tmp_path / "runtime", now=tick,
+        capability_ready=lambda _cap: False, execute=lambda _claims: pytest.fail("protected job cannot execute"),
+    )
+    assert summary["claimed"] == 0 and summary["script_missing"] == 0
+    assert store.local_jobs()[0]["state"] == protected_state
+    assert store.local_jobs()[0]["attempt_count"] == 1
 
 
 def test_generic_local_pass_leaves_staples_to_its_own_runner(tmp_path):

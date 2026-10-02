@@ -224,16 +224,76 @@ def _retryable_error(outcome: Mapping[str, Any], error: str) -> bool:
     return False
 
 
-def _absorb(prewarm_store: CustomerPrewarmStore, cache: Any, candidate: Mapping[str, Any], hit: Mapping[str, Any]) -> None:
+def _absorb(
+    prewarm_store: CustomerPrewarmStore, cache: Any, candidate: Mapping[str, Any], hit: Mapping[str, Any],
+    *, maintenance_deadline: float | None = None,
+) -> bool:
+    if maintenance_deadline is not None and maintenance_deadline - time.monotonic() < LOCAL_SETTLEMENT_RESERVE_SECONDS:
+        return False
     prewarm_store.record_candidate_result(
         int(candidate["id"]), cache_status="CACHE_HIT",
         match_level=hit.get("match_level"), resolved_identity_id=hit.get("identity_id"),
     )
+    if maintenance_deadline is not None and maintenance_deadline - time.monotonic() < LOCAL_SETTLEMENT_RESERVE_SECONDS:
+        return True
     for link in prewarm_store.links_for_candidate(int(candidate["id"])):
+        if maintenance_deadline is not None and maintenance_deadline - time.monotonic() < LOCAL_SETTLEMENT_RESERVE_SECONDS:
+            break
+        if maintenance_deadline is not None:
+            references = cache.document_references(str(link["document_id"]))
+            if maintenance_deadline - time.monotonic() < LOCAL_SETTLEMENT_RESERVE_SECONDS:
+                break
+            # The public attach API preserves the first source for this exact identity.
+            if any(
+                reference["document_id"] == str(link["document_id"])
+                and reference["mall"] == str(candidate["mall"])
+                and reference["original_url"] == str(candidate["lookup_url"])
+                and reference["identity_id"] == hit.get("identity_id")
+                for reference in references
+            ):
+                continue
         cache.attach_document_reference(
             str(link["document_id"]), mall=str(candidate["mall"]),
             url=str(candidate["lookup_url"]), source=str(link.get("source") or "detail"),
         )
+    return True
+
+
+def _drain_unclaimed_maintenance(
+    prewarm_store: CustomerPrewarmStore, shared_cache: Any,
+    queued: Sequence[tuple[int, str, str, str]], deadline: float, summary: dict[str, int],
+    capability_ready: Callable[[LocalCrawlerCapability], bool],
+) -> None:
+    for candidate_id, expected_mall, url, kind in queued:
+        if deadline - time.monotonic() < LOCAL_SETTLEMENT_RESERVE_SECONDS:
+            break
+        candidate = prewarm_store.candidate_by_id(candidate_id)
+        if deadline - time.monotonic() < LOCAL_SETTLEMENT_RESERVE_SECONDS:
+            break
+        if (candidate is None or str(candidate["mall"]) != expected_mall
+                or str(candidate["lookup_url"]) != url
+                or str(candidate["cache_status"]) not in {
+                    "ROUTING_BLOCKED", "REMOTE_DISPATCHED", "REMOTE_REUSED", CACHE_STATUS_CACHE_HIT,
+                }):
+            continue
+        cap = capability_for_url(expected_mall, url, "prewarm") or capability_for_url("", url, "prewarm")
+        if cap is not None and cap.executor_kind == "staples":
+            continue
+        mall = cap.mall_key if cap is not None else expected_mall
+        hit = _usable_hit(shared_cache, mall, url)
+        if deadline - time.monotonic() < LOCAL_SETTLEMENT_RESERVE_SECONDS:
+            break
+        if hit is not None:
+            if _absorb(prewarm_store, shared_cache, candidate, hit, maintenance_deadline=deadline):
+                summary["cache_hits"] += 1
+        elif kind == "script_missing" and (cap is None or not capability_ready(cap)):
+            if deadline - time.monotonic() < LOCAL_SETTLEMENT_RESERVE_SECONDS:
+                break
+            job = prewarm_store.mark_local_script_missing(
+                mall or "unmapped", url, "production-ready local crawler unavailable",
+            )
+            if job["state"] == "SCRIPT_MISSING":
+                summary["script_missing"] += 1
 
 
 def run_local_prewarm_pass(
@@ -286,6 +346,7 @@ def run_local_prewarm_pass(
         )
     seen: set[tuple[str, str]] = set()
     ready: list[tuple[dict[str, Any], Mapping[str, Any], LocalCrawlerCapability, int]] = []
+    maintenance: list[tuple[int, str, str, str]] = []
     selected_kind: str | None = None
     for candidate in candidates:
         if summary["claimed"] >= max_jobs:
@@ -293,8 +354,8 @@ def run_local_prewarm_pass(
         selection_budget = MIN_EXECUTION_WINDOW_SECONDS + LOCAL_SETTLEMENT_RESERVE_SECONDS
         if ready:
             selection_budget += LOCAL_REMOTE_PROOF_MAX_SECONDS
-            if deadline - time.monotonic() < selection_budget:
-                break
+        if (ready or canary_scope is None) and deadline - time.monotonic() < selection_budget:
+            break
         status = str(candidate["cache_status"])
         if status not in {"ROUTING_BLOCKED", "REMOTE_DISPATCHED", "REMOTE_REUSED", CACHE_STATUS_CACHE_HIT}:
             continue
@@ -307,26 +368,33 @@ def run_local_prewarm_pass(
             if cap is None or cap.executor_kind != selected_kind:
                 continue
             if not capability_ready(cap):
+                if canary_scope is None:
+                    maintenance.append((int(candidate["id"]), str(candidate["mall"]), url, "script_missing"))
                 break
         mall = cap.mall_key if cap is not None else str(candidate["mall"])
         hit = _usable_hit(shared_cache, mall, url)
         if hit is not None:
-            if ready:
-                # Unclaimed cache maintenance can wait; execute the owned batch first.
-                break
             if canary_scope is None:
-                _absorb(prewarm_store, shared_cache, candidate, hit)
-            summary["cache_hits"] += 1
+                maintenance.append((int(candidate["id"]), str(candidate["mall"]), url, "cache"))
+            else:
+                summary["cache_hits"] += 1
+            if ready:
+                break
+            if canary_scope is None and deadline - time.monotonic() < selection_budget:
+                break
             continue
-        if ready and deadline - time.monotonic() < selection_budget:
+        if (ready or canary_scope is None) and deadline - time.monotonic() < selection_budget:
             break
         if deadline - time.monotonic() < LOCAL_REMOTE_PROOF_MAX_SECONDS + LOCAL_SETTLEMENT_RESERVE_SECONDS:
             break
         if cap is None or not capability_ready(cap):
+            if canary_scope is None:
+                maintenance.append((int(candidate["id"]), str(candidate["mall"]), url, "script_missing"))
+            else:
+                prewarm_store.mark_local_script_missing(mall or "unmapped", url, "production-ready local crawler unavailable")
+                summary["script_missing"] += 1
             if ready:
                 break
-            prewarm_store.mark_local_script_missing(mall or "unmapped", url, "production-ready local crawler unavailable")
-            summary["script_missing"] += 1
             continue
         key = (mall, url)
         if key in seen:
@@ -419,12 +487,14 @@ def run_local_prewarm_pass(
         ))
 
     if not ready:
+        _drain_unclaimed_maintenance(prewarm_store, shared_cache, maintenance, deadline, summary, capability_ready)
         return summary
     remaining = deadline - time.monotonic() - LOCAL_SETTLEMENT_RESERVE_SECONDS
     if remaining < MIN_EXECUTION_WINDOW_SECONDS:
         for claim, _candidate, _cap, _attempts in ready:
             prewarm_store.defer_local_job(int(claim["id"]), tick)
             summary["deferred"] += 1
+        _drain_unclaimed_maintenance(prewarm_store, shared_cache, maintenance, deadline, summary, capability_ready)
         return summary
     claims = tuple(item[0] for item in ready)
     try:
@@ -507,4 +577,5 @@ def run_local_prewarm_pass(
             next_retry = (tick_time + timedelta(seconds=60 * 2 ** (attempts - 1))).isoformat(timespec="microseconds")
         prewarm_store.settle_local_job(job_id, tick, state=state, error=error, next_retry_at=next_retry)
         summary["failed"] += 1
+    _drain_unclaimed_maintenance(prewarm_store, shared_cache, maintenance, deadline, summary, capability_ready)
     return summary
