@@ -73,6 +73,7 @@ def _job_row(updated_at="2026-08-28T09:00:00", identity=IDENTITY):
         "id": 7, "task_name": "cnnc_current_opt_JD_0001",
         "state": "RUNNING", "remote_identity": identity,
         "updated_at": updated_at, "created_at": "2026-08-28T08:00:00",
+        "payload_json": json.dumps({"requests": [{"backend_version": "legacy-v1"}]}),
     }
 
 

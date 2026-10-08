@@ -29,7 +29,11 @@ introduces a second remote-task store:
   did).
 - boost: reused jobs with a confirmed remote identity in a non-terminal state
   get one idempotent :meth:`adapter.prioritize` call (evidence replay is
-  durable); ``UNCONFIRMED`` fails closed and is retried next pass.
+  durable); ``UNCONFIRMED`` fails closed and is retried next pass. Generic
+  STEP1 Batch reuse instead validates the immutable job and complete prior
+  ``CONFIRMED`` evidence without any priority call; missing proof stays
+  unconfirmed and STEP1-owned. ``priority_evidence_reused`` counts that prior
+  proof separately, never as a new boost or update.
 - priority proof: a weight_type of ``-1`` is PROVEN, never assumed.  A fresh
   create is reconciled to ``PRIORITY_PENDING`` first (submit-time
   ``priority_evidence`` is ignored for state) and then confirmed in the same
@@ -104,6 +108,8 @@ from app.services.incremental_audit_runtime import (
     runtime_paths,
 )
 from app.services.batch_sql_result_adapter import ALLOWED_MALLS
+from app.services.batch_zhaoshang_adapter import PURPOSE_PRICE_AUDIT
+from app.services.batch_zhaoshang_priority import ALLOWED_BATCH_SUB_SCHEMAS
 from app.services.customer_prewarm_batch import (
     BATCH_BACKEND_VERSION,
     CustomerPrewarmBatchFacade,
@@ -123,6 +129,10 @@ from app.services.shared_crawl_cache import (
     PRODUCER_MANUAL_RECRAWL_ZHAOSHANG,
 )
 from app.services.zhaoshang_url_identity import is_batch_submitted_url_supported
+from app.services.zhaoshang_job_contract import (
+    classify_durable_job_backend,
+    restore_verified_batch_job,
+)
 from scripts.zhaoshang_mall_mapping import ZhaoshangMallMapping
 
 BACKEND_VERSION = "legacy-v1"
@@ -444,6 +454,8 @@ def _empty_summary(
                 "redispatch_blocked": 0,
                 "harvest_attempted": 0,
                 "harvested": 0,
+                # A prior STEP1 Batch proof is reused without a priority call.
+                "priority_evidence_reused": 0,
             }
         )
     if canary_scope is not None:
@@ -482,6 +494,50 @@ def _priority_proven(priority: Any) -> bool:
         PriorityStatus.UPDATED.value,
         PriorityStatus.ALREADY_HIGHEST.value,
     ) and getattr(priority, "weight_type", None) == -1
+
+
+def _reuse_step1_batch_priority_evidence(
+    job_row: Mapping[str, Any], business_date: str, summary: dict[str, Any]
+) -> bool:
+    """Read exact prior STEP1 Batch proof; never acquire priority capability."""
+    prepared = restore_verified_batch_job(job_row, business_date=business_date)
+    raw = job_row.get("result_json")
+    try:
+        proof = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, ValueError):
+        proof = None
+    proven = (
+        prepared.purpose == PURPOSE_PRICE_AUDIT
+        and str(job_row.get("state") or "") in {"SUBMITTED", "RUNNING", "EXPORTED"}
+        and isinstance(proof, Mapping)
+        and proof.get("priority_status") == "CONFIRMED"
+        and proof.get("schema") in ALLOWED_BATCH_SUB_SCHEMAS
+    )
+    if proven:
+        count_fields = (
+            "expected_count", "affected_rows", "priority_updated", "already_highest",
+            "already_completed", "already_failed",
+        )
+        proven = all(
+            type(proof.get(field)) is int and proof[field] >= 0
+            for field in count_fields
+        )
+        if proven:
+            expected = prepared.expected_count
+            proven = (
+                proof["expected_count"] == expected
+                and sum(proof[field] for field in count_fields[2:]) == expected
+                # Terminal rows may have moved after their weight was updated;
+                # only the active already-highest bucket excludes a write.
+                and proof["priority_updated"] <= proof["affected_rows"]
+                <= expected - proof["already_highest"]
+            )
+    if proven:
+        if "priority_evidence_reused" in summary:
+            summary["priority_evidence_reused"] += 1
+    else:
+        summary["priority_unconfirmed"] += 1
+    return bool(proven)
 
 
 def _read_remote_job_readonly(state_db_path: str | Path, job_id: int) -> dict[str, Any] | None:
@@ -2288,6 +2344,11 @@ def _confirm_pending_priority_job(
         identity = str(job_row.get("remote_identity") or "").strip()
         if not identity or str(job_row.get("state") or "") != "PRIORITY_PENDING":
             return None  # already proven or lifecycle-owned: no second attempt
+        backend = classify_durable_job_backend(job_row)
+        if backend == "batch" and not is_customer_prewarm_batch_job(job_row):
+            # Generic STEP1 owns its own pending priority; reuse cannot grant
+            # the dispatcher a new write path or a customer-prewarm facade.
+            return _reuse_step1_batch_priority_evidence(job_row, business_date, summary)
         if is_customer_prewarm_batch_job(job_row):
             if get_batch_facade is None:
                 raise ValueError("customer-prewarm Batch facade is unavailable")
@@ -2454,7 +2515,7 @@ def _boost_reused_job(
     canary_scope: CanaryScope | None = None,
     canary_budget: CanaryLiveBudget | None = None,
 ) -> bool | None:
-    """One idempotent priority boost for a reused job (fail-closed).
+    """Reuse exact prior STEP1 Batch proof or boost a lifecycle-owned job.
 
     Issue #13 Round 3 D3: ``True`` means PROVEN — outcome status accepted
     (``UPDATED``/``ALREADY_HIGHEST``) AND readback ``weight_type == -1``
@@ -2462,7 +2523,9 @@ def _boost_reused_job(
     ``False`` = attempted-but-unconfirmed (including status accepted without
     the -1 readback), budget-deferred, canary-blocked, or the failure path —
     the counter ``priority_unconfirmed`` is honest bookkeeping, never a
-    proven boost.  ``None`` = not actionable (missing job, missing identity,
+    proven boost. A generic STEP1 Batch proof returns ``True`` without a new
+    boost and counts only ``priority_evidence_reused`` in normal mode.
+    ``None`` = not actionable (missing job, missing identity,
     or a non-boostable state the existing lifecycle owns).
     """
     phase_errors = summary["phase_errors"]
@@ -2473,6 +2536,9 @@ def _boost_reused_job(
         identity = str(job_row.get("remote_identity") or "").strip()
         if not identity or str(job_row.get("state") or "") not in _BOOSTABLE_JOB_STATES:
             return None  # the existing lifecycle owns identity-less / terminal jobs
+        backend = classify_durable_job_backend(job_row)
+        if backend == "batch" and not is_customer_prewarm_batch_job(job_row):
+            return _reuse_step1_batch_priority_evidence(job_row, business_date, summary)
         if is_customer_prewarm_batch_job(job_row):
             state = str(job_row.get("state") or "")
             if state == "PRIORITY_PENDING":
@@ -2552,6 +2618,7 @@ def _boost_reused_job(
             )
         return False
     except Exception as exc:  # noqa: BLE001 - boost failure never fails the pass
+        summary["priority_unconfirmed"] += 1
         phase_errors.append(f"boost job {job_id}: {type(exc).__name__}: {exc}")
         return False
 
@@ -2569,7 +2636,7 @@ def _boost_cross_day_job(
     monotonic_value: Callable[[], float],
     summary: dict[str, Any],
 ) -> bool | None:
-    """Read-only priority boost of ANOTHER day's unfinished job (Round 3 D4).
+    """Reuse proof or boost ANOTHER day's unfinished job without DB writes.
 
     Same prioritize logic as :func:`_boost_reused_job` with three hard
     differences: the job row comes from the link date's state DB (opened
@@ -2580,8 +2647,8 @@ def _boost_cross_day_job(
     linkage row is written (the existing ``(link_date, candidate_id, job_id)``
     row remains the authoritative binding).  Only TODAY's lease is renewed so
     the long remote call cannot expire the currently held lease.  Tri-state
-    return mirrors :func:`_boost_reused_job` (proven ``True`` counts
-    ``priority_boosted``; everything else is honest and retried).
+    return mirrors :func:`_boost_reused_job`; generic STEP1 Batch evidence
+    counts as reuse, not ``priority_boosted`` or a new remote priority call.
     """
     phase_errors = summary["phase_errors"]
     job_id = int(job_row.get("id") or 0)
@@ -2589,6 +2656,9 @@ def _boost_cross_day_job(
         identity = str(job_row.get("remote_identity") or "").strip()
         if not identity or str(job_row.get("state") or "") not in _BOOSTABLE_JOB_STATES:
             return None
+        backend = classify_durable_job_backend(job_row)
+        if backend == "batch" and not is_customer_prewarm_batch_job(job_row):
+            return _reuse_step1_batch_priority_evidence(job_row, link_date, summary)
         if is_customer_prewarm_batch_job(job_row):
             return True if str(job_row.get("state") or "") != "PRIORITY_PENDING" else None
         adapter = get_adapter()
@@ -2626,6 +2696,7 @@ def _boost_cross_day_job(
             )
         return False
     except Exception as exc:  # noqa: BLE001 - cross-day boost failure never fails the dispatch
+        summary["priority_unconfirmed"] += 1
         phase_errors.append(
             f"cross-day boost job {job_id}@{link_date}: {type(exc).__name__}: {exc}"
         )
@@ -2729,6 +2800,7 @@ def dispatch_single_candidate_exact(
         "priority_confirmed": 0,
         "priority_boosted": 0,
         "priority_unconfirmed": 0,
+        "priority_evidence_reused": 0,
     }
     phase_errors = summary["phase_errors"]
     guarded_store = _NoCandidateWriteStore(prewarm_store)

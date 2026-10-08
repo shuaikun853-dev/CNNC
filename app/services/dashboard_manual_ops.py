@@ -52,6 +52,7 @@ from app.services.remote_running_recovery import (
 )
 from app.services.shared_crawl_cache import PRODUCER_CUSTOMER_PREWARM_ZHAOSHANG
 from app.services.zhaoshang_progress_probe import ZhaoshangProgressService
+from app.services.zhaoshang_job_contract import classify_durable_job_backend
 
 
 # The only MANUAL diagnostics a dashboard re-export may requeue from: the
@@ -159,6 +160,13 @@ def _reexport_rejection_code(reason: str) -> str:
     ):
         return "NO_SNAPSHOT_SCOPE"
     return "REEXPORT_REJECTED"
+
+
+def _is_legacy_business_job(job: Mapping[str, Any]) -> bool:
+    try:
+        return classify_durable_job_backend(job) == "legacy"
+    except (TypeError, ValueError):
+        return False
 
 
 def _probe_remote_execution_state(
@@ -406,6 +414,13 @@ def run_manual_reexport(
             "remote_calls": 0,
             "create_calls": 0,
         }
+    if not _is_legacy_business_job(job):
+        return {
+            **base, "outcome": "REEXPORT_REJECTED", "error_code": "INVALID_REMOTE_STATE",
+            "reason": "manual re-export supports verified legacy jobs only",
+            "preflight_remote_calls": 0, "export_remote_calls": 0,
+            "remote_calls_total": 0, "remote_calls": 0, "create_calls": 0,
+        }
 
     source_scope = _manual_reexport_source_scope(
         state_path,
@@ -607,6 +622,11 @@ def reconstruct_prepared_job(state_path, job: Mapping[str, Any]) -> PreparedLega
     the rebuild protocol keep their own injected-adapter call sites.
     """
     try:
+        if classify_durable_job_backend(job) != "legacy":
+            raise RecoveryRejected("legacy prepared resolver does not support Batch jobs")
+    except (TypeError, ValueError) as exc:
+        raise RecoveryRejected("durable job backend is invalid for the legacy resolver") from exc
+    try:
         payload = json.loads(str(job.get("payload_json") or ""))
         requests = tuple(CrawlRequest(**dict(row)) for row in payload["requests"])
         batch_state = Path(str(payload["batch_state"]))
@@ -654,6 +674,7 @@ def get_progress_service_for(state_path) -> ZhaoshangProgressService:
         if service is None:
             resolved_state = Path(key)
             service = ZhaoshangProgressService(
+                business_date=resolved_state.parent.name,
                 prepared_resolver=lambda job: reconstruct_prepared_job(
                     resolved_state, job
                 )
@@ -976,6 +997,12 @@ def _run_manual_rebuild_once(
                 "outcome": "REBUILD_REJECTED",
                 "error_code": "IDENTITY_MISMATCH",
                 "reason": "remote identity does not exactly match durable state",
+                "remote_calls": remote_calls,
+            }
+        if not _is_legacy_business_job(job):
+            return {
+                **base, "outcome": "REBUILD_REJECTED", "error_code": "INVALID_REMOTE_STATE",
+                "reason": "manual rebuild supports verified legacy jobs only",
                 "remote_calls": remote_calls,
             }
         # Idempotency answers before the source-state gate: a recorded

@@ -69,6 +69,7 @@ global.document = {
 
 const { createPollController, createSaasFlowPoller, safeProgressText, sfPartialNotice,
         sfTreeHtml, sfGrowthText, jobProgressCell, progressDetail, outputDisplayName,
+        drawerActionAvailability,
         createActionClient, actionOutcomeText, renderCnncAuth, cnncAuthView, cnncStatusText,
         cnncLoginNoticeText, cnncCurlRefreshNoticeText,
         fmtShanghaiDateTime, createCnncAuthFetcher, computeCloseoutBackendRunning,
@@ -665,6 +666,31 @@ function test_job_progress_cell() {
 }
 
 function test_progress_detail() {
+  const capabilities = typeof drawerActionAvailability === "function"
+    ? drawerActionAvailability : () => ({ refresh: false, reexport: true, rebuild: true });
+  const batchButtons = capabilities({ state: "RUNNING", remote_identity: "not-a-legacy-pipe",
+    action_capabilities: { refresh_progress: true, reexport: false, rebuild: false } }, true);
+  check("BATCH only refresh-progress button is available", batchButtons.refresh &&
+    !batchButtons.reexport && !batchButtons.rebuild, JSON.stringify(batchButtons));
+  const unknownButtons = capabilities({ state: "SUBMIT_UNKNOWN", remote_identity: "" }, true);
+  check("BATCH unknown identity has no button capability", !unknownButtons.refresh &&
+    !unknownButtons.reexport && !unknownButtons.rebuild, JSON.stringify(unknownButtons));
+  const legacyButtons = capabilities({ state: "RUNNING", remote_identity: "JD|1|2",
+    action_capabilities: { refresh_progress: true, reexport: true, rebuild: true } }, true);
+  check("LEGACY verified capabilities retain existing buttons", legacyButtons.refresh &&
+    legacyButtons.reexport && legacyButtons.rebuild, JSON.stringify(legacyButtons));
+  const offlineButtons = capabilities({ state: "RUNNING",
+    action_capabilities: { refresh_progress: true, reexport: true, rebuild: true } }, false);
+  check("OPS unavailable disables all capabilities", !offlineButtons.refresh &&
+    !offlineButtons.reexport && !offlineButtons.rebuild, JSON.stringify(offlineButtons));
+  const queued = progressDetail(lpFixture({ classification: "REMOTE_ACTIVE",
+    progress: { total: 18, pending: 18, running: 0, failed: 0, waiting_db: 0, finished: 0 } }), 18);
+  check("BATCH queued progress is not executing", queued.classCn === "待执行" &&
+    queued.summary === "远端任务待执行", queued.classCn + " " + queued.summary);
+  const storing = progressDetail(lpFixture({ classification: "REMOTE_ACTIVE",
+    progress: { total: 18, pending: 0, running: 0, failed: 0, waiting_db: 1, finished: 17 } }), 18);
+  check("BATCH waiting-store progress is not executing", storing.classCn === "待入库" &&
+    storing.summary === "远端任务待入库", storing.classCn + " " + storing.summary);
   const lp = lpFixture({ progress: { total: 18, pending: 0, running: 0, failed: 1, waiting_db: 0, finished: 17 } });
   const d = progressDetail(lp, 18, Date.parse("2026-08-28T10:00:05Z"));
   check("OPS DETAIL 六行 breakdown 存在",

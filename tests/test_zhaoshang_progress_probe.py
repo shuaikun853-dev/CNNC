@@ -8,6 +8,7 @@ tests/test_legacy_adapter_progress_stop.py.
 from __future__ import annotations
 
 import threading
+import json
 
 from app.services.legacy_zhaoshang_adapter import RemoteTaskIdentityConflictError
 from app.services.zhaoshang_progress_probe import (
@@ -83,6 +84,7 @@ def _job(job_id, *, task_name: str | None = None, identity: str | None = None):
         "task_name": task_name or f"{TASK_NAME}_{job_id}",
         "remote_identity": identity or f"lxwl|{job_id}|RW-{job_id}",
         "state": "RUNNING",
+        "payload_json": json.dumps({"requests": [{"backend_version": "legacy-v1"}]}),
     }
 
 

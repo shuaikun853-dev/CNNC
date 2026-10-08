@@ -426,10 +426,31 @@ def _validated_job_for_action(
         raise HTTPException(status_code=409, detail={
             "error_code": "STALE_ACTION",
             "message": "任务状态已变化(durable updated_at 不匹配),请刷新后重试"})
-    if not _identity_ok(job.get("remote_identity")):
+    from app.services.zhaoshang_job_contract import classify_durable_job_backend
+
+    try:
+        legacy = classify_durable_job_backend(job) == "legacy"
+    except (TypeError, ValueError):
+        legacy = False
+    if not legacy or not _identity_ok(job.get("remote_identity")):
         raise HTTPException(status_code=409, detail={
             "error_code": "INVALID_REMOTE_STATE",
             "message": "该任务缺少可用的精确远端身份(未提交/数据不完整),无法执行远端操作"})
+    return job
+
+
+def _validated_job_for_progress(job_id: int, business_date: str) -> dict:
+    """Read-only refresh has its own exact Batch/legacy capability gate."""
+    from app.services.zhaoshang_job_contract import durable_job_action_capabilities
+
+    job = _load_remote_job(job_id, business_date)
+    if job is None:
+        raise HTTPException(status_code=404, detail={
+            "error_code": "JOB_NOT_FOUND", "message": "远端任务不存在"})
+    if not durable_job_action_capabilities(job, business_date=business_date)["refresh_progress"]:
+        raise HTTPException(status_code=409, detail={
+            "error_code": "INVALID_REMOTE_STATE",
+            "message": "该任务缺少已验证的精确远端身份,无法刷新进度"})
     return job
 
 
@@ -493,7 +514,7 @@ def dashboard_job_refresh_progress(
         raise HTTPException(status_code=400, detail={
             "error_code": "BAD_BUSINESS_DATE",
             "message": "business_date 必须为合法的 YYYY-MM-DD 日历日期"})
-    job = _validated_job_for_action(job_id, business_date, None)
+    job = _validated_job_for_progress(job_id, business_date)
     status = refresh_job_progress(runtime_paths(business_date).state_path, job)
     return JSONResponse(status, headers=_NO_STORE)
 

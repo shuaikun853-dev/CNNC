@@ -180,6 +180,32 @@ def test_project_remote_jobs_recovers_and_subtasks(tmp_path):
     assert j["crawl_total"] == 2 and j["crawl_success"] == 1
 
 
+@pytest.mark.parametrize("identity_present", [True, False])
+def test_batch_projection_publishes_observation_only_capability(tmp_path, identity_present):
+    from app.services.batch_zhaoshang_adapter import CnncBatchZhaoshangAdapter
+    from app.services.legacy_zhaoshang_adapter import CrawlRequest
+
+    db = _make_db(tmp_path)
+    prepared = CnncBatchZhaoshangAdapter.prepare_jobs(
+        "2026-08-26", [CrawlRequest("jd", "67", "JD", "1",
+                                   "https://item.jd.com/1.html", "batch-url-v1")],
+    ).jobs[0]
+    with sqlite3.connect(db) as con:
+        con.execute("UPDATE remote_jobs SET mall_key=?,task_name=?,logical_key=?,payload_hash=?,"
+                    "payload_json=?,remote_identity=? WHERE id=12", (
+            prepared.mall_key, prepared.task_name, prepared.logical_job_key,
+            prepared.payload_sha256, json.dumps(prepared.durable_payload()),
+            prepared.remote_identity.durable_value() if identity_present else None,
+        ))
+    projected = project_remote_jobs(db, "2026-08-26")[0]
+    assert projected["action_capabilities"] == {
+        "refresh_progress": identity_present, "reexport": False, "rebuild": False,
+    }
+    assert "payload_json" not in projected
+    assert "payload_hash" not in projected
+    assert "logical_key" not in projected
+
+
 @pytest.mark.parametrize("old_state", ["MANUAL_REQUIRED", "SUBMIT_UNKNOWN"])
 def test_local_success_projects_resolved_main_state_without_erasing_remote_history(tmp_path, old_state):
     db = _make_db(tmp_path)

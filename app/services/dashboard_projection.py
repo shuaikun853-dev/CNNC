@@ -8,6 +8,9 @@ from urllib.parse import urlparse
 from app.services.customer_price_semantics import DETAIL_MAX_ATTEMPTS_DEFAULT
 from app.services.local_crawler_capability import capability_for_url
 from app.services.snapshot_membership import membership_source_id, snapshot_row_expression
+from app.services.zhaoshang_job_contract import (
+    durable_job_action_capabilities as _job_action_capabilities,
+)
 
 
 def _cp(detail: Mapping, key: str) -> int:
@@ -584,6 +587,7 @@ def project_remote_jobs(state_path: Path, business_date: str) -> list[dict]:
                 "error_text": sanitize_remote_diagnostic(row["error_text"]),
                 "diagnostic": _remote_job_diagnostic(row_dict, evidence),
                 "remote_identity": row["remote_identity"],
+                "action_capabilities": _job_action_capabilities(row_dict, business_date=business_date),
                 "recovery_evidence_json": row["recovery_evidence_json"],
                 "superseded_by": _replacement_summary(con, int(row["id"])),
             })

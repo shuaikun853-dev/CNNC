@@ -1,13 +1,16 @@
 """Read-only Zhaoshang task progress layer for the STEP_1 dashboard.
 
-纯只读观测:唯一远端调用是 adapter.query_task_progress_for_job(内部为 exact
-lookup + identity 校验 + queryTaskProgress)。绝不创建/停止/导出任务,绝不写
-SQLite。缓存与后台刷新线程只服务展示;任何失败都降级为 unavailable,绝不抛出
-到 summary。
+Legacy 保留 exact lookup + identity 校验 + queryTaskProgress 及既有认证行为。
+Batch 只恢复 durable envelope/identity,调用既有 query_progress exact GET,不构造
+legacy 认证、不访问 SQL、不写入或重试。两支均不创建/停止/导出任务,不写 SQLite。
+缓存与后台刷新线程只服务展示;失败降级,绝不抛出到 summary。
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 import threading
 import time
 from collections import Counter
@@ -20,6 +23,10 @@ from app.services.remote_running_recovery import (
     RemoteExecutionState,
     canonical_progress_signature,
     classify_remote_execution_state,
+)
+from app.services.zhaoshang_job_contract import (
+    classify_durable_job_backend,
+    restore_verified_batch_job,
 )
 
 # Per-job refresh rate limit: an explicit refresh of the same job within this
@@ -37,6 +44,12 @@ def _default_adapter_factory() -> Any:
     from app.services.legacy_zhaoshang_adapter import CnncLegacyZhaoshangAdapter
 
     return CnncLegacyZhaoshangAdapter()
+
+
+def _default_batch_adapter_factory() -> Any:
+    from app.services.batch_zhaoshang_adapter import CnncBatchZhaoshangAdapter
+
+    return CnncBatchZhaoshangAdapter(write_enabled=False)
 
 
 def _unavailable_status(error_code: str | None, *, conflict: bool = False) -> dict:
@@ -84,12 +97,12 @@ class _ProbeError(Exception):
 class ZhaoshangProgressService:
     """Read-only progress cache serving dashboard snapshots and refreshes.
 
-    Every remote read flows through ``adapter.query_task_progress_for_job``
-    (exact lookup + identity verification + progress query, no writes).  The
-    cache is per-job, TTL-driven (short for ACTIVE/UNKNOWN, long for
-    TERMINAL), and single-flight per job.  ``snapshot`` never waits on the
-    network in background mode and never raises; ``refresh`` forces one query
-    subject to a per-job rate limit.
+    Persisted contracts route legacy reads through their existing exact
+    lookup/progress/auth path; verified Batch slices use only exact progress
+    GET without legacy auth, SQL or writes. The cache is per durable identity,
+    TTL-driven (short for ACTIVE/UNKNOWN, long for TERMINAL), and single-flight.
+    ``snapshot`` never waits in background mode or raises; ``refresh`` forces
+    one query subject to the same identity-scoped rate limit.
     """
 
     def __init__(
@@ -97,6 +110,8 @@ class ZhaoshangProgressService:
         adapter_factory: Callable[[], Any] = _default_adapter_factory,
         *,
         prepared_resolver: Callable[[Mapping[str, Any]], Any] | None = None,
+        batch_adapter_factory: Callable[[], Any] = _default_batch_adapter_factory,
+        business_date: str | None = None,
         active_ttl_seconds: float = 15.0,
         terminal_ttl_seconds: float = 300.0,
         query_timeout_seconds: float = 10.0,
@@ -107,6 +122,8 @@ class ZhaoshangProgressService:
     ) -> None:
         self._adapter_factory = adapter_factory
         self._prepared_resolver = prepared_resolver
+        self._batch_adapter_factory = batch_adapter_factory
+        self._business_date = business_date
         self._active_ttl_seconds = float(active_ttl_seconds)
         self._terminal_ttl_seconds = float(terminal_ttl_seconds)
         self._query_timeout_seconds = float(query_timeout_seconds)
@@ -117,6 +134,7 @@ class ZhaoshangProgressService:
         self._lock = threading.RLock()
         self._entries: dict[str, _CacheEntry] = {}
         self._adapter: Any = None
+        self._batch_adapter: Any = None
         self._executor: ThreadPoolExecutor | None = None
         self._pending_queries = 0
 
@@ -161,7 +179,8 @@ class ZhaoshangProgressService:
         """
         try:
             job_dict = job if isinstance(job, Mapping) else {}
-            job_id = str(job_dict.get("id"))
+            self._validate_job(job_dict)
+            job_id = self._cache_key(job_dict)
             with self._lock:
                 entry = self._entries.setdefault(job_id, _CacheEntry())
                 busy = entry.in_flight is not None and not entry.in_flight.done()
@@ -188,6 +207,8 @@ class ZhaoshangProgressService:
             with self._lock:
                 entry = self._entries.setdefault(job_id, entry)
                 return self._status_from_entry(entry)
+        except _ProbeError as exc:
+            return _unavailable_status(exc.code, conflict=exc.conflict)
         except Exception:
             return _unavailable_status("PROBE_FAILED")
 
@@ -196,16 +217,16 @@ class ZhaoshangProgressService:
     # ------------------------------------------------------------------
 
     def _snapshot_one(self, job: Mapping[str, Any], name_counts: Mapping[str, int]) -> dict:
-        identity = _text(job.get("remote_identity"))
-        parts = identity.split("|") if identity else []
-        if len(parts) != 3 or not all(part.strip() for part in parts):
-            return _unavailable_status("INVALID_REMOTE_IDENTITY")
+        try:
+            self._validate_job(job)
+        except _ProbeError as exc:
+            return _unavailable_status(exc.code, conflict=exc.conflict)
         name = _text(job.get("task_name"))
         if name and name_counts.get(name, 0) > 1:
             # Two durable jobs sharing one task_name make the batch-level
             # progress answer ambiguous for both; never query either.
             return _unavailable_status("TASK_BATCH_CONFLICT", conflict=True)
-        job_id = str(job.get("id"))
+        job_id = self._cache_key(job)
         with self._lock:
             entry = self._entries.setdefault(job_id, _CacheEntry())
             stale = self._is_stale(entry)
@@ -274,6 +295,9 @@ class ZhaoshangProgressService:
             future.set_result(True)
 
     def _query_once(self, job: Mapping[str, Any]) -> ProgressObservation:
+        backend = self._validate_job(job)
+        if backend == "batch":
+            return self._query_batch_once(job)
         resolver = self._prepared_resolver
         if resolver is None:
             raise _ProbeError("PREPARED_JOB_UNAVAILABLE")
@@ -320,6 +344,135 @@ class ZhaoshangProgressService:
             observed_at=self._now().isoformat(),
             rsp_desc=_text(result.get("rsp_desc")),
         )
+
+    @staticmethod
+    def _cache_key(job: Mapping[str, Any]) -> str:
+        # A late answer for an old identity can only reach its old entry.
+        identity = {
+            key: job.get(key)
+            for key in ("payload_json", "payload_hash", "logical_key", "remote_identity",
+                        "task_name", "mall_key", "business_date")
+        }
+        digest = hashlib.sha256(json.dumps(
+            identity, sort_keys=True, separators=(",", ":"), default=str
+        ).encode("utf-8")).hexdigest()
+        return f"{job.get('id')}:{digest}"
+
+    def _validate_job(self, job: Mapping[str, Any]) -> str:
+        try:
+            backend = classify_durable_job_backend(job)
+        except (TypeError, ValueError) as exc:
+            raise _ProbeError("INVALID_DURABLE_BACKEND") from exc
+        if backend == "batch":
+            try:
+                restore_verified_batch_job(job, business_date=self._business_date)
+            except (TypeError, ValueError) as exc:
+                raise _ProbeError("INVALID_REMOTE_IDENTITY") from exc
+        else:
+            parts = _text(job.get("remote_identity")).split("|")
+            if len(parts) != 3 or not all(part.strip() for part in parts):
+                raise _ProbeError("INVALID_REMOTE_IDENTITY")
+        return backend
+
+    def _query_batch_once(self, job: Mapping[str, Any]) -> ProgressObservation:
+        from app.services.batch_zhaoshang_adapter import _PROGRESS_FIELDS, _integer
+
+        prepared = restore_verified_batch_job(job, business_date=self._business_date)
+        if self._batch_adapter is None:
+            self._batch_adapter = self._batch_adapter_factory()
+        try:
+            response, counts = self._batch_adapter.query_progress(
+                prepared, timeout_seconds=self._query_timeout_seconds
+            )
+            if not isinstance(response, Mapping):
+                raise _ProbeError("PROBE_FAILED")
+            mappings = []
+
+            def collect(value):
+                if isinstance(value, Mapping):
+                    mappings.append(value)
+                    for nested in value.values():
+                        collect(nested)
+                elif isinstance(value, (list, tuple)):
+                    for nested in value:
+                        collect(nested)
+
+            collect(response)
+            codes = [value for mapping in mappings for key, value in mapping.items()
+                     if str(key).casefold() in {"rspcode", "code"}]
+            rsp_codes = [value for mapping in mappings for key, value in mapping.items()
+                         if str(key).casefold() == "rspcode"]
+            successes = [value for mapping in mappings for key, value in mapping.items()
+                         if str(key).casefold() == "success"]
+            if not rsp_codes or any(str(code) != "0000" for code in codes) or any(
+                success is not True for success in successes
+            ):
+                raise _ProbeError("PROBE_FAILED")
+            for mapping in mappings:
+                for key, value in mapping.items():
+                    normalized = str(key).casefold()
+                    if normalized in {"batchnumber", "batch_number"}:
+                        valid = isinstance(value, str) and value.strip() == prepared.batch_number
+                    elif normalized in {"taskname", "task_name"}:
+                        valid = isinstance(value, str) and value.strip() == prepared.task_name
+                    elif normalized in {"malllogo", "mall_logo"}:
+                        valid = isinstance(value, str) and value.strip() == prepared.mall_key
+                    elif normalized in {"executenumbers", "execute_numbers"}:
+                        valid = (isinstance(value, list)
+                                 and all(isinstance(item, str) and item.strip() for item in value)
+                                 and len(value) == len(set(item.strip() for item in value))
+                                 and set(item.strip() for item in value) == set(prepared.execute_numbers))
+                    elif normalized in {"executenumber", "execute_number"}:
+                        valid = isinstance(value, str) and value.strip() in prepared.execute_numbers
+                    else:
+                        continue
+                    if not valid:
+                        raise _ProbeError("IDENTITY_CONFLICT", conflict=True)
+            descriptions = [_text(value) for mapping in mappings for key, value in mapping.items()
+                            if str(key).casefold() in {"rspdesc", "description", "message", "msg"}]
+            description = descriptions[0] if descriptions else ""
+            for text in descriptions:
+                for echoed in re.findall(
+                    r"(?:batchNumber|batch_number|批次号)\s*[:：=]\s*([^\s,，;；]+)",
+                    text, flags=re.IGNORECASE,
+                ):
+                    if echoed != prepared.batch_number:
+                        raise _ProbeError("IDENTITY_CONFLICT", conflict=True)
+            progress = {
+                "total": counts.total, "finished": counts.completed,
+                "pending": counts.pending, "running": counts.running,
+                "failed": counts.failed, "waiting_db": counts.pending_store,
+            }
+            valid_counts = (all(type(value) is int and value >= 0 for value in progress.values())
+                            and progress["total"] == prepared.expected_count
+                            and sum(value for key, value in progress.items() if key != "total")
+                            == progress["total"])
+            for field, (aliases, labels) in _PROGRESS_FIELDS.items():
+                expected = getattr(counts, field)
+                keys = {key.casefold() for key in aliases}
+                for mapping in mappings:
+                    for key, value in mapping.items():
+                        if str(key).casefold() in keys and (
+                            _integer(value) is None or _integer(value) != expected
+                        ):
+                            valid_counts = False
+                for text in descriptions:
+                    for label in labels:
+                        for value in re.findall(
+                            rf"{re.escape(label)}\s*[:：=]?\s*([+-]?\d+(?:\.\d+)?)", text
+                        ):
+                            if _integer(value) is None or _integer(value) != expected:
+                                valid_counts = False
+            classification = (classify_remote_execution_state(progress, "").value
+                              if valid_counts else RemoteExecutionState.UNKNOWN.value)
+            return ProgressObservation(
+                batch_number=prepared.batch_number, classification=classification,
+                progress=progress if valid_counts else None,
+                observed_at=self._now().isoformat(), rsp_desc=description,
+            )
+        except Exception:
+            self._batch_adapter = None
+            raise
 
     def _borrow_adapter(self) -> Any:
         if self._adapter is None:

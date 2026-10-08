@@ -495,14 +495,18 @@
     if (lp.classification === "REMOTE_TERMINAL") {
       summary = failed > 0 ? "远端任务已结束,其中失败 " + failed + " 个子任务" : "远端任务已全部完成";
     } else if (lp.classification === "REMOTE_ACTIVE") {
-      summary = "远端任务执行中";
+      summary = Number(p.running) > 0 ? "远端任务执行中"
+        : Number(p.pending) > 0 ? "远端任务待执行"
+        : Number(p.waiting_db) > 0 ? "远端任务待入库" : "远端执行状态未知";
     }
     const observedText = lp.observed_at
       ? "最后远端进度 " + fmtAgoAt(lp.observed_at, nowMs) + (lp.stale ? "(缓存)" : "")
       : "";
     return {
       conflict: false, available: true, crawlTotal: localTotal,
-      classCn: LP_CLASS_CN[lp.classification] || String(lp.classification || "未知"),
+      classCn: lp.classification === "REMOTE_ACTIVE" && Number(p.running) === 0
+        ? (Number(p.pending) > 0 ? "待执行" : Number(p.waiting_db) > 0 ? "待入库" : "未知")
+        : LP_CLASS_CN[lp.classification] || String(lp.classification || "未知"),
       cls: lp.classification === "REMOTE_TERMINAL" ? "ok"
         : (lp.classification === "REMOTE_ACTIVE" ? "run" : "wait"),
       rows, observedText, summary,
@@ -791,18 +795,24 @@
   // ---- 操作按钮可用性(与后端门完全一致;不可用时禁用而非隐藏) ----
   const REEXPORT_ALLOWED_STATES = ["SUBMITTED", "RUNNING", "EXPORTED", "MANUAL_REQUIRED", "RECOVERY_EXHAUSTED"];
   const REBUILD_ALLOWED_STATES = ["SUBMITTED", "RUNNING", "EXPORTED", "RECOVERY_EXHAUSTED", "MANUAL_REQUIRED"];
+  function drawerActionAvailability(job, usable) {
+    const caps = (job && job.action_capabilities) || {};
+    const state = job ? String(job.state || "") : "";
+    return {
+      refresh: !!usable && caps.refresh_progress === true,
+      reexport: !!usable && caps.reexport === true && REEXPORT_ALLOWED_STATES.indexOf(state) !== -1,
+      rebuild: !!usable && caps.rebuild === true && REBUILD_ALLOWED_STATES.indexOf(state) !== -1 && !job.superseded_by,
+    };
+  }
   function updateDrawerButtons() {
     const j = drawerJob;
-    const hasIdentity = !!(j && j.remote_identity);
-    const state = j ? String(j.state || "") : "";
-    const superseded = !!(j && j.superseded_by);
-    const usable = !opsUnavailable;
+    const available = drawerActionAvailability(j, !opsUnavailable);
     const refreshBtn = $("#btn-refresh-progress");
     const reexportBtn = $("#btn-reexport");
     const rebuildBtn = $("#btn-rebuild");
-    if (refreshBtn) refreshBtn.disabled = !(usable && hasIdentity);
-    if (reexportBtn) reexportBtn.disabled = !(usable && hasIdentity && REEXPORT_ALLOWED_STATES.indexOf(state) !== -1);
-    if (rebuildBtn) rebuildBtn.disabled = !(usable && hasIdentity && REBUILD_ALLOWED_STATES.indexOf(state) !== -1 && !superseded);
+    if (refreshBtn) refreshBtn.disabled = !available.refresh;
+    if (reexportBtn) reexportBtn.disabled = !available.reexport;
+    if (rebuildBtn) rebuildBtn.disabled = !available.rebuild;
   }
   function setBtnLoading(btn, loading, loadingText, normalText) {
     if (!btn) return;
@@ -1872,7 +1882,7 @@
   }
   const api = { start, stop: () => { ctl.stop(); sfPoller.stop(); cnncPoller.stop(); prodIdentityPoller.stop(); closeoutActionsPoller.stop(); },
     createPollController, createSaasFlowPoller, safeProgressText, sfPartialNotice,
-    sfTreeHtml, sfGrowthText, jobProgressCell, progressDetail, outputDisplayName,
+    sfTreeHtml, sfGrowthText, jobProgressCell, progressDetail, outputDisplayName, drawerActionAvailability,
     createActionClient, actionOutcomeText, cnncStatusText, renderCnncAuth, cnncAuthView,
     cnncLoginNoticeText, cnncCurlRefreshNoticeText,
     fmtShanghaiDateTime, createCnncAuthFetcher,

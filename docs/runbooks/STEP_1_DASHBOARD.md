@@ -17,6 +17,13 @@
   - 招商局实时子任务进度(queryTaskProgress)是只读远端观测:服务器按 durable
     task_name(=批次号)查询,带缓存/限流/single-flight/超时;查询结果**不写回**
     SQLite 业务状态,单任务查询失败只降级该行显示,绝不拖垮 `/api/summary`。
+  - Batch 进度按 durable contract、payload hash 与 exact remote identity 校验后,只用既有
+    `query_progress()` 对精确 batchNumber 做有界 GET,不进入 legacy adapter、不刷新认证、不执行
+    SQL/提交/提优/导出。六计数完整且与 immutable 请求数一致才展示;缺身份、冲突或缺证据保持不可用。
+    “待执行”不等于“执行中”;完成计数与待入库计数沿用现有看板字段。旧 legacy 查询契约保持兼容。
+  - `refresh-progress` 可读取已验证 Batch 进度,但不扩大 `re-export`/`rebuild` 的 legacy-only 门禁。
+    前端按独立动作能力启用刷新,不得因 Batch 身份非空就开放业务按钮。缺身份的 `SUBMIT_UNKNOWN`
+    不从 intent 伪造远端身份、不自动重发;缓存身份或 payload 变化后不能显示旧任务的进度。
   - 不触碰现有审计计划任务:自启注册/卸载脚本只操作 `CNNC-Dashboard-ReadOnly` 一个任务名;
     页面 Scheduler 区对现有审计计划任务也只做 PowerShell Get-ScheduledTask/Get-ScheduledTaskInfo 只读查询(10 秒超时、30 秒缓存),查询失败即降级显示"不可用"。
   - 只绑定 `127.0.0.1:8765`,不监听其他网卡,不提供远程访问。
