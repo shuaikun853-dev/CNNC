@@ -3558,8 +3558,8 @@ def test_incremental_model_tuning_defaults_without_env_or_model_env(tmp_path, mo
     )
 
     assert len(captured) == 1
-    assert captured[0].model_batch_size == 10
-    assert captured[0].model_max_concurrency == 6
+    assert captured[0].model_batch_size == 1
+    assert captured[0].model_max_concurrency == 4
 
 
 def test_incremental_model_tuning_model_env_override_reaches_tick_config(tmp_path, monkeypatch):
@@ -3580,10 +3580,9 @@ def test_incremental_model_tuning_model_env_override_reaches_tick_config(tmp_pat
         dependencies=_dependencies([]),
     )
 
-    # The data/model.env values (previously silently ignored for these keys)
-    # genuinely reach the production TickConfig composition.
-    assert captured[0].model_max_concurrency == 8
-    assert captured[0].model_batch_size == 20
+    # Historical tuning remains valid, but the calibrated policy caps it.
+    assert captured[0].model_max_concurrency == 4
+    assert captured[0].model_batch_size == 1
 
 
 def test_incremental_model_tuning_ignores_work01_batch_size_key_in_model_env(tmp_path, monkeypatch):
@@ -3604,8 +3603,8 @@ def test_incremental_model_tuning_ignores_work01_batch_size_key_in_model_env(tmp
         dependencies=_dependencies([]),
     )
 
-    assert captured[0].model_batch_size == 10
-    assert captured[0].model_max_concurrency == 6
+    assert captured[0].model_batch_size == 1
+    assert captured[0].model_max_concurrency == 4
 
 
 def test_incremental_model_tuning_ignores_work01_batch_size_key_in_process_env(tmp_path, monkeypatch):
@@ -3621,7 +3620,7 @@ def test_incremental_model_tuning_ignores_work01_batch_size_key_in_process_env(t
         dependencies=_dependencies([]),
     )
 
-    assert captured[0].model_batch_size == 10
+    assert captured[0].model_batch_size == 1
 
 
 def test_incremental_model_tuning_environment_beats_model_env(tmp_path, monkeypatch):
@@ -3631,7 +3630,7 @@ def test_incremental_model_tuning_environment_beats_model_env(tmp_path, monkeypa
         "TITLE_MATCH_MODEL_INCREMENTAL_BATCH_SIZE=20\n",
         encoding="utf-8",
     )
-    monkeypatch.setenv("TITLE_MATCH_MODEL_MAX_CONCURRENCY", "7")
+    monkeypatch.setenv("TITLE_MATCH_MODEL_MAX_CONCURRENCY", "2")
     monkeypatch.setenv("TITLE_MATCH_MODEL_INCREMENTAL_BATCH_SIZE", "15")
 
     run_runtime_command(
@@ -3641,8 +3640,8 @@ def test_incremental_model_tuning_environment_beats_model_env(tmp_path, monkeypa
         dependencies=_dependencies([]),
     )
 
-    assert captured[0].model_max_concurrency == 7
-    assert captured[0].model_batch_size == 15
+    assert captured[0].model_max_concurrency == 2
+    assert captured[0].model_batch_size == 1
 
 
 @pytest.mark.parametrize(

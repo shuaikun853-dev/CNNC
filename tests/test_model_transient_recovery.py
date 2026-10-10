@@ -273,14 +273,13 @@ def test_backoff_and_attempts_survive_process_restart(tmp_path):
     assert _model_state(reopened)["attempts"] == 2
 
 
-def test_model_contract_and_fingerprint_semantics_are_unchanged():
-    # The business prompt, result schema and successful parse outputs must not
-    # change while the retry classification is widened.  The prompt pin moved
-    # on 2026-08-28 (SAME hard-rule double-insurance tightening) and again in
-    # review round 1 (P2-1: conditional key-field phrasing) — exactly the
-    # content-addressed cache-invalidation this assertion guards.
-    assert TITLE_MATCH_PROMPT_VERSION == "sha256:023ffa5c2130f900383a215fbe4ab7ae2f7c3fd3119657a1ba25bbd8c039853e"
-    assert TITLE_MATCH_SCHEMA_VERSION == "sha256:d596ebe5295054569aa9e0d9cb18af5c6f65d46d2f0d3e1df76e03b097da6e62"
+def test_binary_policy_invalidates_legacy_fingerprint_and_preserves_legacy_parser():
+    from app.services.title_match_calibration import CALIBRATION_VERSION
+
+    assert TITLE_MATCH_PROMPT_VERSION == CALIBRATION_VERSION
+    assert TITLE_MATCH_PROMPT_VERSION != "sha256:023ffa5c2130f900383a215fbe4ab7ae2f7c3fd3119657a1ba25bbd8c039853e"
+    assert TITLE_MATCH_SCHEMA_VERSION.startswith("sha256:")
+    assert TITLE_MATCH_SCHEMA_VERSION != "sha256:d596ebe5295054569aa9e0d9cb18af5c6f65d46d2f0d3e1df76e03b097da6e62"
 
     import app.services.title_match_model_adapter as adapter
 
@@ -335,14 +334,15 @@ def test_batch_missing_indexes_surface_as_typed_contract_error(monkeypatch):
 
     monkeypatch.setenv("TITLE_MATCH_MODEL_API_KEY", "test-key")
     monkeypatch.setenv("TITLE_MATCH_MODEL_BASE_URL", "https://model.invalid/v1")
-    monkeypatch.setenv("TITLE_MATCH_MODEL_NAME", "test-model")
+    monkeypatch.setenv("TITLE_MATCH_MODEL_NAME", adapter.CALIBRATED_MODEL)
     monkeypatch.setenv("TITLE_MATCH_MODEL_MAX_ATTEMPTS", "2")
     monkeypatch.setenv("TITLE_MATCH_MODEL_MAX_ELAPSED_SECONDS", "5")
     monkeypatch.setattr(adapter.time, "sleep", lambda _seconds: None)
     monkeypatch.setattr(
         adapter,
         "_post_model_payload",
-        lambda _payload, timeout_seconds=None: json.dumps({"results": []}),
+        lambda _payload, timeout_seconds=None: json.dumps({"model": adapter.CALIBRATED_MODEL,
+            "choices": [{"message": {"content": json.dumps({"results": []})}}]}),
     )
 
     with pytest.raises(ModelCallRetryExhaustedError) as caught:

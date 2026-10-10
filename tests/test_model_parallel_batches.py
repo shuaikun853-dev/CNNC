@@ -385,7 +385,7 @@ def test_concurrent_429_retries_are_bounded_and_jittered(monkeypatch):
         with threads_lock:
             own_threads.add(threading.current_thread())
         try:
-            results[name] = adapter.call_title_match_model_batch(
+            results[name] = adapter._legacy_call_title_match_model_batch(
                 [adapter.TitleMatchModelRequest(query_str=f"q-{name}", sku_name=f"s-{name}")],
                 max_attempts=3,
                 max_elapsed_seconds=30,

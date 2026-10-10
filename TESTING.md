@@ -64,7 +64,7 @@ python -m pytest tests\test_incremental_audit_operations.py -k "scheduler or sch
 python -m pytest tests\test_harvest_only.py -q  # 白天 harvest-only：无 discovery/Detail/Model/submit/finalize、本地 NOOP、全量 sweep、幂等
 python -m pytest tests\test_incremental_price_audit.py tests\test_incremental_audit_runtime.py -k "existing_remote_drain or drain_only" -q; python -m pytest tests\test_remote_running_recovery.py -q  # RUNNING 停滞判定/一次性精确重启/RECOVERY_EXHAUSTED 终态（全 fake adapter）
 python -m pytest tests\test_daily_audit_store.py tests\test_incremental_audit_runtime.py tests\test_incremental_audit_operations.py -k "process_lock or writer_lock or lock_conflict or lock_status or active_writer or materialization_remains" -q
-python -m pytest tests\test_daily_audit_store.py tests\test_cnnc_saas_snapshot_adapter.py tests\test_saas_audit_core.py tests\test_title_match_model_retry.py tests\test_incremental_price_audit.py tests\test_incremental_audit_runtime.py tests\test_harvest_only.py `
+python -m pytest tests\test_daily_audit_store.py tests\test_cnnc_saas_snapshot_adapter.py tests\test_saas_audit_core.py tests\test_title_match_model_retry.py tests\test_title_match_calibration.py tests\test_title_match_calibrated_adapter.py tests\test_model_parallel_batches.py tests\test_incremental_price_audit.py tests\test_incremental_audit_runtime.py tests\test_harvest_only.py `
   tests\test_incremental_audit_operations.py tests\test_incremental_audit_resilience.py tests\test_incremental_audit_recovery.py tests\test_scheduler_frequency_simulation.py tests\test_partial_exact_harvest.py tests\test_incremental_price_audit_finalize.py tests\test_finalize_failed_link_rows.py tests\test_incremental_production_readiness_audit.py tests\test_incremental_audit_materializer.py tests\test_legacy_zhaoshang_adapter.py tests\test_incremental_price_audit_history.py tests\test_incremental_history_benchmark.py tests\test_incremental_local_fallback.py tests\test_customer_prewarm_lifecycle.py tests\test_customer_prewarm_dispatch.py -q
 # Issue #9 客户参考链接预爬旁路:提取等价/发现状态/缓存复用/每日同步幂等/STEP1 隔离/customer-only 恢复（失败尝试受 5min 节流；认证失败持久暂停且无人值守不刷新，人工核验成功后解锁）/scanner CLI 与 installer 文本门禁
 python -m pytest tests\test_customer_reference_links.py tests\test_customer_prewarm_store.py tests\test_customer_prewarm_discovery.py tests\test_customer_prewarm_daily_sync.py tests\test_zhaoshang_history_backfill.py tests\test_customer_prewarm_step1_isolation.py tests\test_customer_prewarm_customer_recovery.py tests\test_customer_prewarm_auth_pause.py tests\test_customer_prewarm_scan_cli.py tests\test_cnnc_auth_provider_autorenew.py tests\test_cnnc_auth_recover.py tests\test_cnnc_saas_snapshot_adapter.py -q
@@ -134,8 +134,7 @@ Get-ChildItem runtime -Recurse -Filter BATCH_STATE.md |
 6. `README.md` 只承担项目概览和快速入口。
 7. 没有真实密钥、Cookie、Token、账号、密码或连接串。
 
-## 4. 第一步验收
-权威流程：`docs/runbooks/STEP_1_PRICE_AUDIT.md`。
+## 4. 第一步验收（权威流程：`docs/runbooks/STEP_1_PRICE_AUDIT.md`）
 
 ### 运行前
 
@@ -144,7 +143,7 @@ Get-ChildItem runtime -Recurse -Filter BATCH_STATE.md |
 - `data/auth_state.json` 不存在时由 `scripts/auth_manager.py` 一次性从 cURL 初始化 SaaS/招商局两组 Token；存在后不再从 cURL 读取运行时 Token。
 - refresh 同时返回并原子保存新的 accessToken、refreshToken；日志不含完整 Token。招商局 `/add` 只在调用前刷新，任何异常都不自动重试创建。
 - SaaS 与中核快照都满足 `实际行数 == count`，并已保存 `fetch_summary.json`。
-- 模型参数使用稳定值：批大小 10、并发 1。
+- 同款模型固定现有 Seed mini，每次 HTTP 一对标题，并发最多 4；历史批大小变量不放大单请求，过大的并发值封顶。旧硬规则测试只验证历史私有路径，不代表当前生产策略。
 - 已通过既有受控加载器从 `data/ZHAOSHANG_DB.env` 向当前进程加载完整 `ZHAOSHANG_DB_*`，但日志不显示值。
 - 初始命令没有 `--enable-crawler` 或 `--auto-stbchina-fallback`，除非用户已明确授权。
 
@@ -152,7 +151,8 @@ Get-ChildItem runtime -Recurse -Filter BATCH_STATE.md |
 
 - 最终 Excel 有 `summary`、`record_results`，记录数等于 SaaS 快照总数。
 - detail 状态区分成功、单参考价、无参考价、请求失败。
-- 模型没有把 HTTP/超时/解析错误伪装成“人工复核”。
+- 同款只有“同款 / 非同款”；HTTP/超时/解析/第三标签是技术失败，不伪装成业务答案。新策略保留 raw、实际请求 SHA 和校准版本，包装提醒与身份判断分离；不改变价格/链接独立门。
+- 发布门禁使用实际二分类 adapter 重新请求 Seed：固定 308 行（缺标题仍计失败）至少 293 行同款，14 条独立护栏的标签及必要包装提醒全通过。目标 query 或 SKU 相同的案例须排除，原始请求/回包可回放；这是表内用户口径校准，不是未知商品准确率，不沿用旧三分类的 95.45%。离线、模型复测、生产发布和自然运行验收分别报告。
 - 每个招商局任务都有 taskId/taskNumber、链接数、导出状态和提优结论。
 - 招商局单商城模板必须有商品编码；URL 可空，仅 URL 无商品编码必须拒绝；有 URL 时商城分组以域名为准。
 - “已提优”都有 `affected_rows>0`；已按精确主键范围确认全为 `-1` 的幂等状态单独统计且不冒充本次提优。`task_status=00/01/02` 都不影响 priority 更新资格，完成任务也必须回读确认全部精确有效行均为 `-1`。
@@ -228,7 +228,7 @@ python scripts\export_current_monitor_status.py
 |---|---|---|
 | `rspCode=3333 / 请重新登录` | `data/auth_state.json` 是否完整、refresh 是否失败、代理是否已清除 | refreshToken 失效则暂停并要求人工登录；不得回退旧 cURL |
 | detail 全失败 | cURL 请求体是 `documentId+fourCategoryId` 或受支持的 standard detail 形式 | 更新登录态后重跑；不用列表价冒充 |
-| 模型持续失败 | 三个模型变量、无代理 opener、批大小 10/并发 1 | 保持重试或暂停；不降级成业务“人工复核” |
+| 模型持续失败 | 三个模型变量、固定 Seed、无代理 opener、单 target/并发最多 4、严格六字段契约 | 有界重试或暂停；不降级成同款、非同款或人工复核 |
 | `/add` 失败 | 调用前 refresh 证据、payload、模板字段 | 输出完整脱敏错误并暂停；请求发出后绝不自动重试 `/add` |
 | 优先级 0 行 | 精确 task_name、taskNumber、mall code、marker 窗口、payload 有效子任务数、全量 `weight_type` 分布 | 轮询数量必须等于 payload 数；预查已全为 -1 则记录幂等；否则 0 行或回读不全为 -1 都暂停，不按 `task_status` 跳过且不放宽 SQL |
 | 导出无价格 | 任务完成状态、export 返回、结果表头和 URL/SKUID 映射 | 生成缺价清单；未经授权不跑脚本 |

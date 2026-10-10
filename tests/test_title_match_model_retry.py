@@ -115,7 +115,7 @@ def test_post_timeout_is_clamped_to_remaining_elapsed_budget(monkeypatch):
 
     monkeypatch.setattr(adapter, "_post_model_payload", fake_post)
 
-    result = adapter.call_title_match_model(
+    result = adapter._legacy_call_title_match_model(
         adapter.TitleMatchModelRequest(query_str="阀门 DN20", sku_name="阀门 DN20")
     )
 
@@ -139,7 +139,7 @@ def test_single_call_retries_invalid_json_inside_the_bounded_policy(monkeypatch)
 
     monkeypatch.setattr(adapter, "_post_model_payload", fake_post)
 
-    result = adapter.call_title_match_model(
+    result = adapter._legacy_call_title_match_model(
         adapter.TitleMatchModelRequest(query_str="阀门 DN20", sku_name="阀门 DN20"),
         max_attempts=2,
         max_elapsed_seconds=10,
@@ -312,7 +312,7 @@ def test_batch_model_retries_parse_and_schema_failures(
     monkeypatch.setattr(adapter, "_post_model_payload", fake_post)
     request = adapter.TitleMatchModelRequest(query_str="query", sku_name="sku")
 
-    result = adapter.call_title_match_model_batch(
+    result = adapter._legacy_call_title_match_model_batch(
         [request],
         max_attempts=2,
         max_elapsed_seconds=10,
@@ -344,7 +344,7 @@ def test_single_model_retries_parse_failure_inside_same_finite_policy(monkeypatc
         return next(responses)
 
     monkeypatch.setattr(adapter, "_post_model_payload", fake_post)
-    result = adapter.call_title_match_model(
+    result = adapter._legacy_call_title_match_model(
         adapter.TitleMatchModelRequest(query_str="query", sku_name="sku"),
         max_attempts=2,
         max_elapsed_seconds=10,

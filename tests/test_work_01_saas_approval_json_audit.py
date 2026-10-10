@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from app.schemas.workflow import InternalCrawlResult, SaasSameProductApprovalItem, WorkflowAction
 from app.services.link_audit_worker import LinkAuditResult, check_price_consistency, check_sku_link_consistency
 from app.services.title_match_model_adapter import (
+    CalibrationConfigurationError,
     TitleMatchModelRequest,
     TitleMatchModelResult,
     _parse_batch_model_response,
@@ -56,6 +57,20 @@ SAMPLE = {
     "updateTime": "2026-06-17 14:16:46",
     "isOperate": 1,
 }
+
+
+@pytest.fixture
+def fake_binary_title_model(monkeypatch):
+    import app.services.title_match_model_adapter as adapter
+
+    monkeypatch.setenv("TITLE_MATCH_MODEL_API_KEY", "test-key")
+    monkeypatch.setenv("TITLE_MATCH_MODEL_BASE_URL", "https://model.invalid/v1")
+    monkeypatch.setenv("TITLE_MATCH_MODEL_NAME", adapter.CALIBRATED_MODEL)
+    result = {"index": 0, "match_result": "SAME", "reason": "测试身份一致",
+              "conflicts": [], "missing_fields": [], "quantity_note": ""}
+    response = json.dumps({"model": adapter.CALIBRATED_MODEL, "choices": [
+        {"message": {"content": json.dumps({"results": [result]})}}]})
+    monkeypatch.setattr(adapter, "_post_model_payload", lambda *args, **kwargs: response)
 
 
 def _scope(**overrides):
@@ -238,7 +253,7 @@ def test_local_audit_script_loads_records_object(tmp_path):
     assert records[0].skuId == SAMPLE["skuId"]
 
 
-def test_local_audit_script_runs_without_crawl_results(tmp_path, capsys):
+def test_local_audit_script_runs_without_crawl_results(tmp_path, capsys, fake_binary_title_model):
     records_path = tmp_path / "records.json"
     output_path = tmp_path / "audit_result.json"
     sample = dict(SAMPLE)
@@ -255,7 +270,7 @@ def test_local_audit_script_runs_without_crawl_results(tmp_path, capsys):
     assert output["record_results"][0]["execution_allowed"] is False
 
 
-def test_local_audit_script_runs_with_crawl_results(tmp_path):
+def test_local_audit_script_runs_with_crawl_results(tmp_path, fake_binary_title_model):
     records_path = tmp_path / "records.json"
     crawl_path = tmp_path / "crawl_results.json"
     output_path = tmp_path / "audit_result.json"
@@ -368,11 +383,11 @@ def test_model_flags_add_evidence():
     assert "SaaS模型判断为同款" in evidence
 
 
-def test_model_unavailable_does_not_interrupt(monkeypatch):
+def test_model_unavailable_is_technical_failure(monkeypatch):
     monkeypatch.delenv("TITLE_MATCH_MODEL_API_KEY", raising=False)
     monkeypatch.delenv("TITLE_MATCH_MODEL_BASE_URL", raising=False)
-    result = call_title_match_model(TitleMatchModelRequest(query_str="阀门 DN20", sku_name="阀门 DN20"))
-    assert result.match_result == "MODEL_UNAVAILABLE"
+    with pytest.raises(CalibrationConfigurationError):
+        call_title_match_model(TitleMatchModelRequest(query_str="阀门 DN20", sku_name="阀门 DN20"))
 
 
 def test_parse_binary_title_model_response():
@@ -922,23 +937,21 @@ def test_output_is_recommendation_only():
         assert result.needs_human_approval is True
 
 
-def test_batch_title_model_uses_cache(monkeypatch):
+def test_single_target_title_model_uses_cache_despite_legacy_batch_setting(monkeypatch):
     calls = []
 
-    def fake_call_batch(requests):
-        calls.extend((req.query_str, req.sku_name) for req in requests)
-        return {
-            index: TitleMatchModelResult(
+    def fake_call(req):
+        calls.append((req.query_str, req.sku_name))
+        return TitleMatchModelResult(
                 match_result="SAME",
                 confidence=0.99,
                 model_match="exact",
                 spec_match=True,
                 reason="测试模型结果",
             )
-            for index, _req in enumerate(requests)
-        }
 
-    monkeypatch.setattr(audit_mod, "call_title_match_model_batch", fake_call_batch)
+    monkeypatch.setattr(audit_mod, "call_title_match_model", fake_call)
+    monkeypatch.setattr(audit_mod, "call_title_match_model_batch", lambda *args: pytest.fail("no multi-target batch"))
     monkeypatch.setenv("TITLE_MATCH_MODEL_BATCH_SIZE", "30")
     response = audit_saas_approval_records([
         _item(vCommodityId="v1", queryStr="阀门 DN20", skuName="阀门 DN20", pageActualPrice="10.00"),
@@ -999,7 +1012,7 @@ class TestSaasAuditAPI:
         )
         assert resp.status_code == 403
 
-    def test_api_correct_token_passes(self):
+    def test_api_correct_token_passes(self, fake_binary_title_model):
         _set_token("correct-token")
         from app.main import app
         client = TestClient(app)
@@ -1011,7 +1024,7 @@ class TestSaasAuditAPI:
         assert resp.status_code == 200
         assert resp.json()["record_results"][0]["execution_allowed"] is False
 
-    def test_api_consumes_crawl_results(self):
+    def test_api_consumes_crawl_results(self, fake_binary_title_model):
         _set_token("correct-token")
         from app.main import app
         client = TestClient(app)
@@ -1028,7 +1041,7 @@ class TestSaasAuditAPI:
         assert record["page_price"] == "11.00"
         assert record["price_check"] == "MISMATCH"
 
-    def test_api_use_crawl_result_false_keeps_r36_logic(self):
+    def test_api_use_crawl_result_false_keeps_r36_logic(self, fake_binary_title_model):
         _set_token("correct-token")
         from app.main import app
         client = TestClient(app)
@@ -1049,7 +1062,7 @@ class TestSaasAuditAPI:
         assert record["crawl_matched"] is False
         assert record["price_check"] == "MATCH"
 
-    def test_api_empty_crawl_results_manual_check(self):
+    def test_api_empty_crawl_results_manual_check(self, fake_binary_title_model):
         _set_token("correct-token")
         from app.main import app
         client = TestClient(app)

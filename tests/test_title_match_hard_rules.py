@@ -1,9 +1,8 @@
-"""Regression contracts for the SAME hard-rule double-insurance.
+"""Historical contracts for the private legacy hard-rule path.
 
-The model prompt stays the primary judge; these deterministic rules only
-downgrade a model SAME to NOT_SAME when historically validated evidence
-proves the titles cannot be the same product.  Every 等价表达 case below
-must stay veto-free (不得误杀).
+The calibrated production adapter never applies these vetoes. Retaining
+their tests preserves old behavior for historical diagnostics, not a
+second judge for the current production result.
 """
 
 from __future__ import annotations
@@ -15,8 +14,8 @@ import pytest
 from app.services.title_match_hard_rules import evaluate_same_hard_rules
 from app.services.title_match_model_adapter import (
     TitleMatchModelRequest,
-    call_title_match_model,
-    call_title_match_model_batch,
+    _legacy_call_title_match_model as call_title_match_model,
+    _legacy_call_title_match_model_batch as call_title_match_model_batch,
 )
 
 

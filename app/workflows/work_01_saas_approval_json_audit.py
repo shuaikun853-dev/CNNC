@@ -386,7 +386,8 @@ def _title_result_from_model_or_rule(
     if model_result.reason:
         evidence.append(f"title_model.reason={model_result.reason}")
     evidence.extend([f"title_model.risk={risk}" for risk in model_result.risk_points])
-    evidence.extend(rule_evidence)
+    if not model_result.calibration_version:
+        evidence.extend(rule_evidence)
 
     if model_result.match_result == "MODEL_UNAVAILABLE":
         return "MODEL_UNAVAILABLE", model_result.confidence, evidence
@@ -402,26 +403,19 @@ def _title_model_cache_key(item: SaasSameProductApprovalItem) -> tuple[str, str,
     )
 
 
-def _title_model_concurrency(default: int = 8) -> int:
+def _title_model_concurrency(default: int = 4) -> int:
     raw = os.environ.get("TITLE_MATCH_MODEL_CONCURRENCY", "").strip()
     if not raw:
-        return default
+        return min(default, 4)
     try:
         value = int(raw)
     except ValueError:
-        return default
-    return max(1, value)
+        return min(default, 4)
+    return min(4, max(1, value))
 
 
-def _title_model_batch_size(default: int = 30) -> int:
-    raw = os.environ.get("TITLE_MATCH_MODEL_BATCH_SIZE", "").strip()
-    if not raw:
-        return default
-    try:
-        value = int(raw)
-    except ValueError:
-        return default
-    return max(1, value)
+def _title_model_batch_size(default: int = 1) -> int:
+    return 1
 
 
 def _title_model_batch_concurrency(default: int = 1) -> int:

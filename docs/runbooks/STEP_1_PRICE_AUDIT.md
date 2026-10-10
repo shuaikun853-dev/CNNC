@@ -47,7 +47,8 @@
 4. **保存快照**：只写本批次目录中的 `saas_json.json`、`customer_json.json`、`fetch_summary.json` 和脱敏日志，不覆盖 `data/` 输入。
 5. **关联记录**：按现有主脚本规则匹配 SaaS 与中核记录，保留全部原字段；不得放宽租户、类目或商品边界来提高命中率。
 6. **补客户最高价**：每条使用自身 `documentId + fourCategoryId`。同一键只请求一次并复用缓存；有效参考价取最大值。接口失败、单参考价、无参考价分别保留状态，不用列表价或 0 冒充。
-7. **模型标题校验**：先去重再分批。生产稳定参数为 `TITLE_MATCH_MODEL_BATCH_SIZE=10`、`TITLE_MATCH_MODEL_BATCH_CONCURRENCY=1`。HTTP、超时、解析失败或缺行必须重试；只有模型成功返回时才可出现业务结论“人工复核”。
+7. **模型标题校验**：先去重，每次 HTTP 只判断一对标题，并发上限 4；固定使用现有 `doubao-seed-2-0-mini-260215`。仅输出“同款 / 非同款”，不产生人工复核；共同身份不足时模型须说明缺失身份，明确冲突须引用双方标题原文。HTTP、超时、解析失败、第三标签或模型身份不符属于技术失败，限次重试或暂停，不伪造业务结论。新路径不使用旧 R1/R2/替代词正则否决模型结果。
+   校准案例来自用户确认表，先排除目标规范化 query 或 SKU 相同的案例再检索；不向模型提供目标颜色、行号、历史预测或答案。包装/计价差异保留 `quantity_note`，不增加第三答案；价格、链接等独立审计门不变。prompt、schema、案例和检索策略共同决定缓存版本；旧缓存不作为新策略结果复用。发布前持维护锁归档既有 MODEL stage 证据，旧输出不改；未终结批次的下一次自然 tick 按现有 fingerprint 机制使旧 stage 失效并重判，不等于人工重跑历史 final。增量生产默认走新策略；人工 Excel 入口须带 `--use-model`。显式 no-model 调试、历史已冻结结果及其旧标签不属于新校准验收，不擅自转换旧标签。
 8. **生成招商局模板**：按商城/sourceId 拆分，有 URL 时优先按域名确定商城，仅 URL 空时才使用供应商关键词；商品编码必填，URL 可空，仅 URL 而无商品编码的行禁止建任务。按商城内商品编码+URL 去重，模板写到 `爬取模板/<日期>/`，不得覆盖原输入。
 9. **招商局 Batch 全链路**：`--zhaoshang-task` 把模板行标准化为 `CrawlRequest`，默认经共享 `run_batch_zhaoshang_requests` 执行 `autoAddTask -> exact executeNumber materialization -> priority -> queryTaskProgress -> exact SQL result`。共享状态库存于批次目录的 `manual_zhaoshang_batch.sqlite3`，必须先持久化 intent 再 POST；响应未知时只允许按 durable identity reconcile，禁止盲目重复 POST。`purpose=legacy-step1-manual` 仅用于审计和恢复，不改变任务 identity。商城 allowlist 与严格 URL gate 只来自共享 Batch adapter；无法通过 gate 的单条 URL 才写入独立 fallback 模板并保持原 legacy 创建/导出流程，同商城其他合格 URL 仍走 Batch。大江 `b.zdet.net` 不支持招商局：不创建任务、不添加伪 sourceId，只在完整 STEP_1 的 multi-site manifest 候选数、SHA-256 和文件二次授权后走 `zdet` crawler。
 10. **受控提优与结果**：Batch 只按 exact executeNumber 定位本批子任务并按 exact PK 提优，priority 与正常 harvest 使用独立预算；不按 `task_status` 过滤，完成或失败的精确有效子任务也必须回读确认为 `weight_type=-1`。结果由 `BatchSqlResultAdapter` 读取并转成现有 `zhaoshang_results` 结构，不伪造 legacy 导出 Excel。`price > 0`、`price == 0`、非法价格、无结果和 identity conflict 均沿用共享 Batch 结果契约。legacy fallback 仍遵守旧 taskName/taskNumber/mall/主键范围和回读门禁：taskNumber 不是唯一任务标识，先用商城、任务名、marker 时间窗和有效子任务数锁定精确主键，再仅按主键当前读和更新；`task_status` 不参与 priority 判断。只有 `affected_rows>0` 可称本次已提优，精确范围预查已全为 `-1` 时只能记录幂等确认；不得因混合商城而掩盖任一 Batch 失败。
@@ -67,8 +68,8 @@
 
 ```powershell
 $env:PYTHONIOENCODING='utf-8'
-$env:TITLE_MATCH_MODEL_BATCH_SIZE='10'
-$env:TITLE_MATCH_MODEL_BATCH_CONCURRENCY='1'
+$env:TITLE_MATCH_MODEL_BATCH_SIZE='1'
+$env:TITLE_MATCH_MODEL_CONCURRENCY='4'
 $env:TITLE_MATCH_MODEL_TIMEOUT='180'
 $env:TITLE_MATCH_MODEL_RETRY_SLEEP='5'
 

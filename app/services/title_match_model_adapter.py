@@ -9,6 +9,14 @@ from urllib import error, request
 from pydantic import Field
 
 from app.schemas.workflow import StrictModel
+from app.services.title_match_calibration import (
+    CALIBRATED_MODEL,
+    CALIBRATION_VERSION,
+    CalibrationConfigurationError,
+    CalibrationContractError,
+    build_calibrated_payload,
+    validate_calibrated_result,
+)
 from app.services.title_match_hard_rules import (
     evaluate_same_hard_rules,
     standard_model_codes_present,
@@ -31,6 +39,11 @@ class TitleMatchModelResult(StrictModel):
     risk_points: list[str] = Field(default_factory=list)
     reason: str = ""
     raw_response: str = ""
+    conflicts: list[dict[str, str]] = Field(default_factory=list)
+    missing_fields: list[str] = Field(default_factory=list)
+    quantity_note: str = ""
+    request_sha256: str = ""
+    calibration_version: str = ""
 
 
 ALLOWED_RESULTS = frozenset({"SAME", "NOT_SAME", "MANUAL_REVIEW", "MODEL_UNAVAILABLE"})
@@ -156,9 +169,7 @@ _BATCH_OUTPUT_INSTRUCTION = (
 
 # Cache invalidation follows the real prompt and validated result contract,
 # rather than a manually maintained label that can drift during deployment.
-TITLE_MATCH_PROMPT_VERSION = "sha256:" + hashlib.sha256(
-    (_PROMPT_TEMPLATE + _BATCH_OUTPUT_INSTRUCTION).encode("utf-8")
-).hexdigest()
+TITLE_MATCH_PROMPT_VERSION = CALIBRATION_VERSION
 TITLE_MATCH_SCHEMA_VERSION = "sha256:" + hashlib.sha256(
     json.dumps(
         TitleMatchModelResult.model_json_schema(),
@@ -360,6 +371,8 @@ def _retry_model_call(
             if not _retryable_model_failure(exc):
                 raise
             last_cause = exc
+        except CalibrationConfigurationError:
+            raise
         except (error.URLError, TimeoutError, OSError, ValueError, KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
             last_cause = exc
 
@@ -544,7 +557,7 @@ def _apply_shared_post_validation(req: TitleMatchModelRequest, result: TitleMatc
     return _apply_substitute_risk_guard(req, result)
 
 
-def call_title_match_model(
+def _legacy_call_title_match_model(
     req: TitleMatchModelRequest,
     timeout_seconds: float | None = None,
     *,
@@ -576,7 +589,7 @@ def call_title_match_model(
     )
 
 
-def call_title_match_model_batch(
+def _legacy_call_title_match_model_batch(
     requests: list[TitleMatchModelRequest],
     timeout_seconds: float | None = None,
     *,
@@ -615,3 +628,108 @@ def call_title_match_model_batch(
         max_attempts=max_attempts,
         max_elapsed_seconds=max_elapsed_seconds,
     )
+
+
+def _decode_calibrated_json(raw: str) -> dict:
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ModelResponseContractError("Duplicate calibrated JSON field")
+            result[key] = value
+        return result
+
+    try:
+        value = json.loads(raw, object_pairs_hook=unique_object)
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise ModelResponseContractError("Calibrated response is not valid JSON") from exc
+    if not isinstance(value, dict):
+        raise ModelResponseContractError("Calibrated response must be a JSON object")
+    return value
+
+
+def _parse_calibrated_response(raw: str, req: TitleMatchModelRequest) -> dict:
+    envelope = _decode_calibrated_json(raw)
+    if envelope.get("model") != CALIBRATED_MODEL:
+        raise CalibrationConfigurationError("Provider returned an unexpected model identity")
+    choices = envelope.get("choices")
+    if not isinstance(choices, list) or len(choices) != 1:
+        raise ModelResponseContractError("Calibrated response requires one provider choice")
+    try:
+        content = choices[0]["message"]["content"]
+    except (KeyError, TypeError) as exc:
+        raise ModelResponseContractError("Calibrated response has no message content") from exc
+    data = _decode_calibrated_json(content)
+    if set(data) != {"results"} or not isinstance(data["results"], list) or len(data["results"]) != 1:
+        raise ModelResponseContractError("Calibrated response requires exactly one results entry")
+    try:
+        return validate_calibrated_result(data["results"][0], req.query_str, req.sku_name, index=0)
+    except CalibrationContractError as exc:
+        raise ModelResponseContractError("Calibrated binary output contract was violated") from exc
+
+
+def call_title_match_model(
+    req: TitleMatchModelRequest,
+    timeout_seconds: float | None = None,
+    *,
+    max_attempts: int | None = None,
+    max_elapsed_seconds: float | None = None,
+) -> TitleMatchModelResult:
+    """Production binary calibration; never fall back to legacy title vetoes."""
+    model_env = _model_env()
+    if model_env is None:
+        raise CalibrationConfigurationError("Title model credentials are not configured")
+    _api_key, _base_url, model_name = model_env
+    if model_name != CALIBRATED_MODEL:
+        raise CalibrationConfigurationError("Only the configured existing Seed model is permitted")
+    payload = build_calibrated_payload(req.query_str, req.sku_name, index=0, model_name=model_name)
+    request_sha = hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+    def call_and_parse(remaining_seconds: float) -> TitleMatchModelResult:
+        response = _post_model_payload(payload, timeout_seconds=_clamp_model_timeout(timeout_seconds, remaining_seconds))
+        data = _parse_calibrated_response(response, req)
+        note = data["quantity_note"]
+        return TitleMatchModelResult(
+            match_result=data["match_result"],
+            reason=data["reason"],
+            conflicts=data["conflicts"],
+            missing_fields=data["missing_fields"],
+            quantity_note=note,
+            risk_points=[note] if note else [],
+            raw_response=response,
+            request_sha256=request_sha,
+            calibration_version=TITLE_MATCH_PROMPT_VERSION,
+        )
+
+    return _retry_model_call(
+        "calibrated binary title match model call",
+        call_and_parse,
+        max_attempts=max_attempts,
+        max_elapsed_seconds=max_elapsed_seconds,
+    )
+
+
+def call_title_match_model_batch(
+    requests: list[TitleMatchModelRequest],
+    timeout_seconds: float | None = None,
+    *,
+    max_attempts: int | None = None,
+    max_elapsed_seconds: float | None = None,
+) -> dict[int, TitleMatchModelResult]:
+    """Keep caller indexes while sending one target per actual HTTP request."""
+    if not requests:
+        return {}
+    started = time.monotonic()
+    elapsed_limit = _model_retry_elapsed_limit_seconds() if max_elapsed_seconds is None else float(max_elapsed_seconds)
+    if not math.isfinite(elapsed_limit) or elapsed_limit <= 0:
+        elapsed_limit = DEFAULT_MODEL_MAX_ELAPSED_SECONDS
+    elapsed_limit = min(elapsed_limit, DEFAULT_MODEL_MAX_ELAPSED_SECONDS)
+    results = {}
+    for index, req in enumerate(requests):
+        remaining = elapsed_limit - (time.monotonic() - started)
+        if remaining <= 0:
+            raise ModelCallRetryExhaustedError("calibrated binary logical batch", 0, elapsed_limit, None)
+        results[index] = call_title_match_model(
+            req, timeout_seconds=timeout_seconds, max_attempts=max_attempts, max_elapsed_seconds=remaining,
+        )
+    return results

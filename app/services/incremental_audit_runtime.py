@@ -1454,7 +1454,8 @@ def _export_model_environment(configuration: Mapping[str, str]) -> None:
 
 def _persistable_model_result(result: Any) -> Mapping[str, Any]:
     payload = result.model_dump(mode="json")
-    payload.pop("raw_response", None)
+    if not payload.get("calibration_version") or not payload.get("request_sha256"):
+        payload.pop("raw_response", None)
     return payload
 
 
@@ -1497,16 +1498,18 @@ def _model_batch_worker(rows: list[Mapping[str, Any]], timeout_seconds: float) -
 
 
 def _runtime_model_batch_size(path: Path | None = None) -> int:
-    """Rows per model batch; default 10.  Tuned through the incremental-only
-    TITLE_MATCH_MODEL_INCREMENTAL_BATCH_SIZE (process environment first, then
-    data/model.env); anything absent/0/negative or non-integer fails closed.
+    """Binary calibration uses one target per model work item.
+
+    Validate the historical tuning key, but do not let it re-enable multi-target
+    model payloads. The incremental-only tuning key is validated (process
+    environment first, then data/model.env); invalid values fail closed.
 
     The work_01 key TITLE_MATCH_MODEL_BATCH_SIZE is deliberately NOT read
     here — a historical data/model.env value written for work_01 (default 30)
     must never silently activate on the incremental pipeline."""
     raw = _read_model_runtime_tuning(path).get("TITLE_MATCH_MODEL_INCREMENTAL_BATCH_SIZE", "")
     if not raw:
-        return 10
+        return 1
     try:
         value = int(raw)
     except ValueError as exc:
@@ -1517,26 +1520,25 @@ def _runtime_model_batch_size(path: Path | None = None) -> int:
         raise RuntimeConfigurationError(
             "TITLE_MATCH_MODEL_INCREMENTAL_BATCH_SIZE must be a positive integer"
         )
-    return value
+    return 1
 
 
 def _runtime_model_max_concurrency(path: Path | None = None) -> int:
-    """Bounded parallel model batch HTTP calls; validated by the offline
-    300/500-row benchmarks in tests/test_model_parallel_batches.py.
+    """Single-target workers, default and hard concurrency ceiling four.
 
-    Tunable per deployment through TITLE_MATCH_MODEL_MAX_CONCURRENCY (process
-    environment first, then data/model.env); anything absent/0/negative or
-    non-integer fails closed."""
+    TITLE_MATCH_MODEL_MAX_CONCURRENCY can lower this limit (process environment
+    first, then data/model.env); invalid positive-integer values fail closed.
+    """
     raw = _read_model_runtime_tuning(path).get("TITLE_MATCH_MODEL_MAX_CONCURRENCY", "")
     if not raw:
-        return 6
+        return 4
     try:
         value = int(raw)
     except ValueError as exc:
         raise RuntimeConfigurationError("TITLE_MATCH_MODEL_MAX_CONCURRENCY must be a positive integer") from exc
     if value <= 0:
         raise RuntimeConfigurationError("TITLE_MATCH_MODEL_MAX_CONCURRENCY must be a positive integer")
-    return value
+    return min(value, 4)
 
 
 def _logical_key_matches_rebuild(logical_key: str, natural_key: str) -> bool:

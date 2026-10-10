@@ -1,0 +1,1431 @@
+{
+  "format_version": "human-confirmed-calibration-cases-v1",
+  "provenance": {
+    "source_workbook_sha256": "9dde52d07b747ca68b85fd2b0e1210b15be560208a2209bfee371b25910080ee",
+    "source_frozen_pool_sha256": {
+      "training_same_pool.json": "d097f919386f3697050fd64c23e1c9f39ea95a0624fd5eac7248efcd6f0abb2a",
+      "training_negative_pool.json": "96487a7a1d0781747a8fe53b6a8f4bc91204db253f30119811b4e9d7cb7e7d08"
+    },
+    "source_policy": "human_calibrated_query_and_sku_excluded",
+    "scope": "Frozen user-confirmed human-positive title pairs and independent synthetic NOT demonstrations; not generic negative truth"
+  },
+  "same_examples": [
+    {
+      "query_str": "得胜（TAKSTAR） 功放机 EKA-403N 1个/个 销售单位：个 （功放机\\EKA-403N） （计量单位：个）",
+      "sku_name": "得胜/TAKSTAR-四通道专业功放 EKA-403N",
+      "label": "SAME"
+    },
+    {
+      "query_str": "中辐院 围脖 ZFY-LN-01 均码 1件/件 销售单位：件 （围脖\\铅当量1.5mmPb 钨橡胶） （计量单位：个）",
+      "sku_name": "IRP/中辐院 超柔软钨橡胶围脖 ZFY-LN-01 均码 围度可调节 1个(个)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "飞越 数显真空计 VMV-1 1台/台 销售单位：台 （数显真空计\\0-10kPa ±5%） （计量单位：个）",
+      "sku_name": "飞越VMV-1数字式真空计 高精度数显压力真空表电子真空绝压表",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-25A 1个/个 销售单位：个 （交流接触器\\LC1D-25A/11 AC220V） （计量单位：个）",
+      "sku_name": "施耐德 LC1D25 施耐德(SCHNEIDER)交流接触器LC1D25AC220V 计价单位:个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "大西洋 不锈钢焊条 E316L-16 1kg/kg 销售单位：kg （不锈钢焊条\\E316L-16 Φ4.0 NB/T47018） （计量单位：千克）",
+      "sku_name": "大西洋（ATLANTIC）CHS102a132A022A302R307A402 407r不锈钢焊条白钢e304 CHS022E316L-164.0mm1KG价",
+      "label": "SAME"
+    },
+    {
+      "query_str": "得力(deli） 手持式对讲机 DLB418 1个/个 销售单位：个 （手持式对讲机\\5W 非防爆 一充一电） （计量单位：个）",
+      "sku_name": "得力DLB418调频对讲机 (灰黑色) (台) 《苏宁自营》",
+      "label": "SAME"
+    },
+    {
+      "query_str": "美和 手动葫芦 1t 6m 1个/个 销售单位：个 （手动葫芦\\1t 6m） （计量单位：个）",
+      "sku_name": "TOHO美和 手动葫芦 1t 6m （单位：个）",
+      "label": "SAME"
+    },
+    {
+      "query_str": "巨能 空心钻头 Φ68 1个/个 销售单位：个 （空心钻头\\Φ68 硬质合金） （计量单位：个）",
+      "sku_name": "巨能 空心钻头 Φ68mm 硬质合金（单位：个）",
+      "label": "SAME"
+    },
+    {
+      "query_str": "美和(TOHO) 圆形吊带 YT-2T-03 1条/条 销售单位：条 （圆形吊带\\2t-3m 纤维芯） （计量单位：个）",
+      "sku_name": "美和TOHO  圆形吊带2T YT-2T-03 1个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "光华 玻璃管浮子流量计 LF-6-Y 1个/个 销售单位：个 （玻璃管浮子流量计\\螺纹安装 PN3 0-10L/h 1.5级 DN5 304 不防爆 开关量） （计量单位：个）",
+      "sku_name": "光华 LF-6-Y 光华 LF-6-Y玻璃管浮子流量计0-10L/h 计价单位:个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "普联（TP-LINK） 交换机 TL-SG1005+ 1个/个 销售单位：个 （交换机\\10Gbps 5 接入层 10M/100M/1000Mbps） （计量单位：个）",
+      "sku_name": "普联（TP-LINK）千兆交换机 以太网交换器 网络分线器分流器 即插即用 企业级 TL-SG1005+ 5口千兆 塑壳 基本型",
+      "label": "SAME"
+    },
+    {
+      "query_str": "得胜（TAKSTAR） 功放机 EKA-403N 1个/个 销售单位：个 （功放机\\EKA-403N） （计量单位：个）",
+      "sku_name": "得胜TAKSTAR 得胜（TAKSTAR）EKA-403N 定压定阻功放机 四通道专业功率放大器 尺寸：483*447*88mm 单位：台",
+      "label": "SAME"
+    },
+    {
+      "query_str": "飞越 数显真空计 VMV-1 1台/台 销售单位：台 （数显真空计\\0-10kPa ±5%） （计量单位：个）",
+      "sku_name": "飞越VMV-1数字式真空表绝压表数显式电子高精度压力计数显真空计 飞越VMV-1真空计",
+      "label": "SAME"
+    },
+    {
+      "query_str": "美和(TOHO) 圆形吊带 YT-3T-02 1条/条 销售单位：条 （圆形吊带\\3t-2m 聚酯） （计量单位：个）",
+      "sku_name": "美和TOHO  圆形吊带3T YT-3T-02 1个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "大西洋 不锈钢焊条 E316L-16 1kg/kg 销售单位：kg （不锈钢焊条\\E316L-16 Φ4.0 NB/T47018） （计量单位：千克）",
+      "sku_name": "大西洋不锈钢电焊条CHS102A022A302A402焊接304 316L 309白钢焊条 正品大西洋CHS022（E316L-16）1kg 2.5mm",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-65A 1个/个 销售单位：个 （交流接触器\\LC1D-65A/11 AC220V） （计量单位：个）",
+      "sku_name": "施耐德 交流接触器，LC1D-65A 220V 65A 售卖规格：1个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "宁丰华 RE树脂 RE-B25-A 100~150μm 25g/瓶 销售单位：瓶 （RE树脂\\RE-B25-A 100~150μm 25g/瓶） （计量单位：个）",
+      "sku_name": "宁丰华 RE树脂\\RE-B25-A 100~150μm 25g/瓶(单位：瓶)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "大西洋 不锈钢焊条 E316L-16 1kg/kg 销售单位：kg （不锈钢焊条\\E316L-16 Φ4.0 NB/T47018） （计量单位：千克）",
+      "sku_name": "大西洋 不锈钢焊条CHS022超低碳钛钙型E316L-16 Φ4.0mm(单位:公斤)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "大西洋 不锈钢焊条 E308L-16 1kg/kg 销售单位：kg （不锈钢焊条\\E308L-16 Φ4.0 NB/T47018） （计量单位：千克）",
+      "sku_name": "大西洋CHS002R不锈钢电焊条E308L-16承压不锈钢焊条A002抗晶腐蚀 CHS002R-4.0mm1kg【散装 四川大西洋",
+      "label": "SAME"
+    },
+    {
+      "query_str": "中辐院 射线防护服 ZFY-VSTPC-T100 黑色 S 1件/件 销售单位：件 （射线防护服\\背心款 钨聚合物 铅当量1.5mmPb 三级） （计量单位：个）",
+      "sku_name": "中辐院 ZFY-VSTPC-T100 S码 铅当量1.5mmpb 三级 黑色 防护服(计价单位：套)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-09A 1个/个 销售单位：个 （交流接触器\\LC1D-09A/11 AC220V） （计量单位：个）",
+      "sku_name": "施耐德/SCHNEIDER-交流接触器 LC1D09|AC220V",
+      "label": "SAME"
+    },
+    {
+      "query_str": "普联（TP-LINK） 交换机 TL-SG1005+ 1个/个 销售单位：个 （交换机\\10Gbps 5 接入层 10M/100M/1000Mbps） （计量单位：个）",
+      "sku_name": "普联（TP-LINK） 5口千兆交换机 4口网线网络分线器 家用宿舍分流器 精巧机身 即插即用 TL-SG1005+",
+      "label": "SAME"
+    },
+    {
+      "query_str": "飞越 数显真空计 VMV-1 1台/台 销售单位：台 （数显真空计\\0-10kPa ±5%） （计量单位：个）",
+      "sku_name": "飞越VMV-1数显真空表绝压表数显式电子高精度真空计数显真空计 飞越真空计VMV-1",
+      "label": "SAME"
+    },
+    {
+      "query_str": "宁丰华 Ac树脂 AC-B25-A 100~150μm 25g/瓶 销售单位：瓶 （Ac树脂\\AC-B25-A 100~150μm 25g/瓶） （计量单位：个）",
+      "sku_name": "宁丰华 Ac树脂\\AC-B25-A 100~150μm 25g/瓶(单位：瓶)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "普联（TP-LINK） 交换机 TL-SG1005+ 1个/个 销售单位：个 （交换机\\10Gbps 5 接入层 10M/100M/1000Mbps） （计量单位：个）",
+      "sku_name": "普联TL-SG1005+  5口千兆交换机(单位:台)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "彩图乐 硒鼓 110A（W1110A） 1个/个 销售单位：个 （硒鼓） （计量单位：个）",
+      "sku_name": "彩图乐110A（W1110A） 硒鼓 适用惠普HP108a 108W 136a 136W 136nW 138p 138pn 138pnw",
+      "label": "SAME"
+    },
+    {
+      "query_str": "恒怡 活动扳手 HY-A24 1把/把 销售单位：把 （活动扳手\\公制24 铬钒钢） （计量单位：个）",
+      "sku_name": "恒怡活动扳手光柄活动扳手万能活口扳手工业级大开口板子多功能工具 24寸（HY-A24）",
+      "label": "SAME"
+    },
+    {
+      "query_str": "得胜（TAKSTAR） 功放机 EKA-403N 1个/个 销售单位：个 （功放机\\EKA-403N） （计量单位：个）",
+      "sku_name": "得胜（TAKSTAR）EKA-403N 定压定阻功放机 四通道专业功率放大器 尺寸：483*447*88mm 单位：台",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-18A 1个/个 销售单位：个 （交流接触器\\LC1D-18A/11 AC220V） （计量单位：个）",
+      "sku_name": "施耐德电气（Schneider Electric）施耐德Schneider交流接触器 LC LC1D18 AC220V(M7C)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "中辐院 防护服 ZFY-VSTPC-T100 黑色 S 1套/套 销售单位：套 （防护服\\分体式套装 钨聚合物 铅当量1.5mmpb 三级） （计量单位：个）",
+      "sku_name": "中辐院 ZFY-VSTPC-T100 S码 铅当量1.5mmpb 三级 黑色 防护服(计价单位：套)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "中辐院 防护服 ZFY-VSTPC-100 M 黑色 1件/件 销售单位：件 （防护服\\上装 钨聚合物 铅当量1.5mmpb 三级） （计量单位：个）",
+      "sku_name": "中辐院ZFY-VSTPC-100钨橡胶防护服无袖上衣M码(单位:件)上装 钨聚合物 铅当量1.5mmpb 三级",
+      "label": "SAME"
+    },
+    {
+      "query_str": "大西洋 不锈钢焊条 E308L-16 1kg/kg 销售单位：kg （不锈钢焊条\\E308L-16 Φ4.0 NB/T47018） （计量单位：千克）",
+      "sku_name": "大西洋（ATLANTIC）不锈钢电焊条CHS102A022A302A402焊接304 316L 309白钢焊条 大西洋CHS002（E308L-16）1kg 2.5mm",
+      "label": "SAME"
+    },
+    {
+      "query_str": "中辐院 围脖 ZFY-LN-01 均码 1件/件 销售单位：件 （围脖\\铅当量1.5mmPb 钨橡胶） （计量单位：个）",
+      "sku_name": "中辐院ZFY-LN-01钨防护围脖（单位：件）铅当量1.5mmPb 钨橡胶",
+      "label": "SAME"
+    },
+    {
+      "query_str": "普联（TP-LINK） 交换机 TL-SG1005+ 1个/个 销售单位：个 （交换机\\10Gbps 5 接入层 10M/100M/1000Mbps） （计量单位：个）",
+      "sku_name": "普联/TP-LINK-基本型交换机 TL-SG1005+",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-38A 1个/个 销售单位：个 （交流接触器\\LC1D-38A/11 AC220V） （计量单位：个）",
+      "sku_name": "SCHNEIDER交流接触器LC1D系列接触器 220V交流接触器 电梯用接触器38 新款LC1D38 M7C(AC220V)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "美和 手动葫芦 3t 8m 1个/个 销售单位：个 （手动葫芦\\3t 8m） （计量单位：个）",
+      "sku_name": "美和TOHO K-II手拉葫芦3T×8M",
+      "label": "SAME"
+    },
+    {
+      "query_str": "松下 锂电池 CR2 1个/个 销售单位：个 （锂电池\\CR2 3V-0.8Ah） （计量单位：个）",
+      "sku_name": "松下CR2电池 测距仪 富士拍立得相机3V锂电池mini25/50S/55/70/90 CR2 CR15H270简装1粒",
+      "label": "SAME"
+    },
+    {
+      "query_str": "瑟克瑞 涡轮流量计 NF-WLGY 1个/个 销售单位：个 （涡轮流量计\\PN16 0-1m3/h 0.5级 DN10 316 不防爆 4-20mA+HART DC24V） （计量单位：个）",
+      "sku_name": "瑟克瑞 NF-WLGY 涡轮流量计 （计价单位：个）",
+      "label": "SAME"
+    },
+    {
+      "query_str": "中润密封 石墨复合垫片 Φ36×24.5×3mm 1个/个 销售单位：个 （石墨复合垫片\\Φ36×24.5×3 304+FG） （计量单位：个）",
+      "sku_name": "中润密封 Φ36×24.5×3mm 石墨复合垫片 计价单位:个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "恒怡 活动扳手 HY-A08 1把/把 销售单位：把 （活动扳手\\公制8 铬钒钢） （计量单位：个）",
+      "sku_name": "恒怡活动扳手光柄活动扳手万能活口扳手工业级大开口板子多功能工具 8寸（HY-A08）",
+      "label": "SAME"
+    },
+    {
+      "query_str": "钢研纳克 钙标准溶液 GSBG62012-90 50ml/袋 销售单位：袋 （钙标准溶液\\PT 50ml 1000μg/ml GSBG62012-90/CAS7440-70-2 带证书） （计量单位：个）",
+      "sku_name": "NCS/钢研纳克 钙单元素标准溶液 GSBG62012-90 介质5%HCl 浓度1000μg/mL 50mL 1瓶",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-65A 1个/个 销售单位：个 （交流接触器\\LC1D-65A/11 AC220V） （计量单位：个）",
+      "sku_name": "施耐德Schneider 接触器LC1D65系列 LC1D65AM7C65A-220V-50/60Hz",
+      "label": "SAME"
+    },
+    {
+      "query_str": "美和 手动葫芦 0.5t 5m 1个/个 销售单位：个 （手动葫芦\\0.5t 5m） （计量单位：个）",
+      "sku_name": "美和TOHO K-II手拉葫芦0.5T×5M",
+      "label": "SAME"
+    },
+    {
+      "query_str": "德尔格 正压式消防空气呼吸器 RHZK6.8 J 1个/个 销售单位：个 （正压式消防空气呼吸器\\RHZKF6.8/30 对讲/监控报警/面部低压振动/HUD头灯压力显示/声光报警） （计量单位：个）",
+      "sku_name": "德尔格（Draeger）RHZK6.8/J正压式空气呼吸器(单位：个)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "冠航 环形吊带 ZWGS-2t-1m 1条/条 销售单位：条 （环形吊带\\2t-1m 纤维芯） （计量单位：个）",
+      "sku_name": "冠航 ZWGS-2t-1m 环形吊带 计价单位:条",
+      "label": "SAME"
+    },
+    {
+      "query_str": "宁丰华 TK100树脂 TK100-B25-A 100~150μm 25g/瓶 销售单位：瓶 （TK100树脂\\TK100-B25-A 100~150μm 25g/瓶） （计量单位：个）",
+      "sku_name": "宁丰华 TK100树脂\\TK100-B25-A 100~150μm 25g/瓶(单位：瓶)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-25A 1个/个 销售单位：个 （交流接触器\\LC1D-25A/11 AC220V） （计量单位：个）",
+      "sku_name": "施耐德LC1D接触器 25A 220VAC",
+      "label": "SAME"
+    },
+    {
+      "query_str": "大华 控制键盘 DH-NKB5000 1个/个 销售单位：个 （控制键盘\\DH-NKB5000） （计量单位：个）",
+      "sku_name": "大华（DAHUA）现货全新高清网络操作键盘DH-NKB300 DH-NKB5000 DH-NKB1000 全新DH-NKB5000保修1年",
+      "label": "SAME"
+    },
+    {
+      "query_str": "中辐院 围脖 ZFY-LN-01 均码 1件/件 销售单位：件 （围脖\\铅当量1.5mmPb 钨橡胶） （计量单位：个）",
+      "sku_name": "中辐院 ZFY-LN-01 钨橡胶 黑色 件 围脖(计价单位：件)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-09A 1个/个 销售单位：个 （交流接触器\\LC1D-09A/11 AC220V） （计量单位：个）",
+      "sku_name": "施耐德 Schneider 交流接触器 LC1D09A AC220V",
+      "label": "SAME"
+    },
+    {
+      "query_str": "松下 锂电池 CR2 1个/个 销售单位：个 （锂电池\\CR2 3V-0.8Ah） （计量单位：个）",
+      "sku_name": "松下CR2锂电池老照相机拍立得mini25/50s/7s/70/8遥控筒麦克风测距仪碟刹锁3V报警器",
+      "label": "SAME"
+    },
+    {
+      "query_str": "松下 锂电池 CR2 1个/个 销售单位：个 （锂电池\\CR2 3V-0.8Ah） （计量单位：个）",
+      "sku_name": "松下/Panasonic 锂电池，CR2 3V 1粒卡 售卖规格：1卡",
+      "label": "SAME"
+    },
+    {
+      "query_str": "得胜（TAKSTAR） 功放机 EKA-403N 1个/个 销售单位：个 （功放机\\EKA-403N） （计量单位：个）",
+      "sku_name": "得胜EKA-403N 四通道专业功放 通用",
+      "label": "SAME"
+    },
+    {
+      "query_str": "美和 手动葫芦 1t 4m 1个/个 销售单位：个 （手动葫芦\\1t 4m） （计量单位：个）",
+      "sku_name": "美和TOHO  手拉葫芦1T(HSZ系列) HSZ-622A1T×4M 1个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "繁瑞 氦气减压器 YH12X-1T 1个/个 销售单位：个 （氦气减压器\\15MPa 0.05-1MPa 铜 G5/8\"-M16×1.5） （计量单位：个）",
+      "sku_name": "繁瑞高压全铜钢瓶减压阀氧氢氮空氩氦50升L黄铜气体减压器压力表40mpa 高压氦气减压阀YH12X-1T G5/8右旋",
+      "label": "SAME"
+    },
+    {
+      "query_str": "山河 消防水带 10型 25米/卷 销售单位：卷 （消防水带\\10型 100 25m 涤纶 涤纶 橡胶 卡式） （计量单位：个）",
+      "sku_name": "高型号2寸山河消防65水带农用水管8/10/13/16/20型50口径3寸水袋 山河10型50-25米单水带",
+      "label": "SAME"
+    },
+    {
+      "query_str": "普联（TP-LINK） 交换机 TL-SG1005+ 1个/个 销售单位：个 （交换机\\10Gbps 5 接入层 10M/100M/1000Mbps） （计量单位：个）",
+      "sku_name": "普联全千兆交换机5口8口16/24口四五八孔分线分流网线网络扩展器以太 5口 千兆塑壳款TL-SG1005+",
+      "label": "SAME"
+    },
+    {
+      "query_str": "美和 手动葫芦 2t 7m 1个/个 销售单位：个 （手动葫芦\\2t 7m） （计量单位：个）",
+      "sku_name": "美和TOHO K-II手拉葫芦2T×7M",
+      "label": "SAME"
+    },
+    {
+      "query_str": "梅特勒托利多(METTLERTOLEDO) 电子地秤 PFA584 1个/个 销售单位：个 （电子地秤\\1000kg 分度值200g） （计量单位：个）",
+      "sku_name": "梅特勒托利多/METTLER-TOLEDO-电子吨秤 PFA584",
+      "label": "SAME"
+    },
+    {
+      "query_str": "中辐院 围脖 ZFY-LN-01 均码 1件/件 销售单位：件 （围脖\\铅当量1.5mmPb 钨橡胶） （计量单位：个）",
+      "sku_name": "中辐院(CIRP)ZFY-LN-01钨防护围脖铅当量1.5mmPb 钨橡胶(单位:件)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "得力(deli） 手持式对讲机 DLB418 1个/个 销售单位：个 （手持式对讲机\\5W 非防爆 一充一电） （计量单位：个）",
+      "sku_name": "得力(deli)DLB418 对讲机一键对频解码 商业大功率远距离物业安保商场酒店商用民用手持台 黑 128个频道选择；2公里通话距离；16小时长效待机；",
+      "label": "SAME"
+    },
+    {
+      "query_str": "普联（TP-LINK） 交换机 TL-SG1005+ 1个/个 销售单位：个 （交换机\\10Gbps 5 接入层 10M/100M/1000Mbps） （计量单位：个）",
+      "sku_name": "普联/TP-LINK-网络交换机 TL-SG1005+",
+      "label": "SAME"
+    },
+    {
+      "query_str": "大华 控制键盘 DH-NKB5000 1个/个 销售单位：个 （控制键盘\\DH-NKB5000） （计量单位：个）",
+      "sku_name": "大华 控制键盘 DH-NKB5000 (单位:个)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "大西洋 不锈钢焊条 E316L-16 1kg/kg 销售单位：kg （不锈钢焊条\\E316L-16 Φ4.0 NB/T47018） （计量单位：千克）",
+      "sku_name": "大西洋不锈钢电焊条CHS102A022A302A402焊接304 316L 309白钢焊条 大西洋CHS022(E316L-16)1kg 2.5mm",
+      "label": "SAME"
+    },
+    {
+      "query_str": "SMOWO 差压变送器 PST3351ND D4S1M501BB1AM2SC10P5 1个/个 销售单位：个 （差压变送器\\0-100kPa 0.25 316L NPT1/4\" 不防爆 4-20mA 24VDC） （计量单位：个）",
+      "sku_name": "SMOWO PST3351ND D4S1M501BB1AM2SC10P5 差压变送器 单位:个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-65A 1个/个 销售单位：个 （交流接触器\\LC1D-65A/11 AC220V） （计量单位：个）",
+      "sku_name": "施耐德(SCHNEIDER) 交流接触器 LC1D65A 220V 单位：个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "繁瑞 氦气减压器 YH12X-1T 1个/个 销售单位：个 （氦气减压器\\15MPa 0.05-1MPa 铜 G5/8\"-M16×1.5） （计量单位：个）",
+      "sku_name": "FR/繁瑞 高压氦气减压阀 YH12X-1T 50L升钢瓶 不支持第三方检测 1个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-18A 1个/个 销售单位：个 （交流接触器\\LC1D-18A/11 AC220V） （计量单位：个）",
+      "sku_name": "施耐德  LC1D18 交流接触器额定电压:400V 额定电流:18A 线圈电压:AC220V 计价单位:只",
+      "label": "SAME"
+    },
+    {
+      "query_str": "美和(TOHO) 圆形吊带 YT-10T-03 1条/条 销售单位：条 （圆形吊带\\10t-3m 聚酯） （计量单位：个）",
+      "sku_name": "美和TOHO  圆形吊带10T YT-10T-03 1个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "繁瑞 氦气减压器 YH12X-1T 1个/个 销售单位：个 （氦气减压器\\15MPa 0.05-1MPa 铜 G5/8\"-M16×1.5） （计量单位：个）",
+      "sku_name": "国产 FR/繁瑞 氦气减压阀 YH12X-1T 螺纹G5/8 最大输入15MPa最大输出1MPa 不包含第三方检定 1个 销售单位：个 螺纹G5/8 最大输入15MPa最大输出1MPa 不包含第三方检定",
+      "label": "SAME"
+    },
+    {
+      "query_str": "聚秀 垃圾袋 100cm×120cm 50只/包 销售单位：包 （垃圾袋） （计量单位：个）",
+      "sku_name": "聚秀 100cm x120cm 50只/包 垃圾袋 单位:包",
+      "label": "SAME"
+    },
+    {
+      "query_str": "普联（TP-LINK） 交换机 TL-SG1005+ 1个/个 销售单位：个 （交换机\\10Gbps 5 接入层 10M/100M/1000Mbps） （计量单位：个）",
+      "sku_name": "TP-LINK千兆交换机 以太网交换器 企业级 5口 网络分线器分流器 即插即用 TL-SG1005+ 5口千兆 塑壳 基本型",
+      "label": "SAME"
+    },
+    {
+      "query_str": "普联（TP-LINK） 交换机 TL-SG1005+ 1个/个 销售单位：个 （交换机\\10Gbps 5 接入层 10M/100M/1000Mbps） （计量单位：个）",
+      "sku_name": "普联（TP-LINK）5口百兆千兆交换机监控网络分线器分流器 TL-SG1005+五口千兆家用宿舍小型网线集线器",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-65A 1个/个 销售单位：个 （交流接触器\\LC1D-65A/11 AC220V） （计量单位：个）",
+      "sku_name": "SCHNEIDER交流接触器LC1D系列接触器 220V交流接触器 电梯用接触器38 新款LC1D65A M7C(AC220V)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "易尔拓 套筒头 YT-1086 1个/个 销售单位：个 （套筒头\\驱动3/4\"~六角头36mm 铬钒钢） （计量单位：个）",
+      "sku_name": "易尔拓YATO 3/4\"六角风动套筒36mm YT-1086 1个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "普联（TP-LINK） 交换机 TL-SG1005+ 1个/个 销售单位：个 （交换机\\10Gbps 5 接入层 10M/100M/1000Mbps） （计量单位：个）",
+      "sku_name": "普联（TP-LINK）5口8口百兆千兆桌面式交换机网络网线分流器分线器集线器小型迷你高速家用商用组网 TL-SG1005+ 5口千兆交换机 塑壳",
+      "label": "SAME"
+    },
+    {
+      "query_str": "光华 玻璃管浮子流量计 LF-6-Y 1个/个 销售单位：个 （玻璃管浮子流量计\\螺纹安装 PN3 0-60L/h 1.5级 DN5 304 不防爆 开关量） （计量单位：个）",
+      "sku_name": "光华 LF-6-Y 玻璃管浮子流量计0-60L/h 计价单位:个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "繁瑞 氦气减压器 YH12X-1T 1个/个 销售单位：个 （氦气减压器\\15MPa 0.05-1MPa 铜 G5/8\"-M16×1.5） （计量单位：个）",
+      "sku_name": "繁瑞   YH12X-1T 繁瑞 氦气减压器氦气减压阀 计价单位:套",
+      "label": "SAME"
+    },
+    {
+      "query_str": "恒怡 尖嘴钳 HY-03 1把/把 销售单位：把 （尖嘴钳\\8\" 碳钢） （计量单位：个）",
+      "sku_name": "恒怡多功能老虎钳子 省力钢丝钳 工业级尖嘴钳 多功能钢丝钳子 8寸虎皮尖嘴钳 HY-03",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-18A 1个/个 销售单位：个 （交流接触器\\LC1D-18A/11 AC220V） （计量单位：个）",
+      "sku_name": "SCHNEIDER交流接触器LC1D系列接触器 220V交流接触器 电梯用接触器38 新款LC1D18 M7C(AC220V)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "松下 锂电池 CR2 1个/个 销售单位：个 （锂电池\\CR2 3V-0.8Ah） （计量单位：个）",
+      "sku_name": "松下 CR2 松下 CR2 锂电池 3V 1粒卡",
+      "label": "SAME"
+    },
+    {
+      "query_str": "宁丰华 Ac树脂 Ac-50~100μm-R10 10支/盒 销售单位：盒 （Ac树脂\\50~100μm 10×2ml/支） （计量单位：盒）",
+      "sku_name": "宁丰华 Ac树脂  50~100μm-R10(单位：盒)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "梅特勒托利多(METTLERTOLEDO) 电子地秤 PFA584 1个/个 销售单位：个 （电子地秤\\1000kg 分度值200g） （计量单位：个）",
+      "sku_name": "梅特勒托利多（METTLER TOLEDO） PFA584碳钢平台秤 1000 kg 1个/个 斜坡平台秤(计价单位：个)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "松下 锂电池 CR2 1个/个 销售单位：个 （锂电池\\CR2 3V-0.8Ah） （计量单位：个）",
+      "sku_name": "松下CR2 锂电池 3V 适用测距仪 碟刹 富士拍立得mini20 25 50S 70 SQ6 乐魔 CR15H270 Kiss3 5 CR-2 【1粒装】",
+      "label": "SAME"
+    },
+    {
+      "query_str": "FACOM 扭力扳手 S.306A200 1个/个 销售单位：个 （扭力扳手\\公制40-200N.m 合金钢） （计量单位：个）",
+      "sku_name": "FACOM/FACOM-扭力扳手 S.306A200",
+      "label": "SAME"
+    },
+    {
+      "query_str": "易尔拓 套筒头 YT-1084 1个/个 销售单位：个 （套筒头\\驱动3/4\"~六角头34mm 铬钒钢） （计量单位：个）",
+      "sku_name": "YATO/易尔拓 3/4\"六角风动套筒 YT-1084 34mm 1只",
+      "label": "SAME"
+    },
+    {
+      "query_str": "普联（TP-LINK） 交换机 TL-SG1005+ 1个/个 销售单位：个 （交换机\\10Gbps 5 接入层 10M/100M/1000Mbps） （计量单位：个）",
+      "sku_name": "普联（TP-LINK）企业级以太网交换机网络分线器分流器 5口千兆桌面式 塑壳TL-SG1005+",
+      "label": "SAME"
+    },
+    {
+      "query_str": "松下 伺服电机 MSMF202L1G6M 1个/个 销售单位：个 （伺服电机\\MSMF202L1G6M-AC200V/2kW 3000r/min） （计量单位：个）",
+      "sku_name": "松下/PANASONIC-伺服电机 MSMF202L1G6M/2KW",
+      "label": "SAME"
+    },
+    {
+      "query_str": "普联（TP-LINK） 交换机 TL-SG1005+ 1个/个 销售单位：个 （交换机\\10Gbps 5 接入层 10M/100M/1000Mbps） （计量单位：个）",
+      "sku_name": "普联（TP-LINK） 5口千兆交换机8口 以太网企业级交换器家用宿舍网络分流器分线器 TL-SG1005+ 5口千兆交换机 塑壳",
+      "label": "SAME"
+    },
+    {
+      "query_str": "中辐院 围脖 ZFY-LN-01 均码 1件/件 销售单位：件 （围脖\\铅当量1.5mmPb 钨橡胶） （计量单位：个）",
+      "sku_name": "中辐院（CIRP）ZFY-LN-01围脖 铅当量1.5mmPb 钨橡胶(计价单位:个)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-65A 1个/个 销售单位：个 （交流接触器\\LC1D-65A/11 AC220V） （计量单位：个）",
+      "sku_name": "SCHNEIDER交流接触器LC1D系列接触器 220V交流接触器 电梯用接触器38 新款LC1D65 M7C(AC220V)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "中辐院 防护服 ZFY-VSTPC-T100 黑色 S 1套/套 销售单位：套 （防护服\\分体式套装 钨聚合物 铅当量1.5mmpb 三级） （计量单位：个）",
+      "sku_name": "中辐院（CIRP） ZFY-VSTPC-T100 分体式 背心+短裤（S M L可选）防护服 分体式套装 钨聚合物 铅当量1.5mmpb 三级  (单位：套)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "大西洋 不锈钢焊条 E316L-16 1kg/kg 销售单位：kg （不锈钢焊条\\E316L-16 Φ4.0 NB/T47018） （计量单位：千克）",
+      "sku_name": "大西洋/ATLANTIC 不锈钢焊条，E316L-16，A022，4.0mm 售卖规格：1千克",
+      "label": "SAME"
+    },
+    {
+      "query_str": "卡耐夫 侧入式雨水斗 Z43D 1个/个 销售单位：个 （侧入式雨水斗\\DN100 Q235A） （计量单位：个）",
+      "sku_name": "卡耐夫 Z43D 侧入式雨水斗 计价单位:个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "美和 手动葫芦 3t 8m 1个/个 销售单位：个 （手动葫芦\\3t 8m） （计量单位：个）",
+      "sku_name": "TOHO美和 手动葫芦 3t 8m （单位：个）",
+      "label": "SAME"
+    },
+    {
+      "query_str": "思蓝德 硅酮密封胶 MF890 1支/支 销售单位：支 （硅酮密封胶\\300ml/支） （计量单位：个）",
+      "sku_name": "思蓝德 硅酮密封胶 MF890 (单位:个)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "得胜（TAKSTAR） 功放机 EKA-403N 1个/个 销售单位：个 （功放机\\EKA-403N） （计量单位：个）",
+      "sku_name": "得胜/TAKSTAR 功放，EKA-403N (高保真) 售卖规格：1台",
+      "label": "SAME"
+    },
+    {
+      "query_str": "大西洋 不锈钢焊条 E316L-16 1kg/kg 销售单位：kg （不锈钢焊条\\E316L-16 Φ4.0 NB/T47018） （计量单位：千克）",
+      "sku_name": "上海大西洋CHS022不锈钢电焊条A022焊条白钢E316L-16不锈钢电焊条 CHS022-2.5x350mm-1KG",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-09A 1个/个 销售单位：个 （交流接触器\\LC1D-09A/11 AC220V） （计量单位：个）",
+      "sku_name": "施耐德 交流接触器 LC1D09A AC220V 单位:台",
+      "label": "SAME"
+    },
+    {
+      "query_str": "得胜（TAKSTAR） 功放机 EKA-403N 1个/个 销售单位：个 （功放机\\EKA-403N） （计量单位：个）",
+      "sku_name": "得胜/TAKSTAR-功放 EKA-403N",
+      "label": "SAME"
+    },
+    {
+      "query_str": "大华 控制键盘 DH-NKB5000 1个/个 销售单位：个 （控制键盘\\DH-NKB5000） （计量单位：个）",
+      "sku_name": "大华大华网络键盘云台球机控制DH-NKB5000/DH-NKB5000-F/DH-NKB5200 DH-NKB5000",
+      "label": "SAME"
+    },
+    {
+      "query_str": "大西洋 不锈钢焊条 E316L-16 1kg/kg 销售单位：kg （不锈钢焊条\\E316L-16 Φ4.0 NB/T47018） （计量单位：千克）",
+      "sku_name": "大西洋（DAXIYANG）不锈钢电焊条CHS102A022A302A402焊接304 316L 309白钢焊条 正品大西洋CHS022（E316L-16）1kg 2.5mm",
+      "label": "SAME"
+    },
+    {
+      "query_str": "科素瑞 警示胶带 KSR-JSD-5045-RW 红白 1个/个 销售单位：个 （警示胶带\\50mm×45m） （计量单位：个）",
+      "sku_name": "科素瑞警示胶带 KSR-JSD-5045-RW 宽50mm×长45m 红白",
+      "label": "SAME"
+    },
+    {
+      "query_str": "中科可控（Suma） 工作站 W50P 1台/台 销售单位：台 （工作站\\3.0GHz 128GB 1×1TB SSD） （计量单位：个）",
+      "sku_name": "中科可控（Suma）工作站 天阔W50P 1台/台 销售单位：台",
+      "label": "SAME"
+    },
+    {
+      "query_str": "松下 伺服电机 MSMF202L1G6M 1个/个 销售单位：个 （伺服电机\\MSMF202L1G6M-AC200V/2kW 3000r/min） （计量单位：个）",
+      "sku_name": "松下/Panasonic 电机，MSMF202L1G6M 售卖规格：1台",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-18A 1个/个 销售单位：个 （交流接触器\\LC1D-18A/11 AC220V） （计量单位：个）",
+      "sku_name": "施耐德（Schneider）Schneider交流接触器 LC LC1D18 AC220V(M7C)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-09A 1个/个 销售单位：个 （交流接触器\\LC1D-09A/11 AC220V） （计量单位：个）",
+      "sku_name": "施耐德施耐德（）施耐德原装施耐德交流接触器LC1D09 AC220V A LC1D09 AC220V(M7C)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "得胜（TAKSTAR） 功放机 EKA-403N 1个/个 销售单位：个 （功放机\\EKA-403N） （计量单位：个）",
+      "sku_name": "得胜(TAKSTAR)EKA-403N 定压定阻功放机 四通道专业功率放大器 高保真HIFI立体声纯后级功放 默认颜色 新商品上架",
+      "label": "SAME"
+    },
+    {
+      "query_str": "普联（TP-LINK） 交换机 TL-SG1005+ 1个/个 销售单位：个 （交换机\\10Gbps 5 接入层 10M/100M/1000Mbps） （计量单位：个）",
+      "sku_name": "普联（TP-LINK）千兆交换机 以太网交换器 网络分线器分流器集线器 家用 企业办公 SG1005+ 基本型 5口千兆 塑壳",
+      "label": "SAME"
+    },
+    {
+      "query_str": "美和(TOHO) 圆形吊带 YT-10T-10 1条/条 销售单位：条 （圆形吊带\\10t-10m 聚酯纤维） （计量单位：个）",
+      "sku_name": "美和TOHO  圆形吊带10T YT-10T-10 1个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "CHAUVIN ARNOUX 绝缘电阻测试仪 C.A 6505 1个/个 销售单位：个 （绝缘电阻测试仪\\数字式 10KΩ-10TΩ DC500V/1000V/2500V/5000V ±20%） （计量单位：个）",
+      "sku_name": "法国CA/CHAUVIN ARNOUX 高压绝缘测试仪（含2个测试极），C.A 6505 5KV 5千伏4量程",
+      "label": "SAME"
+    },
+    {
+      "query_str": "宁丰华 PB树脂 PB-B25-A 100~150μm 25g/瓶 销售单位：瓶 （PB树脂\\PB-B25-A 100~150μm 25g/瓶） （计量单位：个）",
+      "sku_name": "宁丰华 PB树脂\\PB-B25-A 100~150μm 25g/瓶(单位：瓶)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-25A 1个/个 销售单位：个 （交流接触器\\LC1D-25A/11 AC220V） （计量单位：个）",
+      "sku_name": "施耐德交流直流接触器220V LC1D 25A\"",
+      "label": "SAME"
+    },
+    {
+      "query_str": "飞越 数显真空计 VMV-1 1台/台 销售单位：台 （数显真空计\\0-10kPa ±5%） （计量单位：个）",
+      "sku_name": "VALUE/飞越 真空计 VMV-1 1个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "普联（TP-LINK） 交换机 TL-SG1005+ 1个/个 销售单位：个 （交换机\\10Gbps 5 接入层 10M/100M/1000Mbps） （计量单位：个）",
+      "sku_name": "TP-LINK 交换机 企业级交换器 办公 监控网络网线分线器 分流器 即插即用 TL-SG1005+【5口千兆交换机】",
+      "label": "SAME"
+    },
+    {
+      "query_str": "繁瑞 氦气减压器 YH12X-1T 1个/个 销售单位：个 （氦气减压器\\15MPa 0.05-1MPa 铜 G5/8\"-M16×1.5） （计量单位：个）",
+      "sku_name": "FR/繁瑞 全铜氦气减压阀 YH12X-1T 不包含第三方检定 1个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "恒怡 活动扳手 HY-A10 1把/把 销售单位：把 （活动扳手\\公制10 铬钒钢） （计量单位：个）",
+      "sku_name": "恒怡活动扳手光柄活动扳手万能活口扳手工业级大开口板子多功能工具 10寸（HY-A10）",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-18A 1个/个 销售单位：个 （交流接触器\\LC1D-18A/11 AC220V） （计量单位：个）",
+      "sku_name": "施耐德 TeSys LC1D系列三极交流接触器 18A 220V 50/60Hz 环形端子;LC1D186M7C(个)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-09A 1个/个 销售单位：个 （交流接触器\\LC1D-09A/11 AC220V） （计量单位：个）",
+      "sku_name": "施耐德 LC1D09 线圈AC220V 交流接触器 计价单位:个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-65A 1个/个 销售单位：个 （交流接触器\\LC1D-65A/11 AC220V） （计量单位：个）",
+      "sku_name": "施耐德Schneider 接触器LC1D65系列 LC1D65AP7C65A-220V-50/60Hz",
+      "label": "SAME"
+    },
+    {
+      "query_str": "美和 手动葫芦 1t 5m 1个/个 销售单位：个 （手动葫芦\\1t 5m） （计量单位：个）",
+      "sku_name": "美和TOHO  手拉葫芦1T(HSZ系列) HSZ-622A1T×5M 1个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "普联（TP-LINK） 交换机 TL-SG1005+ 1个/个 销售单位：个 （交换机\\10Gbps 5 接入层 10M/100M/1000Mbps） （计量单位：个）",
+      "sku_name": "普联（TP-LINK）千兆交换机分线器家用企业网络分支 网线分线器 5口千兆塑壳TL-SG1005+",
+      "label": "SAME"
+    },
+    {
+      "query_str": "速尔 椭圆机 E900NEW 1套/套 销售单位：套 （椭圆机） （计量单位：套）",
+      "sku_name": "速尔（SOLE）E900NEW椭圆机(单位：套)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "卫士通 平板电脑 Note300 8GB+256GB 1个/个 销售单位：个 （平板电脑\\2.7GHz 8GB 256GB 12.6\"） （计量单位：个）",
+      "sku_name": "卫士通 平板电脑Note300标准版 主频2.7GHz/8GB/256GB/12.6 英寸（含SM会议文档综合管控系统客户端）单位：个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "巨能 空心钻头 Φ55 1个/个 销售单位：个 （空心钻头\\Φ55 硬质合金） （计量单位：个）",
+      "sku_name": "巨能 空心钻头 Φ55mm 硬质合金（单位：个）",
+      "label": "SAME"
+    },
+    {
+      "query_str": "宁丰华 TK200树脂 TK200-B25-A 100~150μm 25g/瓶 销售单位：瓶 （TK200树脂\\TK200-B25-A 100~150μm 25g/瓶） （计量单位：个）",
+      "sku_name": "宁丰华 TK200树脂\\TK200-B25-A 100~150μm 25g/瓶(单位：瓶)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-25A 1个/个 销售单位：个 （交流接触器\\LC1D-25A/11 AC220V） （计量单位：个）",
+      "sku_name": "施耐德交流接触器LC1D09 D12 D18 D25 D32D38M7CAC220V48V24V110V LC1D09 AC220V-M7C",
+      "label": "SAME"
+    },
+    {
+      "query_str": "大华 控制键盘 DH-NKB5000 1个/个 销售单位：个 （控制键盘\\DH-NKB5000） （计量单位：个）",
+      "sku_name": "大华网络键盘云台球机控制DH-NKB5000  控制键盘(个)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "康斯特 智能数字压力校验仪 ConST283-ZSM 0-4MPa 1个/个 销售单位：个 （智能数字压力校验仪\\便携式 0-4MPa） （计量单位：个）",
+      "sku_name": "康斯特 智能数字压力校验仪 ConST283-ZSM 0-4MPa",
+      "label": "SAME"
+    },
+    {
+      "query_str": "普联（TP-LINK） 交换机 TL-SG1005+ 1个/个 销售单位：个 （交换机\\10Gbps 5 接入层 10M/100M/1000Mbps） （计量单位：个）",
+      "sku_name": "普联（TP-LINK） 网络交换机网线分线器4-8口16-24口企业级办公商用家用网口扩展器百兆千兆万兆2.G高速云管理可选 TL-SG1005+/5口千兆/塑壳 标准配置",
+      "label": "SAME"
+    },
+    {
+      "query_str": "得胜（TAKSTAR） 功放机 EKA-403N 1个/个 销售单位：个 （功放机\\EKA-403N） （计量单位：个）",
+      "sku_name": "得胜 TAKSTAR EKA-403N 定压定阻功放机 四通道专业功率放大器 计价单位:台",
+      "label": "SAME"
+    },
+    {
+      "query_str": "得胜（TAKSTAR） 功放机 EKA-403N 1个/个 销售单位：个 （功放机\\EKA-403N） （计量单位：个）",
+      "sku_name": "得胜（TAKSTAR）四通道专业功放 定压定阻功放机400W专业功率放大器 高保真HIFI立体声纯后级功放 EKA-403N",
+      "label": "SAME"
+    },
+    {
+      "query_str": "普联（TP-LINK） 交换机 TL-SG1005+ 1个/个 销售单位：个 （交换机\\10Gbps 5 接入层 10M/100M/1000Mbps） （计量单位：个）",
+      "sku_name": "普联（TP-LINK） 5口千兆交换机8口 以太网企业级交换器网络分流器分线器 【5口/全千兆/塑壳】TL-SG1005+",
+      "label": "SAME"
+    },
+    {
+      "query_str": "CLKG 两通直线型球阀 DN20 1个/个 销售单位：个 （两通直线型球阀\\螺纹/G(F)3/4\"-螺纹/G(F)3/4\" PN16 A351 CF8/304） （计量单位：个）",
+      "sku_name": "ClKG DN20 两通直线型球阀 PN16 计价单位:个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "得胜（TAKSTAR） 功放机 EKA-403N 1个/个 销售单位：个 （功放机\\EKA-403N） （计量单位：个）",
+      "sku_name": "得胜 （TAKSTAR）EKA-403N 四通道专业功放 定压定阻功放机400W专业功率放大器 高保真HIFI立体声纯后级功放（台）",
+      "label": "SAME"
+    },
+    {
+      "query_str": "宁丰华 TK101树脂 TK101-B25-A 100~150μm 25g/瓶 销售单位：瓶 （TK101树脂\\TK101-B25-A 100~150μm 25g/瓶） （计量单位：个）",
+      "sku_name": "宁丰华 TK101树脂\\TK101-B25-A 100~150μm 25g/瓶(单位：瓶)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "大华 控制键盘 DH-NKB5000 1个/个 销售单位：个 （控制键盘\\DH-NKB5000） （计量单位：个）",
+      "sku_name": "大华 网络键盘 DH-NKB5000 (单位：个)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "聚秀 垃圾袋 45cm×50cm 50只/包 销售单位：包 （垃圾袋） （计量单位：个）",
+      "sku_name": "聚秀 45cm x 50cm 50只/包 垃圾袋 单位:包",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-18A 1个/个 销售单位：个 （交流接触器\\LC1D-18A/11 AC220V） （计量单位：个）",
+      "sku_name": "施耐德（Schneider）施耐德施耐德交流接触器220V LC1D 09 18 32 LC1D18 M7C(AC220V)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "得力(deli） 手持式对讲机 DLB418 1个/个 销售单位：个 （手持式对讲机\\5W 非防爆 一充一电） （计量单位：个）",
+      "sku_name": "得力DLB418模拟对讲机",
+      "label": "SAME"
+    },
+    {
+      "query_str": "普联（TP-LINK） 交换机 TL-SG1005+ 1个/个 销售单位：个 （交换机\\10Gbps 5 接入层 10M/100M/1000Mbps） （计量单位：个）",
+      "sku_name": "普联/TP-LINK-千兆交换机 TL-SG1005+",
+      "label": "SAME"
+    },
+    {
+      "query_str": "得胜（TAKSTAR） 功放机 EKA-403N 1个/个 销售单位：个 （功放机\\EKA-403N） （计量单位：个）",
+      "sku_name": "得胜（TAKSTAR） EKA-403N 400w 四通道专业功率放大器 （计价单位：台）黑色",
+      "label": "SAME"
+    },
+    {
+      "query_str": "荣鑫 柔性吊带 10T-10m 1个/个 销售单位：个 （柔性吊带\\10t-10m 合成纤维） （计量单位：个）",
+      "sku_name": "荣鑫/RONGXIN-柔性吊带 10T*10M",
+      "label": "SAME"
+    },
+    {
+      "query_str": "美和 手动葫芦 1t 4m 1个/个 销售单位：个 （手动葫芦\\1t 4m） （计量单位：个）",
+      "sku_name": "TOHO美和 手动葫芦 1t 4m （单位：个）",
+      "label": "SAME"
+    },
+    {
+      "query_str": "科素瑞 警示标示牌 KSR-W-07 1个/个 销售单位：个 （警示标示牌\\1300×450×2） （计量单位：个）",
+      "sku_name": "科素瑞警示标示牌 长1300×宽450×厚2mm 禁止携带电子设备，必须穿工作服，注意安全，禁止烟火",
+      "label": "SAME"
+    },
+    {
+      "query_str": "巨能 空心钻头 Φ65 1个/个 销售单位：个 （空心钻头\\Φ65 硬质合金） （计量单位：个）",
+      "sku_name": "巨能 空心钻头 Φ65mm 硬质合金（单位：个）",
+      "label": "SAME"
+    },
+    {
+      "query_str": "美和 手动葫芦 3t 5m 1个/个 销售单位：个 （手动葫芦\\3t 5m） （计量单位：个）",
+      "sku_name": "美和TOHO K-II手拉葫芦3T×5M",
+      "label": "SAME"
+    },
+    {
+      "query_str": "宁丰华 TRU树脂 TRU TR-B25-A 100~150μm 25g/瓶 销售单位：瓶 （TRU树脂\\TR-B25-A 100~150μm 25g/瓶） （计量单位：个）",
+      "sku_name": "宁丰华 TRU树脂\\TR-B25-A 100~150μm 25g/瓶(单位：瓶)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "松下 锂电池 CR2 1个/个 销售单位：个 （锂电池\\CR2 3V-0.8Ah） （计量单位：个）",
+      "sku_name": "PANASONIC/松下 3V锂电池 CR2/CR15H270 适用于拍立得仪器仪表电子锁感应洁具CR2-CH 一节不可充电 1个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "宁丰华 DGA树脂 DGA DN-B25-A 100~150μm 25g/瓶 销售单位：瓶 （DGA树脂\\DN-B25-A 100~150μm 25g/瓶） （计量单位：个）",
+      "sku_name": "宁丰华 DGA树脂\\DN-B25-A 100~150μm 25g/瓶(单位：瓶)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "优利德 角度水平仪 LM320C 1个/个 销售单位：个 （角度水平仪\\0-90° 精度±0.2° 分辨率0.05°） （计量单位：个）",
+      "sku_name": "优利德/UNI-T 倾角仪，LM320C 售卖规格：1台",
+      "label": "SAME"
+    },
+    {
+      "query_str": "大西洋 不锈钢焊条 E308L-16 1kg/kg 销售单位：kg （不锈钢焊条\\E308L-16 Φ4.0 NB/T47018） （计量单位：千克）",
+      "sku_name": "大西洋 CHS002R 不锈钢焊条 E308L-16   φ4.0（计价单位：KG）",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-65A 1个/个 销售单位：个 （交流接触器\\LC1D-65A/11 AC220V） （计量单位：个）",
+      "sku_name": "施耐德 LC1D65M7C AC220V 65A 交流接触器 单位：个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "繁瑞 氦气减压器 YH12X-1T 1个/个 销售单位：个 （氦气减压器\\15MPa 0.05-1MPa 铜 G5/8\"-M16×1.5） （计量单位：个）",
+      "sku_name": "繁瑞 YH12X-1T 氦气减压器 计价单位:个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "光华 玻璃管浮子流量计 LF-6-U 1个/个 销售单位：个 （玻璃管浮子流量计\\螺纹安装 PN3 0-10L/h 1.5级 DN10 304 不防爆 开关量） （计量单位：个）",
+      "sku_name": "光华 LF-6-U 玻璃管浮子流量计0-10L/h 计价单位:个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "得胜（TAKSTAR） 功放机 EKA-403N 1个/个 销售单位：个 （功放机\\EKA-403N） （计量单位：个）",
+      "sku_name": "得胜 TAKSTAR EKA-403N 四通道定压定阻功放机 计价单位:台",
+      "label": "SAME"
+    },
+    {
+      "query_str": "野盟 自控焊条烘干箱 YZH2-150KG 1个/个 销售单位：个 （自控焊条烘干箱\\150kg 0-500℃） （计量单位：个）",
+      "sku_name": "野盟 YZH2-150KG 自控焊条烘干箱 计价单位:个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "飞越 数显真空计 VMV-1 1台/台 销售单位：台 （数显真空计\\0-10kPa ±5%） （计量单位：个）",
+      "sku_name": "飞越VMV-1数字式真空计 高精度数显压力真空表电子真空绝压表 飞越真空计VMV-1",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-12A 1个/个 销售单位：个 （交流接触器\\LC1D-12A/11 AC220V） （计量单位：个）",
+      "sku_name": "SCHNEIDER交流接触器LC1D系列接触器 220V交流接触器 电梯用接触器38 新款LC1D12 M7C(AC220V)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "中辐院 防护服 ZFY-VSTPC-T100 黑色 S 1套/套 销售单位：套 （防护服\\分体式套装 钨聚合物 铅当量1.5mmpb 三级） （计量单位：个）",
+      "sku_name": "中辐院 ZFY-VSTPC-100-S 铅当量1.5mmpb 三级 黑色 防护服(计价单位：件)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "得力(deli） 手持式对讲机 DLB468 1个/个 销售单位：个 （手持式对讲机\\5W 非防爆 2500mAh） （计量单位：个）",
+      "sku_name": "得力(deli) DLB468 手持对讲机 (计价单位：台) 黑色",
+      "label": "SAME"
+    },
+    {
+      "query_str": "松下 伺服电机 MSMF202L1G6M 1个/个 销售单位：个 （伺服电机\\MSMF202L1G6M-AC200V/2kW 3000r/min） （计量单位：个）",
+      "sku_name": "PANASONIC/松下 MSM系列伺服电机 MSMF202L1G6M 1台",
+      "label": "SAME"
+    },
+    {
+      "query_str": "松下 锂电池 CR2 1个/个 销售单位：个 （锂电池\\CR2 3V-0.8Ah） （计量单位：个）",
+      "sku_name": "Panasonic松下CR2锂电池 EN 粒/(粒)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "钢研纳克 钙标准溶液 GSBG62012-90 50ml/袋 销售单位：袋 （钙标准溶液\\PT 50ml 1000μg/ml GSBG62012-90/CAS7440-70-2 带证书） （计量单位：个）",
+      "sku_name": "钢研纳克NCS Ca钙标准溶液 GSBG62012-90 1000μg/ml 50ml/瓶 (单位:瓶)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "普联（TP-LINK） 交换机 TL-SG1005+ 1个/个 销售单位：个 （交换机\\10Gbps 5 接入层 10M/100M/1000Mbps） （计量单位：个）",
+      "sku_name": "普联(TP-LINK) 5口千兆交换机  4口网线网络分线器 TL-SG1005+ (个)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "中辐院 防护服 ZFY-VSTPC-T100 黑色 S 1套/套 销售单位：套 （防护服\\分体式套装 钨聚合物 铅当量1.5mmpb 三级） （计量单位：个）",
+      "sku_name": "IRP/中辐院 贴身超柔软钨橡胶防护服铅当量1.5mmPb ZFY-VSTPC-100 S 黑色 1件(件)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "优利德 角度水平仪 LM320C 1个/个 销售单位：个 （角度水平仪\\0-90° 精度±0.2° 分辨率0.05°） （计量单位：个）",
+      "sku_name": "优利德（UNI-T）LM320A/LM320DE数显倾角仪高精度电子角度尺水平测量仪便携 LM320C",
+      "label": "SAME"
+    },
+    {
+      "query_str": "松下 锂电池 CR2 1个/个 销售单位：个 （锂电池\\CR2 3V-0.8Ah） （计量单位：个）",
+      "sku_name": "松下CR2 测距仪 拍立得相机 医疗用品 智能仪表 3VCR2电池 相机电池 锂电池3V 测距夜视仪CR15H270 CR2工业装 1颗不可充电",
+      "label": "SAME"
+    },
+    {
+      "query_str": "易尔拓 套筒头 YT-1086 1个/个 销售单位：个 （套筒头\\驱动3/4\"~六角头36mm 铬钒钢） （计量单位：个）",
+      "sku_name": "YATO/易尔拓 3/4\"六角风动套筒 YT-1086 36mm 1只",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-18A 1个/个 销售单位：个 （交流接触器\\LC1D-18A/11 AC220V） （计量单位：个）",
+      "sku_name": "施耐德（Schneider）原装正品施耐德18A交流接触器LC1D18...C Ith-32A 电梯可用 替代CJX2-1810 LC1-D18M7C 线圈电压AC220V",
+      "label": "SAME"
+    },
+    {
+      "query_str": "健虎 地垫 JH-w=1200mm t=5mm 1卷/卷 销售单位：卷 （地垫\\15000×1200） （计量单位：个）",
+      "sku_name": "健虎 w=1200mm t=5mm 地垫 厚5mm*长5m*宽1.2m 红色 单位:卷",
+      "label": "SAME"
+    },
+    {
+      "query_str": "松下 锂电池 CR2 1个/个 销售单位：个 （锂电池\\CR2 3V-0.8Ah） （计量单位：个）",
+      "sku_name": "松下（Panasonic）CR2 锂电池 3V 单位:个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "飞越 数显真空计 VMV-1 1台/台 销售单位：台 （数显真空计\\0-10kPa ±5%） （计量单位：个）",
+      "sku_name": "飞越/VALUE-数字式真空计 VMV-1",
+      "label": "SAME"
+    },
+    {
+      "query_str": "先临三维 3D扫描仪 FreeScan Combo+ 1台/台 销售单位：台 （3D扫描仪\\手持式 精度:0.02mm） （计量单位：个）",
+      "sku_name": "先临三维（SHINING 3D）先临三维3D扫描仪FreeScanCombo+手持式工业级高精度激光三维扫描仪 Combo+ 0.02mm",
+      "label": "SAME"
+    },
+    {
+      "query_str": "松下 锂电池 CR2 1个/个 销售单位：个 （锂电池\\CR2 3V-0.8Ah） （计量单位：个）",
+      "sku_name": "松下（Panasonic）CR2锂电池3V拍立得相机电池适用于测距夜视仪碟刹锁富士instax SQ1 SQ6 SQ40 mini25 30 50S 55 70 CR2【一粒】",
+      "label": "SAME"
+    },
+    {
+      "query_str": "繁瑞 氦气减压器 YH12X-1T 1个/个 销售单位：个 （氦气减压器\\15MPa 0.05-1MPa 铜 G5/8\"-M16×1.5） （计量单位：个）",
+      "sku_name": "FR/繁瑞 氦气减压阀 YH12X-1T 螺纹G5/8 最大输入15MPa最大输出1MPa 不包含第三方检定 1个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "野盟 电焊网 DHW 0.5x12.7x12.7mm 1平方米/平方米 销售单位：平方米 （电焊网\\12.7×12.7 Φ0.50 304） （计量单位：平方米）",
+      "sku_name": "野盟 DHW 0.5x12.7x12.7 电焊网 计价单位:平方米",
+      "label": "SAME"
+    },
+    {
+      "query_str": "美和 手动葫芦 2t 8m 1个/个 销售单位：个 （手动葫芦\\2t 8m） （计量单位：个）",
+      "sku_name": "美和TOHO K-II手拉葫芦2T×8M",
+      "label": "SAME"
+    },
+    {
+      "query_str": "钢研纳克 钙标准溶液 GSBG62012-90 50ml/袋 销售单位：袋 （钙标准溶液\\PT 50ml 1000μg/ml GSBG62012-90/CAS7440-70-2 带证书） （计量单位：个）",
+      "sku_name": "NCS/钢研纳克 钙标准溶液 GSBG62012-90 介质5%HCl 1000µg/mL 50mL 1瓶",
+      "label": "SAME"
+    },
+    {
+      "query_str": "美和 手动葫芦 1t 4m 1个/个 销售单位：个 （手动葫芦\\1t 4m） （计量单位：个）",
+      "sku_name": "美和TOHO K-II手拉葫芦1T×4M",
+      "label": "SAME"
+    },
+    {
+      "query_str": "中辐院 防护服 ZFY-VSTPC-T100 黑色 L 1套/套 销售单位：套 （防护服\\分体式套装 钨聚合物 铅当量1.5mmpb 三级） （计量单位：个）",
+      "sku_name": "IRP/中辐院 贴身超柔软钨橡胶防护套装 ZFY-VSTPC-T100 L 黑色 含上衣×1+短裤×1 1套(套)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "光华 玻璃管浮子流量计 LF-6-U 1个/个 销售单位：个 （玻璃管浮子流量计\\螺纹安装 PN3 0-60L/h 1.5级 DN10 304 不防爆 开关量） （计量单位：个）",
+      "sku_name": "光华 LF-6-U 玻璃管浮子流量计0-60L/h 计价单位:个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "优利德 角度水平仪 LM320C 1个/个 销售单位：个 （角度水平仪\\0-90° 精度±0.2° 分辨率0.05°） （计量单位：个）",
+      "sku_name": "优利德数显倾角仪LM320C",
+      "label": "SAME"
+    },
+    {
+      "query_str": "松下 锂电池 CR2 1个/个 销售单位：个 （锂电池\\CR2 3V-0.8Ah） （计量单位：个）",
+      "sku_name": "松下（Panasonic）CR2相机电池拍立得mini20 25 30 50S 55 70富士instax SQ1 SQ6 SQ40照相机3V锂电池CR15H270 CR2【1粒】",
+      "label": "SAME"
+    },
+    {
+      "query_str": "松下 伺服电机 MSMF202L1G6M 1个/个 销售单位：个 （伺服电机\\MSMF202L1G6M-AC200V/2kW 3000r/min） （计量单位：个）",
+      "sku_name": "松下（Panasonic） MSMF202L1G6M  伺服电机(计价单位：个)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "佰富冠 安全平网 1745 白色 1个/个 销售单位：个 （安全平网\\0.3×6m 网眼3cm 尼龙 阻燃） （计量单位：个）",
+      "sku_name": "佰富冠 1745 安全平网 白色 计价单位:个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "钢研纳克 钙标准溶液 GSBG62012-90 50ml/袋 销售单位：袋 （钙标准溶液\\PT 50ml 1000μg/ml GSBG62012-90/CAS7440-70-2 带证书） （计量单位：个）",
+      "sku_name": "钢研纳克 钙单元素标准溶液，GSBG62012-90 介质：5%HCl，浓度：1000µg/mL，50ml/瓶 售卖规格：1瓶",
+      "label": "SAME"
+    },
+    {
+      "query_str": "普联（TP-LINK） 交换机 TL-SG1005+ 1个/个 销售单位：个 （交换机\\10Gbps 5 接入层 10M/100M/1000Mbps） （计量单位：个）",
+      "sku_name": "普联（TP-LINK）5口8口百兆千兆交换机家用小型迷你交换器网线分线器分流器 TL-SG1005+ 5口千兆/塑壳/即插即用 .",
+      "label": "SAME"
+    },
+    {
+      "query_str": "美和 手动葫芦 1t 5m 1个/个 销售单位：个 （手动葫芦\\1t 5m） （计量单位：个）",
+      "sku_name": "美和TOHO K-II手拉葫芦1T×5M",
+      "label": "SAME"
+    },
+    {
+      "query_str": "普联（TP-LINK） 交换机 TL-SG1005+ 1个/个 销售单位：个 （交换机\\10Gbps 5 接入层 10M/100M/1000Mbps） （计量单位：个）",
+      "sku_name": "普联（TP-LINK） 8口千兆交换机 5口企业级以太网交换器 家用宿舍监控网络网线分线器 4口分流器 TL-SG1005+ 5口千兆",
+      "label": "SAME"
+    },
+    {
+      "query_str": "优利德 角度水平仪 LM320C 1个/个 销售单位：个 （角度水平仪\\0-90° 精度±0.2° 分辨率0.05°） （计量单位：个）",
+      "sku_name": "优利德（UNI-T）数显倾角仪激光电子角度尺磁吸高精度红外水平 LM320C数据锁定/配磁力座 赠卷尺",
+      "label": "SAME"
+    },
+    {
+      "query_str": "美和 手动葫芦 2t 6m 1个/个 销售单位：个 （手动葫芦\\2t 6m） （计量单位：个）",
+      "sku_name": "美和TOHO K-II手拉葫芦2T×6M",
+      "label": "SAME"
+    },
+    {
+      "query_str": "博世(BOSCH) 直柄麻花钻头 Φ7 1个/个 销售单位：个 （直柄麻花钻头\\Φ7 高速钢） （计量单位：个）",
+      "sku_name": "博世（BOSCH）麻花钻头1-10mm 高速钢电钻头 Bosch金属钻孔头 直柄麻花钻头 电 高速网麻花钻头7.0mm【单支】",
+      "label": "SAME"
+    },
+    {
+      "query_str": "中辐院 射线防护服 ZFY-VSTPC-T100 黑色 S 1件/件 销售单位：件 （射线防护服\\背心款 钨聚合物 铅当量1.5mmPb 三级） （计量单位：个）",
+      "sku_name": "中辐院 ZFY-VSTPC-100-S 铅当量1.5mmpb 三级 黑色 防护服(计价单位：件)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "中辐院 围脖 ZFY-LN-01 均码 1件/件 销售单位：件 （围脖\\铅当量1.5mmPb 钨橡胶） （计量单位：个）",
+      "sku_name": "中辐院ZFY-LN-01钨围脖(单位:个)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "普联（TP-LINK） 交换机 TL-SG1005+ 1个/个 销售单位：个 （交换机\\10Gbps 5 接入层 10M/100M/1000Mbps） （计量单位：个）",
+      "sku_name": "普联（TP-LINK）企业级以太网交换机商用家用交换器 TL-SG1005+ 5口千兆/非网管塑壳 监控网络网线分线器分流器集线器",
+      "label": "SAME"
+    },
+    {
+      "query_str": "美和 手动葫芦 2t 8m 1个/个 销售单位：个 （手动葫芦\\2t 8m） （计量单位：个）",
+      "sku_name": "美和TOHO HSZ手拉葫芦2T×8M",
+      "label": "SAME"
+    },
+    {
+      "query_str": "松下 锂电池 CR2 1个/个 销售单位：个 （锂电池\\CR2 3V-0.8Ah） （计量单位：个）",
+      "sku_name": "松下 CR2 3V 锂电池 单位:个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "梅特勒托利多(METTLERTOLEDO) 电子地秤 PFA584 1个/个 销售单位：个 （电子地秤\\1000kg 分度值200g） （计量单位：个）",
+      "sku_name": "梅特勒托利多/METTLER-TOLEDO-电子平台秤 SCS-1.5T/PFA584",
+      "label": "SAME"
+    },
+    {
+      "query_str": "钢研纳克 钙标准溶液 GSBG62012-90 50ml/袋 销售单位：袋 （钙标准溶液\\PT 50ml 1000μg/ml GSBG62012-90/CAS7440-70-2 带证书） （计量单位：个）",
+      "sku_name": "NCS/钢研纳克 Ca标准溶液 GSBG62012-90 1000µg/mL 50mL 1瓶",
+      "label": "SAME"
+    },
+    {
+      "query_str": "熠世嘉 尼龙绳 YS20 红白色 20mm 100米/卷 销售单位：卷 （尼龙绳\\Φ20） （计量单位：米）",
+      "sku_name": "熠世嘉尼龙编织绳结实耐磨捆绑绳户外绳子 红白色 24股 100米/卷 红白 20mm (YS20)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "普联（TP-LINK） 交换机 TL-SG1005+ 1个/个 销售单位：个 （交换机\\10Gbps 5 接入层 10M/100M/1000Mbps） （计量单位：个）",
+      "sku_name": "普联（TP-LINK）交换机 5/8/16口家用监控分流器 千兆百兆宽带网络分线器 企业级以太网交换器 即插即用 tplink 【5口千兆塑壳迷你】TL-SG1005+",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-65A 1个/个 销售单位：个 （交流接触器\\LC1D-65A/11 AC220V） （计量单位：个）",
+      "sku_name": "施耐德/SCHNEIDER-交流接触器 LC1D65A",
+      "label": "SAME"
+    },
+    {
+      "query_str": "美和 手动葫芦 1t 6m 1个/个 销售单位：个 （手动葫芦\\1t 6m） （计量单位：个）",
+      "sku_name": "美和TOHO K-II手拉葫芦1T×6M",
+      "label": "SAME"
+    },
+    {
+      "query_str": "大西洋 不锈钢焊条 E316L-16 1kg/kg 销售单位：kg （不锈钢焊条\\E316L-16 Φ4.0 NB/T47018） （计量单位：千克）",
+      "sku_name": "大西洋 不锈钢焊条，CHS022(A022),φ4.0,GB/T983 E316L-16,20KG/箱,单位:KG",
+      "label": "SAME"
+    },
+    {
+      "query_str": "HT 氧传感器 HT-TA025 1个/个 销售单位：个 （氧传感器\\HT-TA025） （计量单位：个）",
+      "sku_name": "HT HT-TA025 氧传感器 单位:个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "新百豪 抢险救援服 RGF-F1A 2件/套 销售单位：套 （抢险救援服\\RGF-F1A GA633） （计量单位：套）",
+      "sku_name": "新百豪 消防抢险救援服\\RGF-F1A GA633(单位：套)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "中辐院 防护服 ZFY-VSTPC-100 M 黑色 1件/件 销售单位：件 （防护服\\上装 钨聚合物 铅当量1.5mmpb 三级） （计量单位：个）",
+      "sku_name": "中辐院 ZFY-VSTPC-100-M 铅当量1.5mmpb 三级 黑色 防护服(计价单位：件)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "普联（TP-LINK） 交换机 TL-SG1005+ 1个/个 销售单位：个 （交换机\\10Gbps 5 接入层 10M/100M/1000Mbps） （计量单位：个）",
+      "sku_name": "普联普联TP-LINK 5口8口16口24口千兆百兆2.5G交换机 poe供电分流器网络集线器网线分线器tplink交换器 5口千兆 TL-SG1005+",
+      "label": "SAME"
+    },
+    {
+      "query_str": "中辐院 防护服 ZFY-VSTPC-T100 黑色 L 1套/套 销售单位：套 （防护服\\分体式套装 钨聚合物 铅当量1.5mmpb 三级） （计量单位：个）",
+      "sku_name": "中辐院ZFY-VSTPC-T100钨防护套装防护上衣+短裤-L码(单位:套)分体式套装 钨聚合物 铅当量1.5mmpb 三级",
+      "label": "SAME"
+    },
+    {
+      "query_str": "飞越 数显真空计 VMV-1 1台/台 销售单位：台 （数显真空计\\0-10kPa ±5%） （计量单位：个）",
+      "sku_name": "君默数显真空计真空电子高精度数字空调压力表表压计负压表 飞越VMV1数显真空计可开发票",
+      "label": "SAME"
+    },
+    {
+      "query_str": "宁丰华 阳离子交换树脂 氢型(8%交联度) 0.074-0.149mm 500g/瓶 销售单位：瓶 （阳离子交换树脂\\氢型(8%交联度) 0.074-0.149mm 500g/瓶 GB/T13659） （计量单位：个）",
+      "sku_name": "宁丰华 阳离子交换树脂\\氢型(8%交联度) 0.074-0.149mm 500g/瓶 GB/T13659(单位：瓶)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-09A 1个/个 销售单位：个 （交流接触器\\LC1D-09A/11 AC220V） （计量单位：个）",
+      "sku_name": "施耐德（Schneider）施耐德施耐德交流接触器220V LC1D 09 18 32 LC1D09 M7C(AC220V)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "得胜（TAKSTAR） 功放机 EKA-403N 1个/个 销售单位：个 （功放机\\EKA-403N） （计量单位：个）",
+      "sku_name": "得胜 EKA-403N 功放机 1 台",
+      "label": "SAME"
+    },
+    {
+      "query_str": "大西洋 不锈钢焊条 E308L-16 1kg/kg 销售单位：kg （不锈钢焊条\\E308L-16 Φ4.0 NB/T47018） （计量单位：千克）",
+      "sku_name": "大西洋/ATLANTIC 焊条，A002(E308L-16)，φ4.0 售卖规格：1千克",
+      "label": "SAME"
+    },
+    {
+      "query_str": "优利德 角度水平仪 LM320C 1个/个 销售单位：个 （角度水平仪\\0-90° 精度±0.2° 分辨率0.05°） （计量单位：个）",
+      "sku_name": "优利德（UNI-T）倾角仪数显高精度电子水平尺角度测量仪多功能角度尺家用角度仪器 LM320C【三面带磁/无激光】",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-09A 1个/个 销售单位：个 （交流接触器\\LC1D-09A/11 AC220V） （计量单位：个）",
+      "sku_name": "施耐德 LC1D09\\9A\\AC220V 交流接触器 单位:个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "博世(BOSCH) 直柄麻花钻头 Φ7 1个/个 销售单位：个 （直柄麻花钻头\\Φ7 高速钢） （计量单位：个）",
+      "sku_name": "博世麻花钻头5.5-13mm电钻打孔钻头金属钻头博士直柄麻花钻头HSS_G高速钢铁钻头 7mm单支装",
+      "label": "SAME"
+    },
+    {
+      "query_str": "宁丰华 Ac树脂 Ac-50~100μm-R10 10支/盒 销售单位：盒 （Ac树脂\\50~100μm 10×2ml/支） （计量单位：盒）",
+      "sku_name": "宁丰华 Ac树脂 Ac树脂-50~100μm-R10 0.08 0.32 50~100μm 50~100μm 10×2ml/盒 2ml/支 10支/盒 盒",
+      "label": "SAME"
+    },
+    {
+      "query_str": "美和 手动葫芦 1t 6m 1个/个 销售单位：个 （手动葫芦\\1t 6m） （计量单位：个）",
+      "sku_name": "手拉葫芦/倒链/吊葫芦/起重葫芦/手动葫芦/起重葫芦美和牌1-10吨 1T6M",
+      "label": "SAME"
+    },
+    {
+      "query_str": "中辐院 射线防护服 ZFY-VSTPC-T100 黑色 M 1件/件 销售单位：件 （射线防护服\\背心款 钨聚合物 铅当量1.5mmPb 三级） （计量单位：个）",
+      "sku_name": "中辐院 ZFY-VSTPC-T100 M码 铅当量1.5mmpb 三级 黑色 防护服(计价单位：套)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "优利德 角度水平仪 LM320C 1个/个 销售单位：个 （角度水平仪\\0-90° 精度±0.2° 分辨率0.05°） （计量单位：个）",
+      "sku_name": "优利德 倾角仪 LM320C 4*90° ±0.2°",
+      "label": "SAME"
+    },
+    {
+      "query_str": "梅特勒托利多(METTLERTOLEDO) 电子地秤 PFA584 1个/个 销售单位：个 （电子地秤\\1000kg 分度值200g） （计量单位：个）",
+      "sku_name": "梅特勒托利多/METTLER-TOLEDO-工业电子平台秤 PFA584-1.5*1.5",
+      "label": "SAME"
+    },
+    {
+      "query_str": "松下 锂电池 CR2 1个/个 销售单位：个 （锂电池\\CR2 3V-0.8Ah） （计量单位：个）",
+      "sku_name": "Panasonic松下CR2锂电池 EN 粒/（粒）",
+      "label": "SAME"
+    },
+    {
+      "query_str": "宁丰华 Ac树脂 Ac-50~100μm-R10 10支/盒 销售单位：盒 （Ac树脂\\50~100μm 10×2ml/支） （计量单位：盒）",
+      "sku_name": "宁丰华Ac树脂-50~100μm-R10 10×2ml/盒（单位：盒）",
+      "label": "SAME"
+    },
+    {
+      "query_str": "中辐院 防护服 ZFY-VSTPC-100 M 黑色 1件/件 销售单位：件 （防护服\\上装 钨聚合物 铅当量1.5mmpb 三级） （计量单位：个）",
+      "sku_name": "中辐院 ZFY-VSTPC-100-S 铅当量1.5mmpb 三级 黑色 防护服(计价单位：件)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "得胜（TAKSTAR） 功放机 EKA-403N 1个/个 销售单位：个 （功放机\\EKA-403N） （计量单位：个）",
+      "sku_name": "得胜 功放机 EKA-403N 定压定阻 四通道专业 高保真HIFI立体声纯后级功放 单位：台",
+      "label": "SAME"
+    },
+    {
+      "query_str": "飞越 数显真空计 VMV-1 1台/台 销售单位：台 （数显真空计\\0-10kPa ±5%） （计量单位：个）",
+      "sku_name": "飞越/VALUE-数显真空计 VMV-1",
+      "label": "SAME"
+    },
+    {
+      "query_str": "松下 伺服电机 MSMF202L1G6M 1个/个 销售单位：个 （伺服电机\\MSMF202L1G6M-AC200V/2kW 3000r/min） （计量单位：个）",
+      "sku_name": "松下 伺服电机 MSMF202L1G6M 1个/个 销售单位：个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-65A 1个/个 销售单位：个 （交流接触器\\LC1D-65A/11 AC220V） （计量单位：个）",
+      "sku_name": "施耐德 LC1D65A 施耐德(SCHNEIDER)交流接触器LC1D65A220V 计价单位:个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "SIDETE 螺纹塞规 M24x1.5-6H 1个/个 销售单位：个 （螺纹塞规\\M24×1.5-6H GCr15） （计量单位：个）",
+      "sku_name": "SIDETE螺纹塞规 Gcr15 高硬度耐磨损 M24x1.5-6H",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-09A 1个/个 销售单位：个 （交流接触器\\LC1D-09A/11 AC220V） （计量单位：个）",
+      "sku_name": "SCHNEIDER交流接触器LC1D系列接触器 220V交流接触器 电梯用接触器38 新款LC1D09 M7C(AC220V)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-12A 1个/个 销售单位：个 （交流接触器\\LC1D-12A/11 AC220V） （计量单位：个）",
+      "sku_name": "施耐德电气（Schneider Electric）施耐德Schneider交流接触器 LC LC1D12 AC220V(M7C)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "松下 锂电池 CR2 1个/个 销售单位：个 （锂电池\\CR2 3V-0.8Ah） （计量单位：个）",
+      "sku_name": "松下 CR2 锂电池 3V CR2",
+      "label": "SAME"
+    },
+    {
+      "query_str": "中辐院 防护服 ZFY-VSTPC-100 L 黑色 1件/件 销售单位：件 （防护服\\上装 钨聚合物 铅当量1.5mmpb 三级） （计量单位：个）",
+      "sku_name": "中辐院ZFY-VSTPC-100钨橡胶防护服无袖上衣L码（单位：件）上装 钨聚合物 铅当量1.5mmpb 三级",
+      "label": "SAME"
+    },
+    {
+      "query_str": "美和 手动葫芦 2t 8m 1个/个 销售单位：个 （手动葫芦\\2t 8m） （计量单位：个）",
+      "sku_name": "TOHO美和 手动葫芦 2t 8m （单位：个）",
+      "label": "SAME"
+    },
+    {
+      "query_str": "普联（TP-LINK） 交换机 TL-SG1005+ 1个/个 销售单位：个 （交换机\\10Gbps 5 接入层 10M/100M/1000Mbps） （计量单位：个）",
+      "sku_name": "普联（TP-LINK） 千兆百兆交换机 多种接口宿舍家用分流器 工业级交换机 网络网线分线器 即插即用 【5口千兆 塑壳】TL-SG1005+",
+      "label": "SAME"
+    },
+    {
+      "query_str": "博世(BOSCH) 直柄麻花钻头 Φ7 1个/个 销售单位：个 （直柄麻花钻头\\Φ7 高速钢） （计量单位：个）",
+      "sku_name": "博世 【博世，【博世】直柄麻花钻头\\7mm*109mm 售卖规格：1支",
+      "label": "SAME"
+    },
+    {
+      "query_str": "大华 控制键盘 DH-NKB5000 1个/个 销售单位：个 （控制键盘\\DH-NKB5000） （计量单位：个）",
+      "sku_name": "DH-NKB1000 / /DH-NKB5000/5200大华高清网络控制键盘 DH-NKB5000",
+      "label": "SAME"
+    },
+    {
+      "query_str": "美和 手动葫芦 0.5t 5m 1个/个 销售单位：个 （手动葫芦\\0.5t 5m） （计量单位：个）",
+      "sku_name": "TOHO美和 手动葫芦 0.5t 5m （单位：个）",
+      "label": "SAME"
+    },
+    {
+      "query_str": "美和 手动葫芦 2t 7m 1个/个 销售单位：个 （手动葫芦\\2t 7m） （计量单位：个）",
+      "sku_name": "TOHO美和 手动葫芦 2t 7m （单位：个）",
+      "label": "SAME"
+    },
+    {
+      "query_str": "优利德 角度水平仪 LM320C 1个/个 销售单位：个 （角度水平仪\\0-90° 精度±0.2° 分辨率0.05°） （计量单位：个）",
+      "sku_name": "UNI-T/优利德 倾角仪 LM320C 1台",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-09A 1个/个 销售单位：个 （交流接触器\\LC1D-09A/11 AC220V） （计量单位：个）",
+      "sku_name": "施耐德LC1D全新系列交流接触器220V/380V交流控制接触器LC1D09D等 LC1D09 AC220V",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-25A 1个/个 销售单位：个 （交流接触器\\LC1D-25A/11 AC220V） （计量单位：个）",
+      "sku_name": "施耐德  LC1D25 AC220V  交流接触器 带一开一闭触点 计价单位:个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "大华 控制键盘 DH-NKB5000 1个/个 销售单位：个 （控制键盘\\DH-NKB5000） （计量单位：个）",
+      "sku_name": "大华网络键盘DH-NKB5000",
+      "label": "SAME"
+    },
+    {
+      "query_str": "SIDETE 螺纹塞规 M82×2-6H 1个/个 销售单位：个 （螺纹塞规\\M82×2-6H GCr15） （计量单位：个）",
+      "sku_name": "SIDETE螺纹塞规 Gcr15 高硬度耐磨损 M82×2-6H",
+      "label": "SAME"
+    },
+    {
+      "query_str": "大西洋 不锈钢焊条 E308L-16 1kg/kg 销售单位：kg （不锈钢焊条\\E308L-16 Φ4.0 NB/T47018） （计量单位：千克）",
+      "sku_name": "大西洋 不锈钢焊条 E308L-16 1千克/千克 销售单位：千克",
+      "label": "SAME"
+    },
+    {
+      "query_str": "普联（TP-LINK） 交换机 TL-SG1005+ 1个/个 销售单位：个 （交换机\\10Gbps 5 接入层 10M/100M/1000Mbps） （计量单位：个）",
+      "sku_name": "TP-LINK/普联 5口千兆交换机 TL-SG1005+ 1个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "大西洋 不锈钢焊条 E308L-16 1kg/kg 销售单位：kg （不锈钢焊条\\E308L-16 Φ4.0 NB/T47018） （计量单位：千克）",
+      "sku_name": "大西洋/ATLANTIC 不锈钢焊条，E308L-16，A002，4.0mm 自贡大西洋 售卖规格：1千克",
+      "label": "SAME"
+    },
+    {
+      "query_str": "野盟 电焊网 DHW 0.5x12.7x12.7mm 1平方米/平方米 销售单位：平方米 （电焊网\\12.7×12.7 Φ0.50 304） （计量单位：平方米）",
+      "sku_name": "野盟 DHW 0.5x12.7x12.7 电焊网 单位:平方米",
+      "label": "SAME"
+    },
+    {
+      "query_str": "巨能 空心钻头 Φ54 1个/个 销售单位：个 （空心钻头\\Φ54 硬质合金） （计量单位：个）",
+      "sku_name": "巨能 空心钻头 Φ54mm 硬质合金（单位：个）",
+      "label": "SAME"
+    },
+    {
+      "query_str": "美和 手动葫芦 1t 5m 1个/个 销售单位：个 （手动葫芦\\1t 5m） （计量单位：个）",
+      "sku_name": "TOHO美和 手动葫芦 1t 5m （单位：个）",
+      "label": "SAME"
+    },
+    {
+      "query_str": "中辐院 防护服 ZFY-VSTPC-100 L 黑色 1件/件 销售单位：件 （防护服\\上装 钨聚合物 铅当量1.5mmpb 三级） （计量单位：个）",
+      "sku_name": "中辐院ZFY-VSTPC-100钨橡胶防护服无袖上衣L码(单位:件)上装 钨聚合物 铅当量1.5mmpb 三级",
+      "label": "SAME"
+    },
+    {
+      "query_str": "巨力 封车带 LS01 1根/根 销售单位：根 （封车带\\3t-6m） （计量单位：个）",
+      "sku_name": "巨力索具 LS01 3t-6m 拴紧器(计价单位：条)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "卡耐夫 侧入式雨水斗 Z43D 1个/个 销售单位：个 （侧入式雨水斗\\DN100 Q235A） （计量单位：个）",
+      "sku_name": "卡耐夫 Z43D 侧入式雨水斗 单位:个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "普联（TP-LINK） 交换机 TL-SG1005+ 1个/个 销售单位：个 （交换机\\10Gbps 5 接入层 10M/100M/1000Mbps） （计量单位：个）",
+      "sku_name": "普联（TP-LINK）5口8口千兆企业级以太网交换机 TL-SG1005+ 5口千兆 塑壳 交换器网线分线器分流器家用网络集线器",
+      "label": "SAME"
+    },
+    {
+      "query_str": "普联（TP-LINK） 交换机 TL-SG1005+ 1个/个 销售单位：个 （交换机\\10Gbps 5 接入层 10M/100M/1000Mbps） （计量单位：个）",
+      "sku_name": "TP-LINK/普联 全千兆交换机 TL-SG1005+ 5口 1个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "巨能 空心钻头 Φ60 1个/个 销售单位：个 （空心钻头\\Φ60 硬质合金） （计量单位：个）",
+      "sku_name": "巨能 空心钻头 Φ60mm 硬质合金（单位：个）",
+      "label": "SAME"
+    },
+    {
+      "query_str": "巨能 空心钻头 Φ90 1个/个 销售单位：个 （空心钻头\\Φ90 硬质合金） （计量单位：个）",
+      "sku_name": "巨能 空心钻头 Φ90mm 硬质合金（单位：个）",
+      "label": "SAME"
+    },
+    {
+      "query_str": "美和 手动葫芦 3t 5m 1个/个 销售单位：个 （手动葫芦\\3t 5m） （计量单位：个）",
+      "sku_name": "TOHO美和 手动葫芦 3t 5m （单位：个）",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-18A 1个/个 销售单位：个 （交流接触器\\LC1D-18A/11 AC220V） （计量单位：个）",
+      "sku_name": "施耐德  LC1D18 交流接触器 M7C 220V 计价单位:个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-25A 1个/个 销售单位：个 （交流接触器\\LC1D-25A/11 AC220V） （计量单位：个）",
+      "sku_name": "施耐德/SCHNEIDER-交流接触器 LC1D25A|AC220V",
+      "label": "SAME"
+    },
+    {
+      "query_str": "松下 锂电池 CR2 1个/个 销售单位：个 （锂电池\\CR2 3V-0.8Ah） （计量单位：个）",
+      "sku_name": "松下PANASONIC CR2 3V 照相机用锂电池 (单位:个)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "巨能 空心钻头 Φ53 1个/个 销售单位：个 （空心钻头\\Φ53 硬质合金） （计量单位：个）",
+      "sku_name": "巨能 空心钻头 Φ53mm 硬质合金（单位：个）",
+      "label": "SAME"
+    },
+    {
+      "query_str": "FACOM 扭力扳手 S.306A200 1个/个 销售单位：个 （扭力扳手\\公制40-200N.m 合金钢） （计量单位：个）",
+      "sku_name": "进口 法国FACOM 306A系列 可换棘轮头响声扭力扳手 扭矩扳手 现货 S.306A200（扭力 40-200N.m）",
+      "label": "SAME"
+    },
+    {
+      "query_str": "松下 伺服电机 MSMF202L1G6M 1个/个 销售单位：个 （伺服电机\\MSMF202L1G6M-AC200V/2kW 3000r/min） （计量单位：个）",
+      "sku_name": "松下 伺服电机 MSMF202L1G6M 1个/个 销售单位：个 （伺服电机\\MSMF202L1G6M-AC200V/2kW 3000r/min） （计量单位：个）",
+      "label": "SAME"
+    },
+    {
+      "query_str": "松下 锂电池 CR2 1个/个 销售单位：个 （锂电池\\CR2 3V-0.8Ah） （计量单位：个）",
+      "sku_name": "松下 Panasonic CR2 3V  锂电池 1粒卡 计价单位:个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "大西洋 不锈钢焊条 E308L-16 1kg/kg 销售单位：kg （不锈钢焊条\\E308L-16 Φ4.0 NB/T47018） （计量单位：千克）",
+      "sku_name": "大西洋不锈钢电焊条CHS102A022A302A402焊接304 316L 309白钢焊条 大西洋CHS002(E308L-16)1kg 4mm",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-65A 1个/个 销售单位：个 （交流接触器\\LC1D-65A/11 AC220V） （计量单位：个）",
+      "sku_name": "施耐德交流接触器220V 50安 65 新款原装 三相 380v单相 LC1D65A AC220V",
+      "label": "SAME"
+    },
+    {
+      "query_str": "施耐德(Schneider) 交流接触器 LC1D-25A 1个/个 销售单位：个 （交流接触器\\LC1D-25A/11 AC220V） （计量单位：个）",
+      "sku_name": "施耐德（Schneider）Schneider交流接触器 LC. LC1D25 AC220V(M7C)",
+      "label": "SAME"
+    },
+    {
+      "query_str": "飞越 数显真空计 VMV-1 1台/台 销售单位：台 （数显真空计\\0-10kPa ±5%） （计量单位：个）",
+      "sku_name": "RCJYZ  飞越VMV-1 数字式真空计 计价单位:块",
+      "label": "SAME"
+    },
+    {
+      "query_str": "永球(YONJOU) 气动隔膜泵 OBK-100TTF46 1个/个 销售单位：个 （气动隔膜泵\\40m3/h 硝酸溶液 常温/0.5MPa） （计量单位：个）",
+      "sku_name": "永球 OBK-100TTF46 气动隔膜泵 流量40m³/h 计价单位:个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "美和 手动葫芦 2t 6m 1个/个 销售单位：个 （手动葫芦\\2t 6m） （计量单位：个）",
+      "sku_name": "手拉葫芦/倒链/吊葫芦/起重葫芦/手动葫芦/起重葫芦美和牌1-10吨 2T6M单链",
+      "label": "SAME"
+    },
+    {
+      "query_str": "美和(TOHO) 圆形吊带 YT-8T-04 1条/条 销售单位：条 （圆形吊带\\8t-4m 聚酯纤维） （计量单位：个）",
+      "sku_name": "美和TOHO  圆形吊带8T YT-8T-04 1个",
+      "label": "SAME"
+    },
+    {
+      "query_str": "美和 手动葫芦 2t 6m 1个/个 销售单位：个 （手动葫芦\\2t 6m） （计量单位：个）",
+      "sku_name": "TOHO美和 手动葫芦 2t 6m （单位：个）",
+      "label": "SAME"
+    },
+    {
+      "query_str": "飞越 数显真空计 VMV-1 1台/台 销售单位：台 （数显真空计\\0-10kPa ±5%） （计量单位：个）",
+      "sku_name": "飞越数显真空计VMV-1真空电子高精度数字空调压力表表压计负压表 VMV-1",
+      "label": "SAME"
+    },
+    {
+      "query_str": "恒怡 活动扳手 HY-A06 1个/个 销售单位：个 （活动扳手\\公制6 铬钒钢） （计量单位：个）",
+      "sku_name": "恒怡活动扳手光柄活动扳手万能活口扳手工业级大开口板子多功能工具 6寸（HY-A06）",
+      "label": "SAME"
+    },
+    {
+      "query_str": "得力(deli） 手持式对讲机 DLB468 1个/个 销售单位：个 （手持式对讲机\\5W 非防爆 2500mAh） （计量单位：个）",
+      "sku_name": "得力/DELI-手持对讲机 DLB468",
+      "label": "SAME"
+    },
+    {
+      "query_str": "美和 手动葫芦 2t 4m 1个/个 销售单位：个 （手动葫芦\\2t 4m） （计量单位：个）",
+      "sku_name": "美和TOHO K-II手拉葫芦2T×4M",
+      "label": "SAME"
+    }
+  ],
+  "negative_examples": [
+    {
+      "query_str": "甲品牌 原厂电钻 XT100 单台 主商品品牌甲",
+      "sku_name": "乙品牌 电钻 XT100 单台 主商品品牌乙 非甲品牌产品",
+      "label": "NOT_SAME"
+    },
+    {
+      "query_str": "甲品牌 交流接触器 完整主型号 XT700 单个",
+      "sku_name": "甲品牌 交流接触器 完整主型号 XT701 单个",
+      "label": "NOT_SAME"
+    },
+    {
+      "query_str": "甲品牌 XQ800 抽水泵整机 包含泵体电机的完整设备",
+      "sku_name": "甲品牌 XQ800抽水泵用替换叶轮 只售叶轮零件 不含水泵整机",
+      "label": "NOT_SAME"
+    },
+    {
+      "query_str": "甲品牌 手工具三件完整套装 必须包含钳子剪刀和锤子 全套销售",
+      "sku_name": "甲品牌 手工具 仅销售一把锤子 不包含钳子剪刀 不是三件套装",
+      "label": "NOT_SAME"
+    }
+  ]
+}
