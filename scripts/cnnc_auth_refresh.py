@@ -1,14 +1,15 @@
 # -*- coding: utf-8 -*-
-"""CNNC 认证刷新运维/诊断入口（人工兜底专用）。
+"""CNNC 认证刷新运维/诊断与法定工作日定时维护入口。
 
 注意：日常生产中的认证刷新由 ``scripts/cnnc_auth_core.CnncAuthProvider``
 在业务请求路径上自动完成（AT 失效 → harvest OC → 换 AT → 验证 → 发布 →
-同步 cURL）。本脚本不再承担每日主流程，仅用于：
+同步 cURL）。本脚本不再承担每日业务主流程，用于：
 
     - 诊断：查看认证状态（--status，零网络零浏览器）
     - 人工兜底：SSO 会话存活但 AT 失效时强制刷新（--harvest，force 绕过
       SSO 冷却断路器）
     - 运维预检：发现/任务前确认凭证可用（--ensure）
+    - 法定工作日 18:00 维护（--scheduled-refresh-curl，不强制刷新或自动登录）
     - 登录后自动恢复（--login-and-recover，Dashboard 重登按钮的后台载荷）：
       阻塞等待浏览器 login 完成 → 自动 harvest → 换 AT → verify → publish
     - 离线自测：不触碰网络/浏览器验证 provider 刷新链（--selftest）
@@ -16,6 +17,7 @@
 用法:
     python scripts/cnnc_auth_refresh.py --harvest
     python scripts/cnnc_auth_refresh.py --refresh-curl
+    python scripts/cnnc_auth_refresh.py --scheduled-refresh-curl --preview
     python scripts/cnnc_auth_refresh.py --status
     python scripts/cnnc_auth_refresh.py --ensure
     python scripts/cnnc_auth_refresh.py --login-and-recover
@@ -31,6 +33,7 @@
           绝不冒充登录失败 rc=1）
     5     已有 CNNC 认证维护流程（重新登录恢复/cURL 刷新）在运行
           （跨进程认证维护锁被持有；零副作用退出）
+    6     定时维护日历/时钟/认证物理路径不安全；不触碰认证
 """
 
 from __future__ import annotations
@@ -40,9 +43,11 @@ import json
 import os
 import subprocess
 import sys
-from datetime import datetime, timezone
+import time
+from datetime import date, datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import urlparse
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -55,6 +60,8 @@ except ImportError:  # Direct invocation from scripts/（含命名空间 scripts
 
 
 ROOT = Path(__file__).resolve().parents[1]
+WORKDAY_CALENDAR_PATH = ROOT / "scripts" / "cnnc_workday_calendar.json"
+SCHEDULED_REFRESH_BUDGET_SECONDS = 240
 # 手动恢复结果工件（--login-and-recover 各 outcome 都写；status 路由只读合并）
 LOGIN_RECOVERY_RESULT_PATH = core.AUTH_DATA_DIR / "cnnc_login_recovery_result.json"
 # cURL 独立刷新操作结果工件（run_curl_refresh 各 outcome 都写；2026-09-10）
@@ -407,7 +414,7 @@ def run_curl_refresh(provider=None, result_path=None, lock_path=None,
     宽松语义不动）。
 
     business_date 权威值：参数优先；缺省用 Asia/Shanghai 今日
-    （_shanghai_today，禁用 utcnow）。trigger：manual | daily-preflight。
+    （_shanghai_today，禁用 utcnow）。trigger：manual | daily-preflight | scheduled-1800。
     自动路径将可选 deadline_monotonic 原样传到 provider 的验证/刷新共享预算；
     未指定时 provider 使用既有各阶段上限之和作为有限总预算。人工 force 不受影响。
     返回码：
@@ -504,6 +511,95 @@ def run_curl_refresh(provider=None, result_path=None, lock_path=None,
         return 0
     finally:
         lock.release()
+
+
+def is_china_workday(day: date, calendar_path: Path = WORKDAY_CALENDAR_PATH) -> bool:
+    """Use the reviewed annual calendar, never guess an unconfigured year."""
+    calendar = json.loads(Path(calendar_path).read_text(encoding="utf-8"))
+    if not isinstance(calendar, dict) or calendar.get("schema_version") != 1:
+        raise ValueError("Unsupported workday calendar schema")
+    if calendar.get("timezone") != "Asia/Shanghai":
+        raise ValueError("Workday calendar timezone must be Asia/Shanghai")
+    years = calendar.get("years")
+    year = years.get(str(day.year)) if isinstance(years, dict) else None
+    if not isinstance(year, dict):
+        raise ValueError(f"Workday calendar year {day.year} is not configured")
+    source = urlparse(str(year.get("source") or ""))
+    if source.scheme != "https" or not (source.hostname or "").endswith(".gov.cn"):
+        raise ValueError("Workday calendar requires an official source")
+    dates = {}
+    for field in ("holidays", "makeup_workdays"):
+        values = year.get(field)
+        if not isinstance(values, list):
+            raise ValueError(f"Workday calendar {field} must be a list")
+        parsed = set()
+        for value in values:
+            if not isinstance(value, str):
+                raise ValueError("Workday calendar dates must be ISO strings")
+            item = date.fromisoformat(value)
+            if item.isoformat() != value or item.year != day.year or item in parsed:
+                raise ValueError("Invalid or duplicate workday calendar date")
+            parsed.add(item)
+        dates[field] = parsed
+    if dates["holidays"] & dates["makeup_workdays"]:
+        raise ValueError("Conflicting workday calendar dates")
+    return day in dates["makeup_workdays"] or (day.weekday() < 5 and day not in dates["holidays"])
+
+
+def run_scheduled_curl_refresh(*, now: datetime | None = None,
+                               calendar_path: Path = WORKDAY_CALENDAR_PATH,
+                               preview: bool = False, provider=None,
+                               result_path=None, lock_path=None) -> int:
+    """Daily 18:00 wakeups filter statutory workdays before any auth side effect."""
+    now = now if now is not None else datetime.now(ZoneInfo("Asia/Shanghai"))
+    if now.utcoffset() is None:
+        print("SCHEDULE_CLOCK_INVALID: timezone-aware clock required", file=sys.stderr)
+        return 6
+    local = now.astimezone(ZoneInfo("Asia/Shanghai"))
+    business_date = local.date().isoformat()
+    try:
+        workday = is_china_workday(local.date(), calendar_path)
+    except (OSError, ValueError, TypeError) as exc:
+        print(f"WORKDAY_CALENDAR_UNAVAILABLE year={local.year} error={type(exc).__name__}",
+              file=sys.stderr)
+        return 6
+    due = workday and local.hour == 18
+    if preview:
+        print(json.dumps({
+            "preview": True, "business_date": business_date, "timezone": "Asia/Shanghai",
+            "is_workday": workday, "due": due,
+            "expected_curl_files": [path.name for path in core.CURL_SYNC_FILES],
+        }))
+        return 0
+    if not due:
+        reason = "NON_WORKDAY" if not workday else "OUTSIDE_1800"
+        print(f"SCHEDULED_CURL_REFRESH_SKIP business_date={business_date} reason={reason}")
+        return 0
+    state_path = Path(getattr(provider, "state_path", core.DEFAULT_STATE_PATH))
+    state_lock = state_path.with_name(f".{state_path.name}.refresh.lock")
+    paths = [
+        result_path if result_path is not None else CURL_REFRESH_RESULT_PATH,
+        lock_path or AUTH_MAINTENANCE_LOCK_PATH, state_path, state_lock,
+        state_lock.with_name(state_lock.name + ".meta.json"),
+        getattr(provider, "ledger_path", core.DEFAULT_LEDGER_PATH),
+        *getattr(provider, "curl_files", core.CURL_SYNC_FILES),
+    ]
+    pause = getattr(provider, "prewarm_pause_path", DEFAULT_PAUSE_PATH)
+    if pause is not None:
+        paths.append(pause)
+    try:
+        for target in paths:
+            resolved = Path(target).resolve()
+            if os.name == "nt" and resolved.drive.upper() != "E:":
+                raise ValueError("Scheduled auth paths must physically resolve to E drive")
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"SCHEDULE_PATH_UNSAFE error={type(exc).__name__}", file=sys.stderr)
+        return 6
+    return run_curl_refresh(
+        provider=provider, result_path=result_path, lock_path=lock_path,
+        trigger="scheduled-1800", business_date=business_date,
+        deadline_monotonic=time.monotonic() + SCHEDULED_REFRESH_BUDGET_SECONDS,
+    )
 
 
 # ensure_daily_curl_fresh 的 runner 返回码 → guard 状态映射（与 run_curl_refresh
@@ -727,7 +823,7 @@ def main(argv: list[str] | None = None) -> int:
         prog="cnnc_auth_refresh.py",
         description=(
             "CNNC 认证刷新运维/诊断入口。日常生产由 CnncAuthProvider 自动刷新，"
-            "本脚本仅用于诊断与人工兜底。"
+            "本脚本提供诊断、人工兜底与法定工作日 18:00 定时维护。"
         ),
     )
     group = parser.add_mutually_exclusive_group(required=True)
@@ -742,6 +838,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="独立 cURL 刷新操作（严格 cURL 后置核验+认证维护锁+结果工件）",
     )
+    group.add_argument(
+        "--scheduled-refresh-curl", action="store_true",
+        help="法定工作日 18:00 自动核验并按需刷新/同步全部中核 cURL",
+    )
+    parser.add_argument("--preview", action="store_true", help="定时维护只读计划，不触碰认证")
     group.add_argument(
         "--status",
         action="store_true",
@@ -763,6 +864,8 @@ def main(argv: list[str] | None = None) -> int:
         help="离线自测（不走网络/浏览器）",
     )
     args = parser.parse_args(argv)
+    if args.preview and not args.scheduled_refresh_curl:
+        parser.error("--preview requires --scheduled-refresh-curl")
 
     if args.selftest:
         return run_selftest()
@@ -770,6 +873,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_harvest()
     if args.refresh_curl:
         return run_curl_refresh(trigger="manual")
+    if args.scheduled_refresh_curl:
+        return run_scheduled_curl_refresh(preview=args.preview)
     if args.ensure:
         return cmd_ensure()
     if args.login_and_recover:

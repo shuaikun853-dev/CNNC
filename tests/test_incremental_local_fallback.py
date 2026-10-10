@@ -1274,6 +1274,110 @@ def test_crawler_output_maps_zero_and_rejects_duplicate_foreign_or_missing(tmp_p
         read_crawler_output(missing, "nbdeli", [url])
 
 
+@pytest.mark.parametrize("site,url", [
+    ("nbdeli", "https://b2b.nbdeli.com/pcweb/detail?sku=1"),
+    ("guangbo", "https://btob.guangbo.net/item/1"),
+    ("officemate", "https://officemate.cn/item/1"),
+    ("lxwlmall", "https://www.lxwlmall.com/detail?skuNo=1"),
+    ("qstbg", "https://www.qstbg.com/item/1"),
+    ("ycw", "https://www.ycw.cn/item/1"),
+    ("comix", "https://comix.com.cn/7982523.html"),
+    ("tima", "https://www.tima365.com/item/1"),
+])
+@pytest.mark.parametrize("reason", ["商品不存在", "商品已下架", ""])
+def test_crawler_not_found_is_zero_with_unavailable_evidence(tmp_path, site, url, reason):
+    output = tmp_path / "unavailable.xlsx"
+    write_output(output, [["1", "", None, url, "NOT_FOUND", reason]])
+    outcome = read_crawler_output(output, site, [url])[url]
+
+    assert "result" in outcome
+    result = outcome["result"]
+    assert result["page_price_value"] == Decimal("0")
+    assert result["page_price_status"] == "PRICE_IS_ZERO"
+    assert result["page_price_source"].startswith(f"本地兜底:{site}:NOT_FOUND:")
+    if reason:
+        assert reason in result["page_price_source"]
+    assert "error" not in outcome
+
+
+def test_crawler_not_found_with_numeric_product_code_is_still_zero(tmp_path):
+    url = "https://comix.com.cn/500.html"
+    output = tmp_path / "unavailable.xlsx"
+    write_output(output, [["500", "", None, url, "NOT_FOUND", "商品编码500已下架"]])
+    outcome = read_crawler_output(output, "comix", [url])[url]
+    assert "result" in outcome
+    assert outcome["result"]["page_price_value"] == Decimal("0")
+    assert outcome["result"]["page_price_status"] == "PRICE_IS_ZERO"
+
+
+@pytest.mark.parametrize("status,reason", [
+    ("FAILED", "商品已下架"),
+    ("UNKNOWN", "商品不存在"),
+    ("SKIPPED_RISK", "验证码"),
+    ("FAILED", "HTTP 403"),
+    ("FAILED", "NETWORK TIMEOUT"),
+    ("NOT_FOUND", "HTTP 403"),
+    ("NOT_FOUND", "HTTP 405"),
+    ("NOT_FOUND", "AUTH_ERROR: 登录失效"),
+    ("NOT_FOUND", "CAPTCHA 验证码"),
+    ("NOT_FOUND", "NETWORK TIMEOUT"),
+    ("NOT_FOUND", "ACCESS_DENIED: 商品已下架"),
+    ("NOT_FOUND", "访问受限，商品不存在"),
+    ("NOT_FOUND", "WAF challenge: 商品已下架"),
+    ("NOT_FOUND", "net::ERR_CONNECTION_RESET"),
+    ("NOT_FOUND", "FORBIDDEN: 商品不存在"),
+    ("NOT_FOUND", "Connection closed: 商品已下架"),
+    ("NOT_FOUND", "连接失败：商品不存在"),
+    ("NOT_FOUND", "HTTP 429: 商品已下架"),
+    ("NOT_FOUND", "HTTP 502: 商品不存在"),
+    ("NOT_FOUND", "HTTP Error 503: 商品不存在"),
+    ("NOT_FOUND", "HTTP status 429: 商品已下架"),
+])
+def test_unavailable_failure_is_not_zero(tmp_path, status, reason):
+    url = "https://comix.com.cn/7982523.html"
+    output = tmp_path / "failure.xlsx"
+    write_output(output, [["1", "", None, url, status, reason]])
+    outcome = read_crawler_output(output, "comix", [url])[url]
+
+    assert "result" not in outcome
+    assert outcome["error"]
+
+
+@pytest.mark.parametrize("remote_state", ["SUBMITTED", "SUBMIT_UNKNOWN", "MANUAL_REQUIRED"])
+def test_unavailable_local_result_finishes_crawl_and_clears_remote_blocker(tmp_path, remote_state):
+    store, token, rows, job = setup_work(tmp_path, mall="comix")
+    url = "https://comix.com.cn/7982523.html"
+    with sqlite3.connect(store.path) as connection:
+        connection.execute("UPDATE crawl_work SET exact_url=? WHERE id=?", (url, rows[0]["id"]))
+    output = tmp_path / "unavailable.xlsx"
+    write_output(output, [["7982523", "", None, url, "NOT_FOUND", "商品不存在或已下架"]])
+
+    def execute(claims):
+        parsed = read_crawler_output(output, "comix", [claim["exact_url"] for claim in claims])
+        return {claim["id"]: parsed[claim["exact_url"]] for claim in claims}
+
+    metrics = run_incremental_local_fallback(
+        store, token, now=at(8, 30), tick_id="unavailable",
+        final_remote_check=checked_jobs, execute=execute,
+    )
+    assert metrics["success"] == 1 and metrics["failed"] == 0
+    assert store.list_local_fallback_work(token)[0]["state"] == "SUCCESS"
+    crawl = store.get_crawl_work(rows[0]["id"])
+    assert crawl["state"] == "SUCCESS"
+    result = json.loads(crawl["result_json"])
+    assert Decimal(result["page_price_value"]) == Decimal("0")
+    assert result["page_price_status"] == "PRICE_IS_ZERO"
+    assert "商品不存在或已下架" in result["page_price_source"]
+
+    with sqlite3.connect(store.path) as connection:
+        connection.execute("UPDATE remote_jobs SET state=? WHERE id=?", (remote_state, job["id"]))
+    backlog = _backlog(store, token, [])
+    assert backlog["crawl_pending"] == 0
+    assert backlog["remote_pending"] == 0
+    assert backlog["remote_unknown"] == 0
+    assert backlog["remote_manual"] == 0
+
+
 def test_crawler_output_rejects_malformed_xlsx(tmp_path):
     path = tmp_path / "malformed.xlsx"
     path.write_bytes(b"not a zip workbook")

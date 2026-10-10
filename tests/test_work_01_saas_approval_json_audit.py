@@ -2912,7 +2912,7 @@ class TestRunMultiSiteFallback:
         return crawler_root, runtime_dir, review, summary
 
     @staticmethod
-    def _single_output_runner(url, price):
+    def _single_output_runner(url, price, *, status="SUCCESS", reason=None):
         def runner(argv, _cwd, _env):
             manifest = load_workbook(Path(argv[-1]), data_only=True, read_only=True)
             try:
@@ -2927,7 +2927,7 @@ class TestRunMultiSiteFallback:
                 "商城商品编码", "商品标题", "商品价格",
                 "商品链接", "采集状态", "失败原因",
             ])
-            sheet.append(["SKU", "测试商品", price, url, "SUCCESS", None])
+            sheet.append(["SKU", "测试商品", price, url, status, reason])
             workbook.save(output_path)
             return 0
 
@@ -3270,6 +3270,108 @@ class TestRunMultiSiteFallback:
 
         assert result["results_by_url"][url]["page_price_status"] == "PRICE_IS_ZERO"
         assert result["results_by_url"][url]["page_price_value"] == Decimal("0")
+
+    @pytest.mark.parametrize("site,url", [
+        ("nbdeli", "https://b2b.nbdeli.com/pcweb/detail?sku=1"),
+        ("guangbo", "https://btob.guangbo.net/item/1"),
+        ("officemate", "https://officemate.cn/item/1"),
+        ("lxwlmall", "https://www.lxwlmall.com/detail?skuNo=1"),
+        ("qstbg", "https://www.qstbg.com/item/1"),
+        ("ycw", "https://www.ycw.cn/item/1"),
+        ("comix", "https://comix.com.cn/7982523.html"),
+        ("tima", "https://www.tima365.com/item/1"),
+        ("zdet", "https://b.zdet.net/mall/item?id=1"),
+    ])
+    def test_not_found_output_is_zero_with_unavailable_evidence(self, tmp_path, site, url):
+        output = tmp_path / "unavailable.xlsx"
+        book = Workbook()
+        book.active.append(["商品价格", "商品链接", "采集状态", "失败原因"])
+        book.active.append([None, url, "NOT_FOUND", "商品不存在或已下架"])
+        book.save(output)
+
+        result = excel_audit_mod._read_multi_site_fallback_output(
+            output, site, expected_urls=[url],
+        )[url]
+        assert result["page_price_value"] == Decimal("0")
+        assert result["page_price_status"] == "PRICE_IS_ZERO"
+        assert "NOT_FOUND" in result["page_price_source"]
+        assert "商品不存在或已下架" in result["page_price_source"]
+
+    def test_not_found_with_numeric_product_code_is_still_zero(self, tmp_path):
+        url = "https://comix.com.cn/500.html"
+        output = tmp_path / "unavailable.xlsx"
+        book = Workbook()
+        book.active.append(["商品价格", "商品链接", "采集状态", "失败原因"])
+        book.active.append([None, url, "NOT_FOUND", "商品编码500已下架"])
+        book.save(output)
+        result = excel_audit_mod._read_multi_site_fallback_output(
+            output, "comix", expected_urls=[url],
+        )[url]
+        assert result["page_price_value"] == Decimal("0")
+        assert result["page_price_status"] == "PRICE_IS_ZERO"
+
+    @pytest.mark.parametrize("status,reason", [
+        ("FAILED", "商品已下架"),
+        ("UNKNOWN", "商品不存在"),
+        ("SKIPPED_RISK", "验证码"),
+        ("FAILED", "HTTP 403"),
+        ("FAILED", "NETWORK TIMEOUT"),
+        ("NOT_FOUND", "HTTP 403"),
+        ("NOT_FOUND", "HTTP 405"),
+        ("NOT_FOUND", "AUTH_ERROR: 登录失效"),
+        ("NOT_FOUND", "CAPTCHA 验证码"),
+        ("NOT_FOUND", "NETWORK TIMEOUT"),
+        ("NOT_FOUND", "ACCESS_DENIED: 商品已下架"),
+        ("NOT_FOUND", "访问受限，商品不存在"),
+        ("NOT_FOUND", "WAF challenge: 商品已下架"),
+        ("NOT_FOUND", "net::ERR_CONNECTION_RESET"),
+        ("NOT_FOUND", "FORBIDDEN: 商品不存在"),
+        ("NOT_FOUND", "Connection closed: 商品已下架"),
+        ("NOT_FOUND", "连接失败：商品不存在"),
+        ("NOT_FOUND", "HTTP 429: 商品已下架"),
+        ("NOT_FOUND", "HTTP 502: 商品不存在"),
+        ("NOT_FOUND", "HTTP Error 503: 商品不存在"),
+        ("NOT_FOUND", "HTTP status 429: 商品已下架"),
+    ])
+    def test_unavailable_failure_output_does_not_become_zero(self, tmp_path, status, reason):
+        url = "https://comix.com.cn/7982523.html"
+        output = tmp_path / "failure.xlsx"
+        book = Workbook()
+        book.active.append(["商品价格", "商品链接", "采集状态", "失败原因"])
+        book.active.append([None, url, status, reason])
+        book.save(output)
+
+        result = excel_audit_mod._read_multi_site_fallback_output(
+            output, "comix", expected_urls=[url],
+        )[url]
+        assert result["page_price_value"] is None
+        assert result["page_price_status"] != "PRICE_IS_ZERO"
+
+    @pytest.mark.parametrize("reason", ["商品不存在", "商品已下架", ""])
+    def test_unavailable_resume_finishes_with_zero_in_final_workbook(self, tmp_path, monkeypatch, reason):
+        url = "https://comix.com.cn/7982523.html"
+        crawler_root, runtime_dir, review, summary = self._plan(
+            tmp_path, monkeypatch, {"comix": [url]},
+        )
+        result = excel_audit_mod.resume_multi_site_fallback(
+            manifest_path=Path(summary["manifest_path"]), review_xlsx=review,
+            output_xlsx=runtime_dir / "final.xlsx",
+            expected_count=summary["candidate_count"], expected_sha256=summary["plan_sha256"],
+            crawler_root=crawler_root,
+            runner=self._single_output_runner(url, None, status="NOT_FOUND", reason=reason),
+        )
+        assert result["unresolved"] == 0
+        book = load_workbook(runtime_dir / "final.xlsx", data_only=True)
+        try:
+            sheet = book["record_results"]
+            headers = [cell.value for cell in sheet[1]]
+            price = sheet.cell(2, headers.index(_display_header("page_price_value")) + 1).value
+            assert price is not None and Decimal(str(price)) == Decimal("0")
+            assert sheet.cell(2, headers.index(_display_header("page_price_status")) + 1).value == "价格为0"
+            assert "NOT_FOUND" in sheet.cell(2, headers.index(_display_header("page_price_source")) + 1).value
+        finally:
+            book.close()
+        assert "状态：COMPLETE" in (runtime_dir / "BATCH_STATE.md").read_text(encoding="utf-8")
 
     def test_supported_fallback_success_but_other_pending_row_is_not_complete(
         self, tmp_path, monkeypatch,

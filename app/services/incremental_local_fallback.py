@@ -19,7 +19,7 @@ from openpyxl import Workbook, load_workbook
 
 from app.services.daily_audit_store import DailyAuditStore, LeaseToken, LeaseUnavailable
 from app.services.global_crawler_lock import global_crawler_lock
-from app.services.page_price_semantics import valid_page_price_result
+from app.services.page_price_semantics import confirmed_crawler_unavailable, valid_page_price_result
 from app.services.submit_reconcile_policy import submit_absence_ready
 from scripts.filesystem_safety import is_reparse_point
 
@@ -281,18 +281,23 @@ def read_crawler_output(
                 raise ValueError(f"本地 crawler 输出 URL 与站点不匹配: {site} {url}")
             status = str(values[index["采集状态"]] or "").strip().upper()
             reason = str(values[index["失败原因"]] or "").strip()
-            if status == "SUCCESS":
-                try:
-                    price = Decimal(str(values[index["商品价格"]]))
-                except (InvalidOperation, TypeError, ValueError) as exc:
-                    raise ValueError(f"本地 crawler SUCCESS 价格非法: {url}") from exc
-                if not price.is_finite() or price < 0:
-                    raise ValueError(f"本地 crawler SUCCESS 价格非法: {url}")
+            if status == "SUCCESS" or confirmed_crawler_unavailable(status, reason):
+                source = f"本地兜底:{site}"
+                if status == "NOT_FOUND":
+                    price = Decimal("0")
+                    source += f":NOT_FOUND:{reason or '商品不存在或已下架'}"
+                else:
+                    try:
+                        price = Decimal(str(values[index["商品价格"]]))
+                    except (InvalidOperation, TypeError, ValueError) as exc:
+                        raise ValueError(f"本地 crawler SUCCESS 价格非法: {url}") from exc
+                    if not price.is_finite() or price < 0:
+                        raise ValueError(f"本地 crawler SUCCESS 价格非法: {url}")
                 results[url] = {
                     "result": {
                         "page_price_value": price,
                         "page_price_status": "PRICE_IS_ZERO" if price == 0 else "OK",
-                        "page_price_source": f"本地兜底:{site}",
+                        "page_price_source": source,
                         "page_sku_id": str(values[sku_index] or "").strip() if sku_index is not None else "",
                         "page_title": str(values[title_index] or "").strip() if title_index is not None else "",
                     }

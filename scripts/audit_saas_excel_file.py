@@ -42,6 +42,7 @@ from openpyxl.utils import get_column_letter
 from app.schemas.workflow import SaasSameProductApprovalItem, WorkflowAction
 from app.services import saas_audit_core as _audit_core
 from app.services import zhaoshang_result_adapter as _zhaoshang_results
+from app.services.page_price_semantics import confirmed_crawler_unavailable
 from app.services.legacy_zhaoshang_adapter import (
     CnncLegacyZhaoshangAdapter,
     CrawlRequest,
@@ -2229,10 +2230,10 @@ def _read_multi_site_fallback_output(
                     )
                 page_status = "PRICE_IS_ZERO" if price == 0 else "OK"
                 page_value = price
-            elif status == "NOT_FOUND":
-                page_status = "NO_RESULT"
-                page_value = None
-                source = f"{source}:{reason or '商品不存在'}"
+            elif confirmed_crawler_unavailable(status, reason):
+                page_status = "PRICE_IS_ZERO"
+                page_value = Decimal("0")
+                source = f"{source}:NOT_FOUND:{reason or '商品不存在或已下架'}"
             else:
                 page_status = status if status else "FAILED"
                 page_value = None

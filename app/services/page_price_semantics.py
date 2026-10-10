@@ -2,11 +2,33 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any, Mapping, Sequence
 
 FORCE_CLOSEOUT_MISSING_PRICE_LIMIT = 30
+
+
+def confirmed_crawler_unavailable(status: str, reason: str) -> bool:
+    """Only authoritative crawler unavailability is a business zero price."""
+    if str(status or "").strip().upper() != "NOT_FOUND":
+        return False
+    diagnostic = str(reason or "").upper()
+    failures = (
+        "RISK", "CAPTCHA", "LOGIN", "AUTH", "NETWORK", "TIMEOUT", "TEMPORARY",
+        "DENIED", "FORBIDDEN", "WAF", "CHALLENGE", "ERR_", "CONNECTION",
+        "验证码", "登录", "认证", "风控", "网络", "超时", "访问受限", "权限", "连接失败",
+    )
+    return not (
+        any(marker in diagnostic for marker in failures)
+        or re.search(r"(?<!\d)(?:401|403|405)(?!\d)", diagnostic)
+        or re.search(
+            r"(?:^|\bHTTP(?:/\d(?:\.\d)?)?(?:\s+(?:ERROR|STATUS))?\s*[:=]?\s*)"
+            r"(?:407|408|429|5\d{2})(?!\d)",
+            diagnostic,
+        )
+    )
 
 
 def crawl_identity(row: Mapping[str, Any]) -> tuple[str, str, str]:

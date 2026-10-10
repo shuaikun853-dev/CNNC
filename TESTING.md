@@ -22,20 +22,20 @@ python -m pytest tests -q
 不要在文档中长期写死测试总数；以收集命令实时输出为准。`StarletteDeprecationWarning` 和本机 requests 依赖兼容警告目前不等于测试失败，但应在升级依赖时单独处理。
 
 ### 按改动范围
-
 ```powershell
 # 第一步审计、模型、Excel、cURL、爬价回填及 multi-site 并发 claim/锁定 final/SUCCESS 价格/全表终态/双 Git 门禁（全 fake worker）
 python -m pytest tests\test_work_01_saas_approval_json_audit.py -q
-
+# 下架/不存在 NOT_FOUND → 业务零价 → 完成；保留证据，清除陈旧远端 blocker，认证/风控/网络错误仍留空（全 fake worker/tmp SQLite）
+python -m pytest tests\test_incremental_local_fallback.py tests\test_work_01_saas_approval_json_audit.py -k "not_found or unavailable" -q
 # SaaS / 招商局 Token 初始化、Rotation、原子保存、并发锁和只读 401 单次重试
 python -m pytest tests\test_auth_manager.py -q
-
+# 中核法定工作日 18:00 维护：官方调休日历、未知年份 fail-closed、三份 cURL 全同步、互斥与有限预算、预览零写、fake Scheduler；生产发布/注册/自然验收另行授权。
+python -m pytest tests\test_cnnc_curl_refresh_schedule.py tests\test_cnnc_curl_refresh.py tests\test_cnnc_daily_curl_guard.py tests\test_cnnc_auth_provider_autorenew.py tests\test_cnnc_auth_recover.py tests\test_cnnc_auth_write_amplification.py -q
+# 安装/预览/验收见 docs/runbooks/CNNC_CURL_REFRESH_SCHEDULE.md；执行前 parser 校验新增 .ps1（含物理路径 guard），E→E/E→C junction 只做预览验证，TEMP/TMP、Python/包缓存和 pytest --basetemp 全部指向 E 盘。
 # 第一步审计后受控驳回/通过（仅测试替身，不调真实写接口）
 python -m pytest tests\test_reject_saas_audit_excel.py tests\test_approve_saas_audit_excel.py -q
-
 # SaaS 文档 ID 受控价格补推（仅测试替身，不调真实写接口）
 python -m pytest tests\test_push_saas_commodity_price.py -q --basetemp=.pytest_tmp_push_controlled
-
 # 第二步状态判定和 Excel
 python -m pytest tests\test_export_current_monitor_status.py -q
 
@@ -157,7 +157,7 @@ Get-ChildItem runtime -Recurse -Filter BATCH_STATE.md |
 - 招商局单商城模板必须有商品编码；URL 可空，仅 URL 无商品编码必须拒绝；有 URL 时商城分组以域名为准。
 - “已提优”都有 `affected_rows>0`；已按精确主键范围确认全为 `-1` 的幂等状态单独统计且不冒充本次提优。`task_status=00/01/02` 都不影响 priority 更新资格，完成任务也必须回读确认全部精确有效行均为 `-1`。
 - 同一 taskNumber 可对应多个商城；测试必须证明以配置 mall code、taskNumber、marker create_time 窗口定位子任务，并且 UPDATE 只含目标 `task_id` 主键。
-- 页面价 0 使用 `PRICE_IS_ZERO`/“价格为0”并整行高亮。
+- 页面价 0 使用 `PRICE_IS_ZERO`/“价格为0”并整行高亮；商城明确 `NOT_FOUND` 的下架/不存在也按业务零价完成、来源保留原证据，不增加缺价和 remote blocker。认证/验证码/401/403/405/超时以及 `FAILED`/`UNKNOWN` 即使提及下架也不得转 0；客户详情或远端任务查询的 `NOT_FOUND` 不受此商城结果规则影响。
 - 任意后补价格都重新计算 `page_vs_customer_check`、`price_changed`、`over_30pct`、`final_decision`。
 - 缺价时先有清单和授权门，未授权不启动本地脚本。大江 exact `b.zdet.net` URL 不进招商局，只在完整 STEP_1 的 multi-site manifest 候选数/SHA-256 二次授权后进入固定 revision 的 `zdet` 脚本；不将它加入固定 8 站增量自动范围。
 - multi-site 首轮只生成 review/manifest 并锁定候选数、清单及文件 SHA-256、已审查 Git 提交 `08abb74089cfa9007dc6f6ddc850f9fd41990a24`，设 `WAITING_USER`且零爬取；计划失败只用 review 恢复入口，不重跑第一步；二次授权后的独立续跑不重跑招商局，不继承认证/模型/数据库密钥，并严格对账每站输入输出；初始化/建任务/启用/提优证据异常、exit 2/3、部分/外来/重复输出都不生成 formal final，也不自动重跑。
