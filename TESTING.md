@@ -23,8 +23,8 @@ python -m pytest tests -q
 
 ### 按改动范围
 ```powershell
-# 第一步审计、模型、Excel、cURL、爬价回填及 multi-site 并发 claim/锁定 final/SUCCESS 价格/全表终态/双 Git 门禁（全 fake worker）
-python -m pytest tests\test_work_01_saas_approval_json_audit.py -q
+# 第一步审计、Excel/multi-site 安全门；人工模型逐条 fsync、真实 run_main 后续商城失败/并发技术失败仍保留成功回包，独立输入读回、去重/损坏/漂移/原子预留/写盘失败（全 fake worker/model）
+python -m pytest tests\test_manual_title_checkpoint.py tests\test_model_parallel_batches.py tests\test_work_01_saas_approval_json_audit.py -q
 # 下架/不存在 NOT_FOUND → 业务零价 → 完成；保留证据，清除陈旧远端 blocker，认证/风控/网络错误仍留空（全 fake worker/tmp SQLite）
 python -m pytest tests\test_incremental_local_fallback.py tests\test_work_01_saas_approval_json_audit.py -k "not_found or unavailable" -q
 # SaaS / 招商局 Token 初始化、Rotation、原子保存、并发锁和只读 401 单次重试
@@ -44,7 +44,7 @@ python -m pytest tests\test_step3_manual_batch.py tests\test_manual_zhaoshang_ba
 # 招商局当前任务优先级保护（含 commit 期间 task_status 漂移仅观测、task-id/is_valid/weight 回读继续 fail-closed）
 python -m pytest tests\test_zhaoshang_priority_boost.py tests\test_zhaoshang_resume_modes.py -q
 
-# 招商局 batch fast path（含 STEP1/STEP3 人工入口 Batch-first、正常请求零 legacy create、unsupported URL 逐条 fallback、exact executeNumber/PK、单 schema、02/03 终态竞态仍要求全部精确有效行 `weight_type=-1`、UPDATE 不按 `task_status` 过滤且非幂等更新必须 `affected_rows == 待更新主键数`、priority/harvest 独立预算、旧 SQLite migration、事务回滚、SQL 价格/title 语义、nbdeli-only 数字 `PCS` 等价、qstbg/lxwlmall 严格 URL 变体、mymro/ofs submitted URL code 身份、jslink→nbdeli 新建规范化、source_id scoped executeNumber→唯一 crawl_work、durable mixed harvest 和跨 tick/崩溃恢复；全 fake DB/HTTP/本地 SQLite）：`python -m pytest tests\test_manual_zhaoshang_batch.py tests\test_step1_manual_batch.py tests\test_step3_manual_batch.py tests\test_batch_zhaoshang_priority.py tests\test_batch_zhaoshang_adapter.py tests\test_batch_sql_result_adapter.py tests\test_daily_audit_store.py tests\test_incremental_price_audit.py tests\test_incremental_audit_runtime.py tests\test_legacy_zhaoshang_adapter.py tests\test_customer_prewarm_discovery.py -k "batch or priority or submit_unknown or sql_result or jslink or hybrid or manual" -q`
+# 招商局 batch fast path（含 STEP1/STEP3 人工入口 Batch-first、正常请求零 legacy create、unsupported URL 逐条 fallback、exact executeNumber/PK、单 schema、02/03 终态竞态仍要求全部精确有效行 `weight_type=-1`、UPDATE 不按 `task_status` 过滤且非幂等更新必须 `affected_rows == 待更新主键数`、priority/harvest 独立预算、3 SUCCESS + 2 MANUAL_REQUIRED 保留 durable CONFIRMED，缺失证据/未知提交/成功采集不得冒充提优、旧 SQLite migration、事务回滚、SQL 价格/title 语义、nbdeli-only 数字 `PCS` 等价、qstbg/lxwlmall 严格 URL 变体、mymro/ofs submitted URL code 身份、jslink→nbdeli 新建规范化、source_id scoped executeNumber→唯一 crawl_work、durable mixed harvest 和跨 tick/崩溃恢复；全 fake DB/HTTP/本地 SQLite）：`python -m pytest tests\test_manual_zhaoshang_batch.py tests\test_step1_manual_batch.py tests\test_step3_manual_batch.py tests\test_batch_zhaoshang_priority.py tests\test_batch_zhaoshang_adapter.py tests\test_batch_sql_result_adapter.py tests\test_daily_audit_store.py tests\test_incremental_price_audit.py tests\test_incremental_audit_runtime.py tests\test_legacy_zhaoshang_adapter.py tests\test_customer_prewarm_discovery.py -k "batch or priority or submit_unknown or sql_result or jslink or hybrid or manual" -q`
 # 旧诊断和工作流安全边界
 python -m pytest tests\test_safety_guard.py tests\test_scope_guard.py tests\test_workflow_scope_guard.py -q
 python -m pytest tests\test_cnnc_auth_browser_harvest.py tests\test_cnnc_auth_browser_login_autofill.py tests\test_cnnc_auth_browser_tmp_root.py -q  # E 盘 Profile 根不可用即失败；孤儿清理须验证 owner、进程创建时间和 Chrome 引用，未知旧目录保留

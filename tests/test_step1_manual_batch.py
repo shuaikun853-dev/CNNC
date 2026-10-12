@@ -1,6 +1,7 @@
 from pathlib import Path
 
 from openpyxl import Workbook
+import pytest
 
 from scripts import audit_saas_excel_file as step1
 
@@ -220,6 +221,29 @@ def test_step1_terminal_batch_failure_preserves_confirmed_priority_evidence(tmp_
 
     assert result["京东"]["ok"] is False
     assert result["京东"]["priority_state"] == "batch_lifecycle_confirmed"
+
+
+@pytest.mark.parametrize("state", ["SUCCESS", "NO_RESULT"])
+def test_terminal_result_without_priority_proof_cannot_authorize_fallback(
+    tmp_path, offline_manual_mall_mappings, state,
+):
+    url = "https://item.jd.com/100123.html"
+    template = _template(tmp_path / "jd.xlsx", [("100123", url)])
+
+    def batch_runner(items, **kwargs):
+        return {items[0].source_id: {
+            "state": state, "priority_confirmed": False,
+            "result": {"page_price_status": "OK", "page_price_value": 10,
+                       "page_title": "title", "page_sku_id": "100123", "returned_url": url},
+        }}
+
+    result = step1.run_zhaoshang_tasks(
+        {"京东": {"deduped": 1, "path": template, "mall_key": "jd", "source_id": "3"}},
+        batch_runner=batch_runner, max_workers=1,
+    )
+    assert result["京东"]["priority_state"] is None
+    with pytest.raises(RuntimeError, match="提优状态证据"):
+        step1._validate_zhaoshang_fallback_evidence(result["京东"])
 
 
 def test_step1_mixed_mall_legacy_template_contains_only_unsupported_rows(

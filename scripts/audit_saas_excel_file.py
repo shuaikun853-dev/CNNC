@@ -43,6 +43,7 @@ from app.schemas.workflow import SaasSameProductApprovalItem, WorkflowAction
 from app.services import saas_audit_core as _audit_core
 from app.services import zhaoshang_result_adapter as _zhaoshang_results
 from app.services.page_price_semantics import confirmed_crawler_unavailable
+from app.services.title_match_checkpoint import TitleModelCheckpoint, reserve_title_model_checkpoint
 from app.services.legacy_zhaoshang_adapter import (
     CnncLegacyZhaoshangAdapter,
     CrawlRequest,
@@ -674,6 +675,7 @@ def enrich_rows_with_customer_price(
 def run_audit(
     records: list[SaasSameProductApprovalItem],
     use_model: bool = False,
+    on_title_model_result=None,
 ) -> Any:
     return audit_saas_approval_records(
         records=records,
@@ -681,6 +683,7 @@ def run_audit(
         use_link_audit=False,
         crawl_results=[],
         use_crawl_result=False,
+        on_title_model_result=on_title_model_result,
     )
 
 
@@ -1332,6 +1335,7 @@ def run_main(
     sleep_func: Any | None = None,
     progress_func: Any | None = None,
 ) -> dict[str, Any]:
+    checkpoint_path = reserve_title_model_checkpoint(output_xlsx) if use_model else None
     mode = _select_input_mode(input_xlsx, input_saas_list_json, input_saas_json, input_customer_json)
     if auto_stbchina_fallback and (
         not zhaoshang_task_enabled or mode != "input_saas_json"
@@ -1429,9 +1433,17 @@ def run_main(
     )
     _log_step("detail", f"completed rows={len(enriched)}", start=detail_start)
     records = build_records(rows, enriched)
+    model_checkpoint = None
+    if use_model:
+        model_checkpoint = TitleModelCheckpoint(
+            checkpoint_path, records, reserved=True,
+        )
     model_start = time.perf_counter()
     _log_step("model", f"start rows={len(records)} use_model={use_model}")
-    audit_response = run_audit(records, use_model=use_model)
+    audit_response = run_audit(
+        records, use_model=use_model,
+        on_title_model_result=model_checkpoint.record if model_checkpoint is not None else None,
+    )
     _log_step("model", "completed", start=model_start)
 
     crawler_summary: dict[str, Any] = {"enabled": enable_crawler}
@@ -3604,8 +3616,7 @@ def run_zhaoshang_tasks(
                 "priority_state": (
                     "batch_lifecycle_confirmed"
                     if all(
-                        bool(entry.get("priority_confirmed"))
-                        or str(entry.get("state") or "") in {"SUCCESS", "NO_RESULT"}
+                        entry.get("priority_confirmed") is True
                         for _item, entry in entries
                     )
                     else None

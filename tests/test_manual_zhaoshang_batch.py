@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import json
+import sqlite3
 from types import SimpleNamespace
 
 import pytest
@@ -23,6 +25,154 @@ def _request(
         url=url,
         backend_version="legacy-v1",
     )
+
+
+def _qstbg_partial_manual_fixture(tmp_path, monkeypatch, *, priority_status="CONFIRMED"):
+    from app.services import manual_zhaoshang_batch as manual_batch
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("offline Batch regression must not load production callbacks or use network")
+
+    monkeypatch.setattr(manual_batch, "_production_callbacks", forbidden)
+    monkeypatch.setattr("socket.socket.connect", forbidden)
+    monkeypatch.setattr("subprocess.Popen", forbidden)
+    skus = ("20822862", "20955543", "20955547", "21154153", "G1Y8074")
+    items = tuple(
+        manual_batch.ManualBatchRequest(
+            f"step1:{sku}",
+            replace(
+                _request(mall="qstbg", sku=sku, url=f"https://www.qstbg.com/gd/detail.do?goods_id={sku}"),
+                backend_version="batch-url-v1",
+            ),
+        )
+        for sku in skus
+    )
+    calls = {"submit": 0, "harvest": 0}
+    priority_result = {
+        "remote_identity": "qstbg-exact-task",
+        "state": "SUBMITTED",
+        "affected_rows": 5,
+        "already_completed": 5,
+        "expected_count": 5,
+        "priority_updated": 0,
+    }
+    if priority_status is not None:
+        priority_result["priority_status"] = priority_status
+
+    def plan(rows, _timeout):
+        return [
+            CrawlPlan(
+                "qstbg", "logical-partial-five", "task-partial-five", "payload-partial-five",
+                payload_json={"contract_version": "test-batch"},
+                members=tuple(
+                    CrawlMember(
+                        "qstbg", row["row"]["source_id"], row["row"]["skuId"],
+                        row["row"]["extLink"], "batch-url-v1", row["row"],
+                    )
+                    for row in rows
+                ),
+            )
+        ]
+
+    def submit(_job, _crawls, _timeout):
+        calls["submit"] += 1
+        return priority_result
+
+    def harvest(jobs, _timeout):
+        calls["harvest"] += 1
+        return {
+            job["id"]: {
+                "state": "COMPLETED",
+                "remote_identity": "qstbg-exact-task",
+                "crawl_results": {
+                    crawl["id"]: (
+                        {"manual": True, "error": "exact SQL result identity matched 0 of 1 candidate rows"}
+                        if crawl["sku_id"] in {"20955543", "20955547"}
+                        else {"page_price_status": "OK", "page_price_value": 10, "page_title": "fixture"}
+                    )
+                    for crawl in job["crawl_work"]
+                },
+            }
+            for job in jobs
+        }
+
+    kwargs = dict(
+        business_date="2026-10-10", purpose="legacy-step1-manual",
+        state_path=tmp_path / "partial-five.sqlite3",
+        callbacks=(plan, lambda plan, _crawls, _timeout: plan, submit, harvest),
+        max_harvest_passes=1, runtime_budget_seconds=5, poll_interval_seconds=0,
+    )
+    results = manual_batch.run_batch_zhaoshang_requests(items, **kwargs)
+    return items, kwargs, results, calls
+
+
+def test_partial_manual_members_preserve_durable_confirmed_priority(tmp_path, monkeypatch):
+    _items, kwargs, results, calls = _qstbg_partial_manual_fixture(tmp_path, monkeypatch)
+
+    assert calls == {"submit": 1, "harvest": 1}
+    assert [entry["state"] for entry in results.values()] == [
+        "SUCCESS", "MANUAL_REQUIRED", "MANUAL_REQUIRED", "SUCCESS", "SUCCESS",
+    ]
+    assert {entry["remote_state"] for entry in results.values()} == {"MANUAL_REQUIRED"}
+    with sqlite3.connect(kwargs["state_path"]) as connection:
+        rows = connection.execute("SELECT state, result_json FROM remote_jobs").fetchall()
+    assert len(rows) == 1
+    assert rows[0][0] == "MANUAL_REQUIRED"
+    assert json.loads(rows[0][1])["priority_status"] == "CONFIRMED"
+    assert all(entry["priority_confirmed"] is True for entry in results.values())
+    assert "exact SQL result identity" in results["step1:20955543"]["error"]
+    assert "result" not in results["step1:20955543"]
+
+
+@pytest.mark.parametrize("priority_status", [None, "UNKNOWN", "NOT_CONFIRMED", "PRIORITY_UPDATED"])
+def test_partial_manual_members_do_not_infer_unconfirmed_priority(tmp_path, monkeypatch, priority_status):
+    _items, _kwargs, results, _calls = _qstbg_partial_manual_fixture(
+        tmp_path, monkeypatch, priority_status=priority_status,
+    )
+
+    assert all(entry["priority_confirmed"] is False for entry in results.values())
+
+
+@pytest.mark.parametrize("remote_state", ["SUBMITTED", "RUNNING", "EXPORTED", "COMPLETED"])
+@pytest.mark.parametrize("result_json", [None, "", "{}", "not-json", "[]", '{"priority_status":"UNKNOWN"}'])
+def test_remote_collection_state_requires_persisted_priority_evidence(
+    tmp_path, monkeypatch, remote_state, result_json,
+):
+    from app.services.manual_zhaoshang_batch import run_batch_zhaoshang_requests
+
+    items, kwargs, _results, calls = _qstbg_partial_manual_fixture(tmp_path, monkeypatch)
+    with sqlite3.connect(kwargs["state_path"]) as connection:
+        connection.execute("UPDATE remote_jobs SET state=?, result_json=?", (remote_state, result_json))
+    results = run_batch_zhaoshang_requests(items, **{**kwargs, "max_harvest_passes": 0})
+
+    assert calls == {"submit": 1, "harvest": 1}
+    assert all(entry["priority_confirmed"] is False for entry in results.values())
+
+
+@pytest.mark.parametrize("remote_state", ["SUBMITTED", "RUNNING", "EXPORTED", "COMPLETED"])
+def test_post_submit_state_preserves_explicit_confirmed_priority(tmp_path, monkeypatch, remote_state):
+    from app.services.manual_zhaoshang_batch import run_batch_zhaoshang_requests
+
+    items, kwargs, _results, calls = _qstbg_partial_manual_fixture(tmp_path, monkeypatch)
+    with sqlite3.connect(kwargs["state_path"]) as connection:
+        connection.execute("UPDATE remote_jobs SET state=?", (remote_state,))
+    results = run_batch_zhaoshang_requests(items, **{**kwargs, "max_harvest_passes": 0})
+
+    assert calls == {"submit": 1, "harvest": 1}
+    assert all(entry["priority_confirmed"] is True for entry in results.values())
+
+
+@pytest.mark.parametrize("remote_state", ["SUBMIT_INTENT", "SUBMIT_UNKNOWN", "PRIORITY_PENDING", "UNKNOWN"])
+def test_stale_confirmed_json_does_not_release_unresolved_submission(tmp_path, monkeypatch, remote_state):
+    from app.services.manual_zhaoshang_batch import run_batch_zhaoshang_requests
+
+    items, kwargs, _results, calls = _qstbg_partial_manual_fixture(tmp_path, monkeypatch)
+    with sqlite3.connect(kwargs["state_path"]) as connection:
+        connection.execute("UPDATE remote_jobs SET state=?", (remote_state,))
+    results = run_batch_zhaoshang_requests(items, **{**kwargs, "max_harvest_passes": 0})
+
+    assert calls == {"submit": 1, "harvest": 1}
+    assert all(entry["priority_confirmed"] is False for entry in results.values())
 
 
 def test_supported_manual_request_is_batch_first_and_never_calls_legacy():

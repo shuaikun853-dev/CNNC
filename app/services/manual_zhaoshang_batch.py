@@ -483,17 +483,20 @@ def run_batch_zhaoshang_requests(
                 else None
             )
             remote_state = str((remote_job or {}).get("state") or "")
+            priority_result = _decoded_result(remote_job or {})
             entry: dict[str, Any] = {
                 "state": str(row["state"]),
                 "remote_state": remote_state,
                 "priority_confirmed": remote_state
-                not in {
-                    "",
-                    "SUBMIT_INTENT",
-                    "SUBMIT_UNKNOWN",
-                    "PRIORITY_PENDING",
+                in {
+                    "SUBMITTED",
+                    "RUNNING",
+                    "EXPORTED",
+                    "COMPLETED",
                     "MANUAL_REQUIRED",
-                },
+                }
+                and priority_result is not None
+                and priority_result.get("priority_status") == "CONFIRMED",
             }
             if result is not None:
                 entry["result"] = result

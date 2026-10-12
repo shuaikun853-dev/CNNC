@@ -3,6 +3,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from decimal import Decimal
+from typing import Callable
 
 from app.schemas.workflow import (
     InternalCrawlResult,
@@ -442,6 +443,7 @@ def _call_title_model_for_item(item: SaasSameProductApprovalItem) -> TitleMatchM
 
 def _precompute_title_model_results(
     records: list[SaasSameProductApprovalItem],
+    on_title_model_result: Callable[[tuple[str, str, str, str], TitleMatchModelResult], None] | None = None,
 ) -> dict[tuple[str, str, str, str], TitleMatchModelResult]:
     unique_records: dict[tuple[str, str, str, str], SaasSameProductApprovalItem] = {}
     for record in records:
@@ -486,31 +488,45 @@ def _precompute_title_model_results(
                 batch_number, chunk, batch_results = run_batch(batch_info)
                 for index, (key, _record) in enumerate(chunk):
                     results[key] = batch_results[index]
+                    if on_title_model_result is not None:
+                        on_title_model_result(key, results[key])
                 completed += 1
                 print(f"[model] 批量调用进度: {completed}/{total_batches}", flush=True)
         else:
+            first_failure = None
             with ThreadPoolExecutor(max_workers=batch_concurrency) as executor:
                 future_to_batch = {
                     executor.submit(run_batch, batch_info): batch_info[0]
                     for batch_info in batches
                 }
                 for future in as_completed(future_to_batch):
-                    _batch_number, chunk, batch_results = future.result()
+                    try:
+                        _batch_number, chunk, batch_results = future.result()
+                    except Exception as exc:
+                        if first_failure is None:
+                            first_failure = exc
+                        continue
                     for index, (key, _record) in enumerate(chunk):
                         results[key] = batch_results[index]
+                        if on_title_model_result is not None:
+                            on_title_model_result(key, results[key])
                     completed += 1
                     print(f"[model] 批量调用进度: {completed}/{total_batches}", flush=True)
+            if first_failure is not None:
+                raise first_failure
         return results
 
     concurrency = min(_title_model_concurrency(), len(unique_records))
     print(f"[model] 标题模型逐条调用: rows={len(records)} unique={len(unique_records)} concurrency={concurrency}", flush=True)
     results: dict[tuple[str, str, str, str], TitleMatchModelResult] = {}
     if concurrency <= 1:
-        return {
-            key: _call_title_model_for_item(record)
-            for key, record in unique_records.items()
-        }
+        for key, record in unique_records.items():
+            results[key] = _call_title_model_for_item(record)
+            if on_title_model_result is not None:
+                on_title_model_result(key, results[key])
+        return results
 
+    first_failure = None
     with ThreadPoolExecutor(max_workers=concurrency) as executor:
         future_to_key = {
             executor.submit(_call_title_model_for_item, record): key
@@ -518,7 +534,16 @@ def _precompute_title_model_results(
         }
         for future in as_completed(future_to_key):
             key = future_to_key[future]
-            results[key] = future.result()
+            try:
+                results[key] = future.result()
+            except Exception as exc:
+                if first_failure is None:
+                    first_failure = exc
+                continue
+            if on_title_model_result is not None:
+                on_title_model_result(key, results[key])
+    if first_failure is not None:
+        raise first_failure
     return results
 
 
@@ -732,6 +757,7 @@ def audit_saas_approval_records(
     crawl_results: list[InternalCrawlResult] | None = None,
     use_crawl_result: bool = True,
     precomputed_title_model_results: dict[tuple[str, str, str, str], TitleMatchModelResult] | None = None,
+    on_title_model_result: Callable[[tuple[str, str, str, str], TitleMatchModelResult], None] | None = None,
 ) -> SaasSameProductApprovalAuditResponse:
     if precomputed_title_model_results is not None:
         missing = {
@@ -743,7 +769,13 @@ def audit_saas_approval_records(
             raise ValueError(f"missing precomputed title model results: {len(missing)} unique inputs")
         title_model_results = precomputed_title_model_results
     else:
-        title_model_results = _precompute_title_model_results(records) if use_model else {}
+        title_model_results = {}
+        if use_model:
+            title_model_results = (
+                _precompute_title_model_results(records)
+                if on_title_model_result is None
+                else _precompute_title_model_results(records, on_title_model_result)
+            )
     results = [
         audit_saas_approval_item(
             record,
