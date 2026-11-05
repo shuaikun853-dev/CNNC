@@ -111,6 +111,31 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\unregister_dashboard
 
 ## 数据来源与绑定
 
+### E 盘日志与定时自愈
+
+已有看板任务可通过 `scripts/register_dashboard_recovery.ps1` 做独立加固。默认仅预览；
+用户明确授权后，传 `-Apply` 才修改 `CNNC-Dashboard-ReadOnly` 的启动动作、
+新增/更新 `CNNC-Dashboard-HealthCheck` 并重载看板。原服务的登录触发器、身份和运行设置保留；
+其他 `CNNC-*` 任务配置安装前后做 SHA-256 校验，不启动、不停止、不修改业务任务。
+
+```powershell
+powershell.exe -NoProfile -File scripts\register_dashboard_recovery.ps1 -RepoRoot E:\.A中核运维\cnnc-prod-runtime
+# 确认预览并获得授权后执行；不是第一步业务运行入口。
+powershell.exe -NoProfile -File scripts\register_dashboard_recovery.ps1 -RepoRoot E:\.A中核运维\cnnc-prod-runtime -Apply
+```
+
+- 服务和健康检查使用 `E:\Python314\pythonw.exe -B`，没有周期性控制台弹窗；TEMP/TMP 固定 E 盘。
+- 默认日志目录 `E:\.A中核运维\cnnc-prod-runtime\runtime\dashboard_service\`：
+  `service.log` 保存启动、退出、标准输出和异常堆栈；`watchdog.log` 保存健康状态变化、失败和恢复结果；
+  `watchdog_state.json` 保存最近检查和恢复时间。日志 UTF-8、按日轮转、保留历史，不自动清理；凭据字段脱敏。
+- 每 2 分钟检查一次，登录时也检查；仅 GET 本机 `/health` 与 `/dashboard/`，绕过代理、拒绝重定向。
+  不请求 summary、SaaS Flow、远端进度或任何业务接口；业务“需人工处理”不判为服务故障。
+- 两次失败才考虑恢复；启动宽限 90 秒，恢复冷却 5 分钟，文件锁和 IgnoreNew 防止重复执行。
+  必须先确认服务任务是同一 E 盘 runner、同一运行目录和日志目录，才能停止/启动这个固定任务；
+  身份改变、任务被禁用或不存在、状态文件损坏、停止后端口仍被占用时只记录错误，不杀其他进程。
+- 人工停用看板前，先禁用并停止 `CNNC-Dashboard-HealthCheck`；否则健康检查会按授权恢复看板。
+  该加固不调用审计、收口、爬取、审批、推送入口，不修改业务状态库或认证配置。
+
 | 项目 | 说明 |
 |---|---|
 | 监听地址 | 仅 `127.0.0.1:8765`(本机回环) |
