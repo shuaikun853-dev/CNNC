@@ -45,7 +45,7 @@ def test_frozen_cases_are_confirmed_raw_279_canonical_277_and_four_independent_n
 def test_payload_is_single_seed_target_and_contains_no_current_gold_or_upstream_fields(calibration):
     payload = calibration.build_calibrated_payload("Target Query", "Target Selected SKU", index=27)
     assert set(payload) == {"model", "messages", "temperature", "response_format"}
-    assert payload["model"] == calibration.CALIBRATED_MODEL == "doubao-seed-2-0-mini-260215"
+    assert payload["model"] == calibration.CALIBRATED_MODEL == "doubao-seed-2-0-mini-260428"
     assert payload["temperature"] == 0 and payload["response_format"] == {"type": "json_object"}
     assert len(payload["messages"]) == 1 and payload["messages"][0]["role"] == "user"
     context = _context(payload)

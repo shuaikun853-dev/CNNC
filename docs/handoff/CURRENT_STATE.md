@@ -85,7 +85,7 @@
 
 ## 六、当前模型调用情况
 
-- **模型**：doubao-seed-2-0-mini-260215（火山方舟 Ark）
+- **模型**：doubao-seed-2-0-mini-260428（火山方舟 Ark；原 260215 接入点已关闭，2026-10-26 切换）
 - **用途**：标题同款校验（queryStr vs skuName）
 - **配置**：`data/model.env`
 - **批量参数**：batch_size=30，concurrency=12，timeout=180s

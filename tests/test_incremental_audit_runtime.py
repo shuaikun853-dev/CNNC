@@ -3559,7 +3559,7 @@ def test_incremental_model_tuning_defaults_without_env_or_model_env(tmp_path, mo
 
     assert len(captured) == 1
     assert captured[0].model_batch_size == 1
-    assert captured[0].model_max_concurrency == 4
+    assert captured[0].model_max_concurrency == 12
 
 
 def test_incremental_model_tuning_model_env_override_reaches_tick_config(tmp_path, monkeypatch):
@@ -3580,8 +3580,8 @@ def test_incremental_model_tuning_model_env_override_reaches_tick_config(tmp_pat
         dependencies=_dependencies([]),
     )
 
-    # Historical tuning remains valid, but the calibrated policy caps it.
-    assert captured[0].model_max_concurrency == 4
+    # Historical tuning remains valid under the raised ceiling (12).
+    assert captured[0].model_max_concurrency == 8
     assert captured[0].model_batch_size == 1
 
 
@@ -3604,7 +3604,7 @@ def test_incremental_model_tuning_ignores_work01_batch_size_key_in_model_env(tmp
     )
 
     assert captured[0].model_batch_size == 1
-    assert captured[0].model_max_concurrency == 4
+    assert captured[0].model_max_concurrency == 12
 
 
 def test_incremental_model_tuning_ignores_work01_batch_size_key_in_process_env(tmp_path, monkeypatch):

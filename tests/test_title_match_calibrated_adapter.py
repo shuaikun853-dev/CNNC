@@ -7,7 +7,7 @@ import pytest
 from app.services import title_match_model_adapter as adapter
 
 
-MODEL = 'doubao-seed-2-0-mini-260215'
+MODEL = 'doubao-seed-2-0-mini-260428'
 QUERY = '松下 伺服电机 MSMF202L1G6M-AC200V/2kW 3000r/min'
 SKU = '松下 MSMF202L1G6M 伺服电机'
 
@@ -151,16 +151,16 @@ def test_runtime_preserves_raw_only_for_audited_calibrated_results(configured, m
     assert 'raw_response' not in _persistable_model_result(historical)
 
 
-def test_calibrated_runtime_defaults_are_single_pair_and_four_workers(monkeypatch, tmp_path):
+def test_calibrated_runtime_defaults_are_single_pair_and_twelve_workers(monkeypatch, tmp_path):
     from app.services import incremental_audit_runtime as runtime
 
     monkeypatch.setattr(runtime, '_read_model_runtime_tuning', lambda path=None: {})
     assert runtime._runtime_model_batch_size() == 1
-    assert runtime._runtime_model_max_concurrency() == 4
+    assert runtime._runtime_model_max_concurrency() == 12
     monkeypatch.setattr(runtime, '_read_model_runtime_tuning', lambda path=None:
                         {'TITLE_MATCH_MODEL_INCREMENTAL_BATCH_SIZE': '10', 'TITLE_MATCH_MODEL_MAX_CONCURRENCY': '99'})
     assert runtime._runtime_model_batch_size() == 1
-    assert runtime._runtime_model_max_concurrency() == 4
+    assert runtime._runtime_model_max_concurrency() == 12
 
 
 def test_calibrated_work01_defaults_are_single_pair_and_four_workers(monkeypatch):

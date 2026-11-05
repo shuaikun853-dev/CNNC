@@ -244,7 +244,7 @@ detail 完成后：
 ```
 TITLE_MATCH_MODEL_API_KEY=<火山方舟 API Key>
 TITLE_MATCH_MODEL_BASE_URL=https://ark.cn-beijing.volces.com/api/v3/chat/completions
-TITLE_MATCH_MODEL_NAME=doubao-seed-2-0-mini-260215
+TITLE_MATCH_MODEL_NAME=doubao-seed-2-0-mini-260428
 ```
 
 批量调用参数（环境变量）：

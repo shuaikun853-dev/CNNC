@@ -5,7 +5,7 @@ from pathlib import Path
 import unicodedata
 
 
-CALIBRATED_MODEL = "doubao-seed-2-0-mini-260215"
+CALIBRATED_MODEL = "doubao-seed-2-0-mini-260428"
 _CASE_PATH = Path(__file__).with_name("title_match_calibration_cases.json")
 _SEPARATOR = "\nINPUT:\n"
 _RESULT_FIELDS = frozenset({"index", "match_result", "reason", "conflicts", "missing_fields", "quantity_note"})

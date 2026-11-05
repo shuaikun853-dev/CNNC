@@ -69,7 +69,7 @@ E:\.A中核运维\cnnc-ops-agent\data\model.env
 ```text
 TITLE_MATCH_MODEL_API_KEY=<key>
 TITLE_MATCH_MODEL_BASE_URL=https://ark.cn-beijing.volces.com/api/v3/chat/completions
-TITLE_MATCH_MODEL_NAME=doubao-seed-2-0-mini-260215
+TITLE_MATCH_MODEL_NAME=doubao-seed-2-0-mini-260428
 ```
 
 ### 中核 detail 接口 cURL

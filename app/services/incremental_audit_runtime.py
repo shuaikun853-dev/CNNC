@@ -1524,21 +1524,23 @@ def _runtime_model_batch_size(path: Path | None = None) -> int:
 
 
 def _runtime_model_max_concurrency(path: Path | None = None) -> int:
-    """Single-target workers, default and hard concurrency ceiling four.
+    """Single-target workers, default and hard concurrency ceiling twelve.
 
     TITLE_MATCH_MODEL_MAX_CONCURRENCY can lower this limit (process environment
     first, then data/model.env); invalid positive-integer values fail closed.
+    The ceiling is a safety bound, not a target: with fewer batches the batch
+    loop clamps to the batch count anyway.
     """
     raw = _read_model_runtime_tuning(path).get("TITLE_MATCH_MODEL_MAX_CONCURRENCY", "")
     if not raw:
-        return 4
+        return 12
     try:
         value = int(raw)
     except ValueError as exc:
         raise RuntimeConfigurationError("TITLE_MATCH_MODEL_MAX_CONCURRENCY must be a positive integer") from exc
     if value <= 0:
         raise RuntimeConfigurationError("TITLE_MATCH_MODEL_MAX_CONCURRENCY must be a positive integer")
-    return min(value, 4)
+    return min(value, 12)
 
 
 def _logical_key_matches_rebuild(logical_key: str, natural_key: str) -> bool:

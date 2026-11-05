@@ -131,7 +131,7 @@ POST /diagnose {question}
 ```env
 TITLE_MATCH_MODEL_API_KEY=<key>
 TITLE_MATCH_MODEL_BASE_URL=https://ark.cn-beijing.volces.com/api/v3/chat/completions
-TITLE_MATCH_MODEL_NAME=doubao-seed-2-0-mini-260215
+TITLE_MATCH_MODEL_NAME=doubao-seed-2-0-mini-260428
 ```
 
 **调用入口**：`app/services/title_match_model_adapter.py`
