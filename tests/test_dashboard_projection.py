@@ -814,6 +814,68 @@ def test_rf2_empty_run_before_first_snapshot_shows_preparing_not_closeout():
     assert out["word"] == "正在准备数据"  # 首个快照落地前的空窗不得宣称"已全部完成"
 
 
+# ---- 2026-11-05 事故:RUN 已存在但当天从未成功 discover(snapshots=0) ----
+
+def _no_snapshot_status(**over):
+    s = _status(
+        counts={"discovered": 0, "unique_items": 0, "new": 0, "changed": 0, "processed": 0},
+        detail={"pending": 0, "running": 0, "completed": 0, "terminal": 0, "attempts": 0},
+        model={"pending": 0, "running": 0, "completed": 0, "terminal": 0, "attempts": 0},
+        latest_snapshot=None,
+    )
+    s.update(over)
+    return s
+
+
+def test_rf3_no_snapshot_prep_stage_is_not_done_and_shows_no_count():
+    # 真实事故: 09:00 起 discover 从未成功, 库中 snapshots=0。
+    # 旧逻辑因 pending=0 把"没拿到数据"显示成"✓ 完成 + —"。
+    out = compute_overall_status(_no_snapshot_status())
+    prep = out["stages"][0]
+    assert prep["state"] != "done"
+    assert "完成" not in prep["state_word"]
+    assert prep["num"] == "—"
+    assert dict(prep["sub"])["SaaS 发现"] == "尚未取得快照"
+    assert any(a["title"] == "今日尚未取得 SaaS 快照" for a in out["attention"])
+
+
+def test_rf3_no_snapshot_hero_preparing_even_with_remote_work():
+    # 预爬任务仍在跑(remote/crawl 有计数),但没有今日快照时
+    # 不得宣称"正在等待招商局"(那等于说数据准备已完成)。
+    out = compute_overall_status(_no_snapshot_status())
+    assert out["word"] == "正在准备数据"
+    assert "今日尚未取得 SaaS 快照" in out["explanation"]
+
+
+def test_rf3_empty_but_successful_snapshot_is_done_with_zero_count():
+    # 发现成功但当天 0 行:快照存在,数量应显示 0 / 0,状态可以是完成。
+    s = _status(
+        counts={"discovered": 0, "unique_items": 0, "new": 0, "changed": 0, "processed": 0},
+        detail={"pending": 0, "running": 0, "completed": 0, "terminal": 0, "attempts": 0},
+        model={"pending": 0, "running": 0, "completed": 0, "terminal": 0, "attempts": 0},
+        latest_snapshot={"id": 1, "observed_at": "2026-11-05T01:00:00+00:00", "row_count": 0},
+    )
+    out = compute_overall_status(s)
+    prep = out["stages"][0]
+    assert prep["state"] == "done"
+    assert prep["state_word"] == "✓ 完成"
+    assert prep["num"] == "0 / 0"
+
+
+def test_rf3_snapshot_without_processed_items_is_not_done():
+    # 快照已落地但 Detail/模型一件都还没处理(顺序修复后的中间态):
+    # pending=0 不等于完成, 必须按完成数判定, 否则又会显示假"完成"。
+    s = _status(
+        detail={"pending": 0, "running": 0, "completed": 0, "terminal": 0, "attempts": 0},
+        model={"pending": 0, "running": 0, "completed": 0, "terminal": 0, "attempts": 0},
+        latest_snapshot={"id": 1, "observed_at": "2026-11-05T01:00:00+00:00", "row_count": 151},
+    )
+    out = compute_overall_status(s)
+    prep = out["stages"][0]
+    assert prep["state"] == "cur"
+    assert prep["num"] == "0 / 151"
+
+
 # ---- Review Fix Round 2(2026-09-02):P2-1 closeout writer 谓词同源一致性 ----
 # Hero(word)/阶段卡(stages)/final_text/explanation 四处必须同源于单一权威谓词
 # _closeout_writer_active(closeout/finalize 持锁才算收口进行中)。

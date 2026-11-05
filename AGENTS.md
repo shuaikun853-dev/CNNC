@@ -111,3 +111,17 @@
 - 最终回复简要给出：结果、生产动作、输出路径、验证、未决风险和下一步。没有内容的栏目不要硬凑七段。
 - 只有用户明确要求时才 commit/push。提交前检查 `git status`、`git diff` 和敏感信息。
 - 禁止 force-push、擅自 amend、硬重置或回滚用户改动。
+
+## Agent skills
+
+### Issue tracker
+
+Issues 和 PRD 存放在 GitHub `shuaikun853-dev/CNNC`，统一用 `gh` CLI 操作。见 `docs/agents/issue-tracker.md`。
+
+### Triage labels
+
+五个 triage 角色使用默认标签名：`needs-triage`、`needs-info`、`ready-for-agent`、`ready-for-human`、`wontfix`。见 `docs/agents/triage-labels.md`。
+
+### Domain docs
+
+单上下文布局：仓库根 `CONTEXT.md` + `docs/adr/`。见 `docs/agents/domain.md`。

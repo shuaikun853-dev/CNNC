@@ -463,6 +463,37 @@ def _harvest(
     return swept
 
 
+def _harvest_or_record(
+    store: DailyAuditStore,
+    token: LeaseToken,
+    deps: TickDependencies,
+    budget: TickBudget,
+    counters: dict[str, Any],
+    config: TickConfig,
+    *,
+    skip_job_ids: frozenset[int] | set[int] = frozenset(),
+    checked_job_ids: set[int] | None = None,
+) -> set[int]:
+    """Sweep remote jobs once; a durable reconciliation conflict must not abort the tick.
+
+    2026-11-05 事故:开场 harvest 在 discover 之前,单个 job/crawl 的
+    RemoteIntentConflict 让整轮 tick 直接 FAILED,当天再没有成功 discover,
+    snapshots=0,看板数量只能显示“—”。这里把冲突降级为本轮诊断计数,
+    让 discover/ingest 与后续阶段继续;受影响 job 仍保持 pending,
+    finalize 门禁不变,因此不会把冲突吞掉后错误出表。
+    """
+    try:
+        return _harvest(
+            store, token, deps, budget, counters, config,
+            skip_job_ids=skip_job_ids, checked_job_ids=checked_job_ids,
+        )
+    except RemoteIntentConflict:
+        # counters 会被 _record_batch_result 逐项 int() 落 BATCH_STATE,
+        # 因此这里只能记整数计数;冲突消息已由调用方日志/调查记录,不写入 counters。
+        counters["harvest_conflicts"] = int(counters.get("harvest_conflicts", 0)) + 1
+        return set()
+
+
 def _is_successful_remote_price_check(evidence: Any) -> bool:
     """Accept only evidence produced by a completed remote price query."""
     if not isinstance(evidence, Mapping):
@@ -597,20 +628,12 @@ def _harvest_batch(
                     try:
                         store.complete_crawl_work(token, int(raw_crawl_id), crawl_result)
                     except RemoteIntentConflict:
+                        # 成功采集证据不可变:同一 crawl 行再次收割时,批量 SQL 的
+                        # 价格/评论数等易变字段可能已变化。首个权威结果必须保留,
+                        # 后到的差异结果按“晚到忽略”计数,不能让一条已成功的行
+                        # 把整轮 sweep 打断(2026-11-05 每天都卡在这里)。
                         existing = store.get_crawl_work(int(raw_crawl_id))
-                        existing_result: Mapping[str, Any] = {}
-                        if existing is not None and existing.get("result_json"):
-                            try:
-                                parsed = json.loads(str(existing["result_json"]))
-                                if isinstance(parsed, Mapping):
-                                    existing_result = parsed
-                            except (TypeError, ValueError):
-                                pass
-                        if not (
-                            existing is not None
-                            and existing.get("state") == "SUCCESS"
-                            and str(existing_result.get("page_price_source") or "").startswith("本地兜底:")
-                        ):
+                        if existing is None or existing.get("state") != "SUCCESS":
                             raise
                         counters["late_remote_ignored"] = counters.get("late_remote_ignored", 0) + 1
                 counters["crawl_harvested"] += 1
@@ -1865,7 +1888,7 @@ def run_incremental_tick(
         if skip_opening_harvest:
             trace.append("harvest_deferred")
         else:
-            swept_remote_jobs = _harvest(
+            swept_remote_jobs = _harvest_or_record(
                 store, token, deps, budget, counters, config,
                 checked_job_ids=checked_remote_jobs,
             )
@@ -1982,7 +2005,7 @@ def run_incremental_tick(
             trace.append("post_harvest")
             # Jobs already checked by this run's opening sweep must not be
             # polled twice in one tick; only submissions made after it apply.
-            swept_remote_jobs.update(_harvest(
+            swept_remote_jobs.update(_harvest_or_record(
                 store, token, deps, budget, counters, config,
                 skip_job_ids=swept_remote_jobs,
                 checked_job_ids=checked_remote_jobs,

@@ -387,6 +387,13 @@ run 内由部分唯一索引约束，不同业务日可以合法复用；旧库�
 task name 使用业务日和 immutable 请求集生成同日稳定、跨日不同的 14 位标记，防止次日对账命中前日任务。
 重启后的 harvest 只从已持久化的 payload、模板和路径重建同一 legacy job；任一证据不一致即转
 `MANUAL_REQUIRED`，不尝试“猜测性恢复”。
+- 单个 job/crawl 的 durable `RemoteIntentConflict` 只计入整数计数 `harvest_conflicts`
+  （metrics/BATCH_STATE 可见；counters 必须保持整数，收尾会逐项 `int()`），**不中止整轮 tick**。
+  开场 harvest 位于 discover 之前，若让该冲突终止整轮，当天将再也不会 discover、`snapshots=0`
+  （2026-11-05 事故）；冲突 job 仍保持 pending，freeze/finalize 门禁与“阻塞清零才出表”完全不变。
+- 同一 crawl 行在 `SUCCESS` 之后再收割到差异结果（批量 SQL 的价格/评论数等易变字段）时，
+  保留首个权威证据，后到结果只计入 `late_remote_ignored`，不得让
+  `successful crawl evidence is immutable` 中断整轮 sweep。
 - runner 将 Python stdout/stderr 都通过单个共享 UTF-8 文件句柄记录到同一业务日日志；日志读取者
   不能在输出行之间抢占写句柄，stderr 本身也不会让 Windows PowerShell 5.1 提前终止，Scheduler
   成败只由 Python 的真实退出码决定。runner 使用 .NET `Process` 并发 drain 两个流，并把进程放入

@@ -21,10 +21,28 @@ def _cp(detail: Mapping, key: str) -> int:
         return 0
 
 
+def _has_snapshot(s: Mapping) -> bool:
+    """今日是否已有权威快照(发现成功但 0 行的空快照也算)。
+
+    只有快照存在,才谈得上“数据准备完成”;2026-11-05 当天 discover 从未成功,
+    counts 全 0 且 pending 全 0,旧投影因此显示“✓ 完成 + —”,把“没拿到数据”
+    伪装成已完成。
+    """
+    return bool(s["counts"]["unique_items"]) or s.get("latest_snapshot") is not None
+
+
 def _attention_items(s: Mapping, recovery_exhausted_invalid: int = 0) -> list[dict]:
     r, c, m, h = s["remote"], s["crawl"], s["model"], s.get("remote_health", {})
     d = s["detail"]
     items: list[dict] = []
+    # 2026-11-05:当天从未成功 discover(snapshots=0)时,页面必须说明“数量为空”的
+    # 真实原因,而不是让空 counts 静默通过。
+    if not _has_snapshot(s):
+        items.append({"level": "yellow", "tag": "关注", "title": "今日尚未取得 SaaS 快照",
+            "problem": "数据发现阶段还没有成功生成今日快照,数据准备的数量暂时无法统计。",
+            "impact": "Detail、模型校验与最终表都不会开始;卡片显示“—”表示缺快照,不是已完成。",
+            "system_action": "计划任务会按周期自动重试发现;失败原因保存在计划任务日志与 BATCH_STATE。",
+            "suggestion": "若持续超过一个周期,按日志中的 CnncAuthError / RemoteIntentConflict 排查认证或采集冲突。"})
     # P1-1:带合法 durable proof 的 RECOVERY_EXHAUSTED 是安全收口(关联 crawl 已转
     # NO_RESULT,ordinary finalize 放行),不是"需要人工处理";补采只是可选人工操作。
     if r["recovery_exhausted"] - recovery_exhausted_invalid > 0:
@@ -161,13 +179,30 @@ def _stages(s: Mapping, finalized: bool, recovery_exhausted_invalid: int = 0) ->
     cp_blocking = _cp(d, "customer_price_missing") + _cp(d, "customer_price_failed") \
         + _cp(d, "customer_price_invalid") + _cp(d, "customer_price_absent_proven") > 0
     prep_bad = m["terminal"] or cp_blocking
+    has_snapshot = _has_snapshot(s)
+    # “完成”= 已有快照 且 每一行都到过 Detail/模型终态(completed+terminal),
+    # 而不是“当前没有 pending”。2026-11-05 事故:快照未落地或阶段工作尚未入队时
+    # pending=0,旧逻辑会谎报“✓ 完成”。
+    prep_processed = (
+        d["completed"] + d["terminal"] >= uniq
+        and m["completed"] + m["terminal"] >= uniq
+    )
+    prep_done = has_snapshot and prep_processed and not prep_pending and not prep_bad
+    if prep_bad:
+        prep_state, prep_word = "bad", "⚠ 异常"
+    elif prep_done:
+        prep_state, prep_word = "done", "✓ 完成"
+    elif has_snapshot:
+        prep_state, prep_word = "cur", "● 进行中"
+    else:
+        prep_state, prep_word = "wait", "○ 等待发现"
     stages.append({"key": "prep", "name": "数据准备",
-        "state": "bad" if prep_bad else ("cur" if prep_pending else "done"),
-        "state_word": "⚠ 异常" if prep_bad else ("● 进行中" if prep_pending else "✓ 完成"),
-        "num": f"{m['completed']} / {uniq}" if uniq else "—",
-        "sub": [("SaaS 发现", f"{s['counts']['discovered']} 行(新 {s['counts']['new']} / 变 {s['counts']['changed']})"),
-                ("Detail", f"{d['completed']}/{uniq}"),
-                ("模型校验", f"{m['completed']}/{uniq}"),
+        "state": prep_state, "state_word": prep_word,
+        "num": f"{m['completed']} / {uniq}" if has_snapshot else "—",
+        "sub": [("SaaS 发现", (f"{s['counts']['discovered']} 行(新 {s['counts']['new']} / 变 {s['counts']['changed']})"
+                               if has_snapshot else "尚未取得快照")),
+                ("Detail", f"{d['completed']}/{uniq}" if has_snapshot else "—"),
+                ("模型校验", f"{m['completed']}/{uniq}" if has_snapshot else "—"),
                 # 客户价业务口径(门禁可见性):ready/required;无必需求价的行显示占位。
                 ("客户价", f"{_cp(d, 'customer_price_ready')}/{_cp(d, 'customer_price_required')}")
                 if _cp(d, "customer_price_required") else ("客户价", "—")]})
@@ -290,6 +325,9 @@ def compute_overall_status(status: Mapping, *, recovering: int = 0,
         word, color = "需要人工处理", "red"
     elif f["frozen"] or closeout_running:
         word, color = "正在最终收口", "blue"
+    elif not _has_snapshot(status):
+        # 快照还没落地时不得宣称“正在等待招商局”(那等于说数据准备已完成)。
+        word, color = "正在准备数据", "blue"
     elif status["counts"]["discovered"] > 0 and f["computed_pending"] == 0:
         word, color = "等待最终收口", "blue"
     elif prep_pending == 0 and r["awaiting_harvest"] > 0 and not r["pending"] and not r["running"]:
@@ -324,7 +362,10 @@ def _explanation(s: Mapping, attention: list, recovering: int, word: str) -> str
             seg += f",其中 {recovering} 个正在自动恢复"
         parts.append(seg + "。")
     elif word == "正在准备数据":
-        parts.append(f"已发现 {counts['discovered']} 行,Detail {d['completed']}/{counts['unique_items']},模型 {m['completed']}/{counts['unique_items']}。")
+        if not _has_snapshot(s):
+            parts.append("正在等待第一次数据发现;快照落地后才开始 Detail、模型校验与最终表。")
+        else:
+            parts.append(f"已发现 {counts['discovered']} 行,Detail {d['completed']}/{counts['unique_items']},模型 {m['completed']}/{counts['unique_items']}。")
     elif word == "等待最终收口":
         parts.append("今日数据处理和招商局任务已全部完成,等待 18:00 口径冻结并进入最终收口。")
     elif word == "正在最终收口":
