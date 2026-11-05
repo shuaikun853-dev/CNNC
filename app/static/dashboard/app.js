@@ -1317,6 +1317,61 @@
     };
   }
 
+  // Customer documentId cohort is intentionally separate from the MySQL
+  // IS_SYNC_STANDARD=0 tree. A reference URL is NOT evidence of a crawler task.
+  let sfCoverageLastAt = 0, sfCoverageInFlight = false, sfCoverageDate = "";
+  function sfCoverageText(p) {
+    if (!p || p.status === "unavailable") {
+      return "客户数据去向暂不可用（只读接口或登录态异常），不能把查询失败记为 0。";
+    }
+    if (p.status === "historical_unavailable") {
+      return "客户数据去向仅支持实时查询；历史日期不拿今天的数据冒充。";
+    }
+    if (p.status !== "ok") return "客户数据去向暂不可用。";
+    const total = Number(p.cohort_customer_count);
+    const matched = Number(p.monitor_matched);
+    const missing = Number(p.monitor_missing);
+    if (!Number.isSafeInteger(total) || !Number.isSafeInteger(matched) ||
+        !Number.isSafeInteger(missing) || total < 0 || matched < 0 ||
+        missing < 0 || matched + missing !== total) {
+      return "客户数据去向核对失败，已拒绝显示错误数量。";
+    }
+    return "客户当前待处理 " + total + "（其中有参考链接 " +
+      Number(p.customer_with_reference_link) + "）= SaaS 监控已匹配 " +
+      matched + " + SaaS 监控未返回 " + missing +
+      "；已匹配中：采集中 " + Number(p.monitor_collecting) +
+      "、采集成功 " + Number(p.monitor_collected) +
+      "、其他/未确认 " + Number(p.monitor_other) +
+      "。下方爬虫/回调/模型阶段是 SQL 商品池未收口存量，统计范围不同，不能与客户待处理总数相加。";
+  }
+  async function fetchCustomerSaasCoverage() {
+    const box = $("#sf-coverage");
+    if (!box || sfCoverageInFlight) return;
+    const targetDate = businessDate || requestedBusinessDate;
+    if (targetDate !== sfCoverageDate) {
+      sfCoverageDate = targetDate;
+      sfCoverageLastAt = 0;
+      box.textContent = "客户数据去向：查询中…";
+    }
+    const now = Date.now();
+    if (now - sfCoverageLastAt < 300000) return;
+    sfCoverageLastAt = now;
+    sfCoverageInFlight = true;
+    try {
+      const url = datedApiPath("/dashboard/api/customer-saas-coverage", targetDate);
+      const response = await fetch(url);
+      if (!response.ok) throw new Error("HTTP " + response.status);
+      // Date picker may change while the network request is in flight.
+      if (sfCoverageDate !== targetDate) return;
+      box.textContent = sfCoverageText(await response.json());
+    } catch (_) {
+      if (sfCoverageDate === targetDate) box.textContent =
+        "客户数据去向暂不可用（网络请求失败），不能把查询失败记为 0。";
+    } finally {
+      sfCoverageInFlight = false;
+    }
+  }
+
   async function fetchSaasFlow(force) {
     if (sfInFlight) return;
     const now = Date.now();
@@ -1330,6 +1385,7 @@
       const res = await fetch(url);
       if (!res.ok) throw new Error("HTTP " + res.status);
       renderSaasFlow(await res.json());
+      void fetchCustomerSaasCoverage();
     } catch (e) {
       const notice = $("#sf-notice");
       if (notice) notice.textContent = "SaaS 链路诊断请求失败,稍后自动重试;主看板不受影响。";
@@ -1882,7 +1938,7 @@
   }
   const api = { start, stop: () => { ctl.stop(); sfPoller.stop(); cnncPoller.stop(); prodIdentityPoller.stop(); closeoutActionsPoller.stop(); },
     createPollController, createSaasFlowPoller, safeProgressText, sfPartialNotice,
-    sfTreeHtml, sfGrowthText, jobProgressCell, progressDetail, outputDisplayName, drawerActionAvailability,
+    sfTreeHtml, sfGrowthText, sfCoverageText, jobProgressCell, progressDetail, outputDisplayName, drawerActionAvailability,
     createActionClient, actionOutcomeText, cnncStatusText, renderCnncAuth, cnncAuthView,
     cnncLoginNoticeText, cnncCurlRefreshNoticeText,
     fmtShanghaiDateTime, createCnncAuthFetcher,

@@ -50,6 +50,7 @@ from app.services.incremental_audit_status import collect_runtime_status
 from app.services.page_price_semantics import FORCE_CLOSEOUT_MISSING_PRICE_LIMIT
 from app.services.production_identity import get_production_identity_service
 from app.services.saas_flow_diagnostic import get_saas_flow_diagnostic
+from app.services.customer_saas_coverage import get_customer_saas_coverage
 # 常量单源（2026-09-10）:认证维护锁/cURL 结果工件路径由 scripts.cnnc_auth_refresh
 # 定义,dashboard 只读引用并在下方绑定为模块常量(测试可 monkeypatch 注入 tmp)。
 from scripts.cnnc_auth_refresh import (
@@ -171,6 +172,22 @@ def dashboard_saas_flow(
             "error_code": "SAAS_FLOW_READ_FAILED", "message": "SaaS 链路诊断读取失败,请稍后重试",
             "type": type(exc).__name__}) from exc
     return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+
+@router.get("/api/customer-saas-coverage")
+def dashboard_customer_saas_coverage(request: Request, date: str = Query(default=None)) -> Response:
+    """Live customer documentId cohort versus SaaS monitor, strictly read-only.
+
+    Separate from the SQL historical unclosed-pool tree; never combine the
+    two populations or infer that a reference link implies a crawler task.
+    """
+    if set(request.query_params.keys()) - {"date"}:
+        raise HTTPException(status_code=400, detail={"error_code": "UNKNOWN_QUERY_PARAM"})
+    business_date = date or _today()
+    if not _valid_business_date(business_date):
+        raise HTTPException(status_code=400, detail={"error_code": "BAD_BUSINESS_DATE"})
+    return JSONResponse(get_customer_saas_coverage(business_date, _today()),
+                        headers={"Cache-Control": "no-store"})
 
 
 @router.get("/api/customer-price")
