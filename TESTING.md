@@ -34,8 +34,8 @@ python -m pytest tests\test_cnnc_curl_refresh_schedule.py tests\test_cnnc_curl_r
 # 安装/预览/验收见 docs/runbooks/CNNC_CURL_REFRESH_SCHEDULE.md；执行前 parser 校验新增 .ps1（含物理路径 guard），E→E/E→C junction 只做预览验证，TEMP/TMP、Python/包缓存和 pytest --basetemp 全部指向 E 盘。
 # 第一步审计后受控驳回/通过（仅测试替身，不调真实写接口）
 python -m pytest tests\test_reject_saas_audit_excel.py tests\test_approve_saas_audit_excel.py -q
-# SaaS 文档 ID 受控价格补推（仅测试替身，不调真实写接口）
-python -m pytest tests\test_push_saas_commodity_price.py -q --basetemp=.pytest_tmp_push_controlled
+# SaaS 文档 ID 受控价格补推与推送失败构造（仅测试替身，不调真实写接口）
+python -m pytest tests\test_push_saas_commodity_price.py tests\test_saas_push_failure_lab.py -q --basetemp=.pytest_tmp_push_controlled
 # 第二步状态判定和 Excel
 python -m pytest tests\test_export_current_monitor_status.py -q
 
@@ -217,12 +217,12 @@ python scripts\export_current_monitor_status.py
 - 用户明确改走多商城本地脚本后，`apply_step3_local_fallback.py` 只按完整 URL 消费 `采集状态=成功` 且价格为有限正数的结果，另存模板、日志和剩余清单，保持单据 ID、SKUID 为文本。所有输出模板的评论数只能是非负数值或空白；`未识别`、其他非数字、布尔值和非有限数不得写入评论数列。
 - `--detail-reference-fallback` 只补同 `documentId + 完整 URL` 且价格、标题同时为空的行，来源标记 `中核detail参考回填`。
 
-## 7. SaaS 受控价格补推验收
-权威流程：`docs/runbooks/SAAS_CONTROLLED_PUSH.md`。
+## 7. SaaS 受控价格补推与推送失败构造验收
+权威流程：`docs/runbooks/SAAS_CONTROLLED_PUSH.md`、`docs/runbooks/SAAS_PUSH_FAILURE_LAB.md`。
 - ID 文件只接受 1 至 500 个不重复纯数字文档 ID；预览不得刷新认证或调用推送，并须将每个 ID 唯一映射到关系 `id`。
 - 预览锁定 `push_candidate_count` 和包含状态、关系 `id`、人工跳过动作的 `execution_plan_sha256`；执行参数、保存的 manifest 和刷新认证后的复查必须完全一致。
-- 已手工发送或结果不确定的关系 `id` 必须标记 `SKIP_MANUAL_ATTEMPT`；每项写请求无自动重试，任一失败停止后续项目。
-- 成功项逐条 fsync；已有事件或汇总文件时拒绝整批重跑。只有汇总 `COMPLETED` 且确认数等于候选数才能报告成功。
+- 已手工发送或结果不确定的关系 `id` 必须标记 `SKIP_MANUAL_ATTEMPT`；每项写请求无自动重试，任一失败停止后续项目；成功项逐条 fsync，已有事件或汇总文件时拒绝整批重跑；只有汇总 `COMPLETED` 且确认数等于候选数才能报告成功。
+- 推送失败构造只接受一个文档 ID：预览锁定监控行 `id`、有效链接清单和 SHA-256；解绑数量不一致即零写，推送前必须复查 0 条有效链接；`rspCode!=0000` 记 `PUSH_FAILED`（退出码 0），意外成功退出码 2 并转 `BLOCKED`。
 ## 8. 常见阻塞
 
 | 症状 | 先检查 | 处理边界 |

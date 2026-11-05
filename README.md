@@ -1,6 +1,6 @@
 # 中核 SaaS 运维 Agent
 
-面向中核 SaaS `tenant_id=188605`、`commodity_pool_id=222` 的日常运维工具集，主要完成价格审计、监控状态查询和不能直接推送数据处理，并提供必须二次授权的文档 ID 受控补推入口。旧 FastAPI 诊断服务仍保留，但不是每日三步主流程。
+面向中核 SaaS `tenant_id=188605`、`commodity_pool_id=222` 的日常运维工具集，主要完成价格审计、监控状态查询和不能直接推送数据处理，并提供必须二次授权的文档 ID 受控补推和推送失败构造入口。旧 FastAPI 诊断服务仍保留，但不是每日三步主流程。
 
 ## 每日三步
 
@@ -19,6 +19,7 @@
 - [第二步监控状态](docs/runbooks/STEP_2_MONITOR_STATUS.md)
 - [第三步不能推送数据处理](docs/runbooks/STEP_3_NO_PUSH_PROCESSING.md)
 - [SaaS 受控价格补推](docs/runbooks/SAAS_CONTROLLED_PUSH.md)
+- [SaaS 推送失败构造](docs/runbooks/SAAS_PUSH_FAILURE_LAB.md)
 - [测试和验收](TESTING.md)
 
 ## Agent 接管
@@ -36,7 +37,7 @@
 ## 核心安全边界
 
 - 中核专属，拒绝其他租户或商品池。
-- 不自动审批、驳回、保存、提交或推送；指定审计表的受控通过/驳回及指定文档 ID 的受控补推必须分别按 runbook 预览、锁定并二次授权。
+- 不自动审批、驳回、保存、提交或推送；指定审计表的受控通过/驳回、指定文档 ID 的受控补推以及推送失败构造的解绑与推送必须分别按 runbook 预览、锁定并二次授权。
 - 除既有工具对本轮招商局当前任务执行的受控优先级操作外，不执行任何 SQL。
 - 招商局 `/add` 是真实写接口，不能用于认证或连通性探测。
 - 招商局后仍缺价时先暂停；本地脚本和 detail 参考补全都需要本批次单独授权。授权本地脚本后，用 `scripts/apply_step3_local_fallback.py` 按完整 URL 回填到新模板；评论数只允许数值或空白。

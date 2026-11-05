@@ -5,9 +5,9 @@
 ## 1. 项目边界
 
 - 唯一业务范围：中核 `tenant_id=188605`、`commodity_pool_id=222`。
-- 日常工作固定为三步；受控补推是用户明确发起的专项维护动作，不属于每日三步，也不得自动衔接到任一步骤。除非用户明确切换，否则一个会话只处理一个步骤或一个专项维护批次。
+- 日常工作固定为三步；受控补推和推送失败构造是用户明确发起的专项维护动作，不属于每日三步，也不得自动衔接到任一步骤。除非用户明确切换，否则一个会话只处理一个步骤或一个专项维护批次。
 - 旧 `app/main.py` 诊断 API 只生成只读 SQL 模板，不连接数据库、不执行 SQL。
-- 工作流、审计结果和 Excel 结论默认只是建议。仅允许三个受控写例外：第一步最终审计表 F 列红/黄色互联网数据驳回、F 列非红非黄色且当前仍待审数据通过，以及用户提供准确 SaaS 文档 ID 清单后按 `docs/runbooks/SAAS_CONTROLLED_PUSH.md` 执行的受控价格补推；其他审批、驳回、通过、保存、提交或推送仍禁止。
+- 工作流、审计结果和 Excel 结论默认只是建议。仅允许四个受控写例外：第一步最终审计表 F 列红/黄色互联网数据驳回、F 列非红非黄色且当前仍待审数据通过、用户提供准确 SaaS 文档 ID 清单后按 `docs/runbooks/SAAS_CONTROLLED_PUSH.md` 执行的受控价格补推，以及用户明确要求构造推送失败时按 `docs/runbooks/SAAS_PUSH_FAILURE_LAB.md` 执行的解绑全部链接与推送；其他审批、驳回、通过、保存、提交或推送仍禁止。
 
 ## 2. 新会话最小读取集
 
@@ -21,6 +21,7 @@
    - 第二步：`docs/runbooks/STEP_2_MONITOR_STATUS.md`
    - 第三步：`docs/runbooks/STEP_3_NO_PUSH_PROCESSING.md`
    - 用户明确要求按文档 ID 补推时：`docs/runbooks/SAAS_CONTROLLED_PUSH.md`
+   - 用户明确要求构造推送失败时：`docs/runbooks/SAAS_PUSH_FAILURE_LAB.md`
 5. 需要运行或改代码时，只读 `TESTING.md` 对应章节和将要执行的入口代码。
 6. `README.md` 仅用于项目概览，不是每次接管必读文件。
 
@@ -34,6 +35,7 @@
 | “第二步”“查当前状态”“生成状态表” | 第二步：监控状态查询 | `scripts/export_current_monitor_status.py` | 审批、推送、SQL、招商局、爬虫、第三步 |
 | “第三步”“处理不能推送的数据”“处理这个监控表” | 第三步：不能推送数据处理 | `scripts/process_monitor_no_push_zhaoshang.py` | 重新跑第一/二步、未经确认的脚本或 detail 参考补全 |
 | “推送这些文档 ID”“补推这些数据” | 专项维护：SaaS 价格补推 | `scripts/push_saas_commodity_price.py` | 每日三步、未锁定清单的写入、对发送结果不确定的记录重试 |
+| “做一个推送失败”“把链接全部解绑再推送” | 专项维护：推送失败构造 | `scripts/saas_push_failure_lab.py` | 每日三步、未预览或未锁定数量/清单/推送行 ID 的写入、重复解绑或重推 |
 
 用户说“处理当前数据”但没有给出足够上下文时，先结合已给路径和批次状态判断；仍可能对应多个步骤或多个批次时再问一个简短问题。步骤完成后不得自动进入下一步。
 
@@ -42,7 +44,7 @@
 1. 所有浏览器 cURL 只能通过 `scripts/curl_utils.py` 解析；不得手工拆 Token，不得把 JSON 重新拼成 PowerShell 命令。
 2. SaaS、中核、招商局请求必须绕过系统代理，使用现有无代理工具；排查认证前先排查代理、JSON 转义和中核请求头大小写。
 3. `crawlTaskManage/add` 是真实写接口。禁止用 `/add` 做 Token、`--help` 或连通性测试；第一次真实调用必须是用户要求的正式任务。
-4. 禁止调用中核或 SaaS 的审批、驳回、通过、保存、提交、推送接口。仅有三个窄例外：用户对指定第一步最终 Excel 二次明确授权后，可使用 `scripts/reject_saas_audit_excel.py` 处理 F 列红/黄色行，或使用 `scripts/approve_saas_audit_excel.py` 处理 F 列非红非黄色且当前仍待审的行；用户提供准确 SaaS 文档 ID 清单并明确要求补推时，可按 `docs/runbooks/SAAS_CONTROLLED_PUSH.md` 使用 `scripts/push_saas_commodity_price.py`。三个入口都必须先只读预览并锁定候选数和清单 SHA-256，再由用户对准确文件、数量、SHA-256 和动作二次授权；写请求逐次验证 `rspCode=0000`，发送后不得自动重试。补推必须先通过监控 query 将每个文档 ID 唯一映射到关系 `id`，用户声明已经手工发送但结果不确定的关系 `id` 必须标记为跳过，不得重发。一次授权不得跨动作、文件或批次沿用。
+4. 禁止调用中核或 SaaS 的审批、驳回、通过、保存、提交、推送接口。仅有四个窄例外：用户对指定第一步最终 Excel 二次明确授权后，可使用 `scripts/reject_saas_audit_excel.py` 处理 F 列红/黄色行，或使用 `scripts/approve_saas_audit_excel.py` 处理 F 列非红非黄色且当前仍待审的行；用户提供准确 SaaS 文档 ID 清单并明确要求补推时，可按 `docs/runbooks/SAAS_CONTROLLED_PUSH.md` 使用 `scripts/push_saas_commodity_price.py`；用户明确要求构造推送失败时，只能按 `docs/runbooks/SAAS_PUSH_FAILURE_LAB.md` 使用 `scripts/saas_push_failure_lab.py`，且解绑数量、链接清单和推送行 ID 必须与预览一致。四个入口都必须先只读预览并锁定候选数和清单 SHA-256，再由用户对准确文件、数量、SHA-256 和动作二次授权；写请求逐次验证 `rspCode=0000`，发送后不得自动重试。补推必须先通过监控 query 将每个文档 ID 唯一映射到关系 `id`，用户声明已经手工发送但结果不确定的关系 `id` 必须标记为跳过，不得重发。一次授权不得跨动作、文件或批次沿用。
 5. 禁止执行任何 SQL,仅两个窄例外:既有招商局工具对本轮当前任务执行的优先级范围查询及 `weight_type=-1` 参数化更新;以及 `STEP_1 Dashboard SaaS Flow Diagnostic`(`app/services/saas_flow_diagnostic.py`)用指定只读数据库账号执行后端预定义、参数化 SELECT,scope 永久固定 `tenant_id=188605`、`commodity_pool_id=222`。浏览器与 API 不得提交或接受任何 SQL 文本、tenant、pool、schema、表名;只允许 SELECT/read-only CTE,禁止 UPDATE/DELETE/INSERT/REPLACE/MERGE/TRUNCATE/DROP/ALTER/CREATE 等一切 DML/DDL,也不提供执行 SQL、priority 调整、审批、驳回、重试、建任务等写入口。该例外不扩散到旧 `/diagnose` API、普通 workflow、STEP_2、STEP_3 或其他 Agent SQL;数据库故障只降级 SaaS Flow 面板,不影响主看板。
 6. 招商局优先级只能通过既有受控工具执行。必须以精确 task_name 取得 taskNumber 和配置 mall code，并传入本次 payload 的有效子任务数；用 mall 索引、marker 时间窗轮询到数量一致的子任务主键，再按主键当前读锁定和更新。不得把 taskNumber 当唯一标识，不得手写临时 SQL、放宽主键范围、改其他字段或试探其他表。
 7. 只有日志存在 `affected_rows>0` 才能报告“已提优”。若主键范围预查已全部为 `weight_type=-1`，只记录“已验证为最高优先级”的幂等状态，不称为本次提优。`task_status` 只表示采集进度，不得用于过滤 priority 查询或更新；无论任务正在执行还是已经完成，全部精确有效子任务都必须回读确认为 `weight_type=-1`。其他实际更新 0 行、回读不一致或异常必须暂停。
@@ -58,6 +60,7 @@
 - 用户明确说“跑第一步全流程”，即授权本批次必要的只读查询、模型调用、招商局正式建任务和受控优先级调整；不授权人工本地脚本兜底。增量 Scheduler 的固定 8 站自动兜底仅按上一节窄例外执行。
 - 第一步不默认授权驳回或通过。只有用户在审计表生成后再次指定准确 Excel 路径、颜色范围和动作，才授权该文件当次的受控驳回或通过；授权不得沿用到另一动作、其他文件或批次，预览锁定后候选数或清单 SHA-256 改变必须暂停并重新授权。
 - 受控补推不因用户给出 cURL 或文档 ID 清单而自动获得写授权。必须先生成新批次预览；用户随后明确指定该批次目录、`push_candidate_count`、`execution_plan_sha256` 并再次说“执行补推”，才授权当次写入。预览后必须说明执行会在写前原子刷新 `data/auth_state.json`；用户的二次执行授权同时视为同意本批次这一次认证刷新。任何已手工发送、超时或结果不确定的关系 `id` 都不得自动重试。
+- 推送失败构造不因用户给出 cURL 或文档 ID 清单而自动获得写授权。必须先只读预览；用户随后明确确认该批次目录、有效链接数、清单 SHA-256 和监控行 ID，才授权当次解绑；推送前还必须复查 0 条有效链接并确认监控行 ID。一次授权只覆盖一个商品的一个批次。
 - 用户明确说“跑第二步”，只授权中核列表和 SaaS 监控只读查询。
 - 用户明确说“跑第三步”，授权该批次 detail 查询和默认招商局流程；若用户说“先不跑招商局”，必须使用 `--skip-zhaoshang`。
 - `--auto-stbchina-fallback`、`--detail-reference-fallback` 必须分别获得本批次明确授权。一次授权不得沿用到下一批次。
@@ -86,7 +89,7 @@
 - 新批次创建目录后立即写 `ACTIVE`；等待授权写 `WAITING_USER`；真实外部阻塞写 `BLOCKED`；完成写 `COMPLETE`；用户明确放弃写 `ABANDONED`。
 - 至少记录：步骤、批次/输入、授权、已经完成且不得重复的动作、输出、阻塞、下一条准确动作、后台进程和最近上下文提醒。
 - 不写 Token、Cookie、密钥、密码、完整请求头或数据库值，也不得修改其他批次的状态文件。
-- 任何真实建任务、启用、提优、导出、驳回、通过、补推或脚本兜底完成后，都应立即更新本批次状态，避免接管 Agent 重复执行。
+- 任何真实建任务、启用、提优、导出、驳回、通过、补推、解绑、推送或脚本兜底完成后，都应立即更新本批次状态，避免接管 Agent 重复执行。
 
 ### 交接回复
 
