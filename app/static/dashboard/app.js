@@ -1522,15 +1522,28 @@
     const graceNote = stages.callback_done_no_search_within_grace
       ? "其中 " + stages.callback_done_no_search_within_grace + " 个在回调宽限期(" +
         Math.round((stages.grace_seconds || 0) / 60) + " 分钟)内" : "";
-    // Review P1-6:SQL 池计数不是权威客户计数,只称"当日商品池记录";
+    // Review P1-6:SQL 池计数不是权威客户计数,只称"当日新进池记录";
     // 权威客户/SaaS 数量只来自 growth.customer_count / growth.saas_count。
     // UI Hotfix P1:routing_evidence_incomplete 是 fail-safe 证据分类(同一商品
     // 多条 commodity_list、无法可靠选择 current row),不是业务故障;数量 > 0
     // 必须可见,且不得计入 crawl_status_1/2 或正常分支。
-    const head = "当日商品池记录:" +
-      (stages.pool_counts_available === false ? "不可用" : Number(stages.pool_scope_total || 0)) +
-      " · 未最终收口:" +
-      (stages.not_closed == null ? "不可用" : Number(stages.not_closed)) +
+    // 2026-10-22 口径修正:链路树的分母改为"全部在途未收口"(routing_open_total),
+    // 不再按池记录创建日切片——"未最终收口"本身是跨天状态,旧口径会把前一天
+    // 沉淀、次日仍在推进的存量整批隐藏(10-21 那批次日仍 395 条未收口却显示 0)。
+    // 当日新进只作参考数字并列展示,并显式暴露既非 0/1/2 的未标注取值,保证记账闭合。
+    const dailyTotal = stages.pool_counts_available === false ? null : Number(stages.pool_scope_total || 0);
+    const dailyClosed = stages.pool_counts_available === false ? null
+      : Number(stages.closed_standard || 0) + Number(stages.closed_no_same || 0);
+    const dailyUnlabeled = stages.pool_counts_available === false ? null : Number(stages.unlabeled_standard || 0);
+    const dailyNote = (dailyTotal == null || dailyClosed == null || dailyUnlabeled == null) ? ""
+      : "(已收口 " + dailyClosed + (dailyUnlabeled > 0 ? " / 未标注 " + dailyUnlabeled : "") + ")";
+    const head = "未最终收口(全部在途):" +
+      (stages.routing_open_total == null ? "不可用" : Number(stages.routing_open_total)) +
+      " · 当日新进池记录:" + (dailyTotal == null ? "不可用" : dailyTotal) + dailyNote +
+      // 记账闭合:routing_open_total = c1 + c2 + other + 未进采集列表 + 路由证据不足,
+      // 树只画 c1/c2 两个父节点,其余三项非 0 时必须在头部可见,否则"总数 1 / 两个父节点 0+0"无法对账。
+      (stages.crawl_status_0 ? " · 原始采集状态0(已计入爬虫链路):" + Number(stages.crawl_status_0) : "") +
+      (stages.crawl_status_other ? " · 其他采集状态(非 0/1/2):" + Number(stages.crawl_status_other) : "") +
       (stages.no_commodity_list ? " · 未进入采集列表:" + Number(stages.no_commodity_list) : "") +
       (stages.routing_evidence_incomplete
         ? " · 路由证据不足(同商品存在多条采集记录,无法可靠确定当前记录):" +

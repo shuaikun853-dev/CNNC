@@ -68,7 +68,7 @@ global.document = {
 };
 
 const { createPollController, createSaasFlowPoller, safeProgressText, sfPartialNotice,
-        sfTreeHtml, sfGrowthText, jobProgressCell, progressDetail, outputDisplayName,
+        sfTreeHtml, sfGrowthText, sfCoverageText, jobProgressCell, progressDetail, outputDisplayName,
         drawerActionAvailability,
         createActionClient, actionOutcomeText, renderCnncAuth, cnncAuthView, cnncStatusText,
         cnncLoginNoticeText, cnncCurlRefreshNoticeText,
@@ -553,6 +553,87 @@ function test_sf_tree_shows_routing_evidence_incomplete() {
         !head.includes("爬虫失败") && !head.includes("未生成任务"), head);
   const zero = sfTreeHtml(Object.assign(sfStagesFixture(), { routing_evidence_incomplete: 0 }));
   check("P1 数量为 0 时不额外突出", !zero.includes("路由证据不足"), zero);
+}
+
+// ---- 2026-10-22 口径修正:链路树分母 = 全部在途未收口,不再按池记录创建日切片 ----
+
+function test_sf_tree_head_uses_cross_day_open_scope() {
+  const stages = {
+    crawl_status_available: true, pool_counts_available: true,
+    snapshot_consistent: true, snapshot_drift: [],
+    // 当日口径:今天只新进 2 条且都已收口;跨天在途存量 395 条
+    pool_scope_total: 2, not_closed: 0,
+    closed_standard: 2, closed_no_same: 0, unlabeled_standard: 0,
+    routing_open_total: 395,
+    no_commodity_list: 0,
+    crawl_status_1: 0, crawl_status_2: 395, crawl_status_other: 0,
+    routing_evidence_incomplete: 0,
+    grace_seconds: 1800,
+    crawler_branch: { TASK_NOT_CREATED: 0 },
+    downstream_branch: { CALLBACK_DONE_NO_SEARCH: 395 },
+  };
+  const html = sfTreeHtml(stages);
+  const head = html.slice(0, html.indexOf("</div>"));
+  check("口径:头部未最终收口取全部在途(routing_open_total=395),不得显示 0",
+        head.includes("未最终收口(全部在途):395"), head);
+  check("口径:当日新进只作并列参考数字(2 条,已收口 2)",
+        head.includes("当日新进池记录:2") && head.includes("已收口 2"), head);
+  check("口径:链路树父节点必须显示跨天存量,不得因当日新进已收口而全 0",
+        html.includes("爬虫已回调:395") && html.includes("callback后暂未search"), html);
+  check("口径:旧的当日口径标题不得再出现",
+        !head.includes("当日商品池记录:"), head);
+  // 未标注(既非 0/1/2)必须显式暴露,保证当日记账闭合
+  const withUnlabeled = sfTreeHtml(Object.assign({}, stages, {
+    pool_scope_total: 3, not_closed: 0, closed_standard: 2, unlabeled_standard: 1,
+  }));
+  const head2 = withUnlabeled.slice(0, withUnlabeled.indexOf("</div>"));
+  check("口径:IS_SYNC_STANDARD 未标注值必须显式可见", head2.includes("未标注 1"), head2);
+  check("口径:未标注为 0 时不显示该段", !head.includes("未标注"), head);
+  // 池计数不可用时不得冒充 0
+  const unavailable = sfTreeHtml(Object.assign({}, stages, { pool_counts_available: false }));
+  const head3 = unavailable.slice(0, unavailable.indexOf("</div>"));
+  check("口径:当日池计数不可用时显示不可用而非 0",
+        head3.includes("当日新进池记录:不可用"), head3);
+  // 记账闭合:routing_open_total = c1 + c2 + other + 未进采集列表 + 路由证据不足。
+  // 树只画 c1/c2 两个父节点,其余三项非 0 必须在头部可见,否则"总数 1 / 父节点 0+0"无法对账
+  // (真实生产 2026-10-22 实测:total=1,c1=c2=0,other=1)。
+  const withOther = sfTreeHtml(Object.assign({}, stages, {
+    routing_open_total: 1, crawl_status_1: 0, crawl_status_2: 0, crawl_status_other: 1,
+    crawler_branch: { TASK_NOT_CREATED: 0 }, downstream_branch: {},
+    callback_done_no_search_within_grace: 0,
+  }));
+  const head4 = withOther.slice(0, withOther.indexOf("</div>"));
+  check("口径:非 1 非 2 的采集状态非 0 时必须在头部可见",
+        head4.includes("未最终收口(全部在途):1") &&
+        head4.includes("其他采集状态(非 0/1/2):1"), head4);
+  check("口径:其他采集状态为 0 时不显示该段",
+        !head.includes("其他采集状态"), head);
+  const withZero = sfTreeHtml(Object.assign({}, stages, {
+    routing_open_total: 1, crawl_status_0: 1,
+    crawl_status_1: 1, crawl_status_2: 0, crawl_status_other: 0,
+    crawler_branch: { TASK_NOT_CREATED: 1 }, downstream_branch: {},
+  }));
+  check("状态0要计入爬虫未完成和未生成task,并在头部显示原始状态0",
+        withZero.includes("爬虫链路未完成:1") &&
+        withZero.includes("未生成task") &&
+        withZero.includes("原始采集状态0(已计入爬虫链路):1"), withZero);
+}
+
+function test_customer_saas_coverage_text() {
+  const text = sfCoverageText({
+    status: "ok", cohort_customer_count: 22, customer_with_reference_link: 22,
+    monitor_matched: 0, monitor_missing: 22, monitor_collecting: 0,
+    monitor_collected: 0, monitor_other: 0,
+  });
+  check("客户22匹配0缺失22,绝不与SQL未收口树混算",
+        text.includes("客户当前待处理 22") &&
+        text.includes("SaaS 监控已匹配 0 + SaaS 监控未返回 22") &&
+        text.includes("统计范围不同"), text);
+  check("覆盖率上游失败必须标注不可用而非0",
+        sfCoverageText({status:"unavailable",cohort_customer_count:null}).includes("暂不可用"));
+  check("覆盖率分母不闭合则拒绝错误统计",
+        sfCoverageText({status:"ok",cohort_customer_count:22,
+                        monitor_matched:3,monitor_missing:5}).includes("核对失败"));
 }
 
 function test_sf_growth_after_cutoff_text_not_normal() {
@@ -1686,6 +1767,8 @@ function test_production_identity_seams() {
   await test_sf_inflight_dedup();
   test_sf_partial_notice_three_states();
   test_sf_tree_shows_routing_evidence_incomplete();
+  test_sf_tree_head_uses_cross_day_open_scope();
+  test_customer_saas_coverage_text();
   test_sf_growth_after_cutoff_text_not_normal();
   test_r2_crawler_tree_uses_callback_evidence_labels();
   test_r2_review_p1_3_parent_label_no_contradiction();

@@ -160,9 +160,10 @@ def test_registry_search_aggregates_are_grouped():
 
 
 def test_queries_always_use_fixed_pool_and_day_window():
+    """池范围永远固定 commodity_pool_id=222;日窗口只允许绑定给当日参考数字那条语句。"""
     service, executed, _ = make_service({
         "pool_sync_standard_counts": [("0", 5)],
-        "open_crawl_status_counts": [(1, 0, 0, 0, 0)],
+        "open_crawl_status_counts": [(1, 0, 1, 0, 0)],
         "crawl1_commodity_rows": [],
         "crawl2_search_flags": [],
     })
@@ -170,8 +171,27 @@ def test_queries_always_use_fixed_pool_and_day_window():
     assert payload["status"] in ("ok", "partial")
     for name, params in executed:
         assert params.get("pool_id") == "222", (name, params)
-        assert params.get("day_start") == "2026-08-27 00:00:00"
-        assert params.get("day_end") == "2026-08-28 00:00:00"
+        if name == "pool_sync_standard_counts":
+            assert params.get("day_start") == "2026-08-27 00:00:00"
+            assert params.get("day_end") == "2026-08-28 00:00:00"
+
+
+def test_open_scope_queries_ignore_pool_created_time():
+    """2026-10-22 口径修正:链路树的分母是"全部在途未收口",不再按创建日切片。
+
+    只有 pool_sync_standard_counts(当日参考数字)绑定日窗口;路由语句与两个
+    detail 语句一律不得对 CREATED_TIME 做区间筛选——否则前一天沉淀、次日仍在
+    推进的存量会在第二天整批消失(2026-10-21 那批 415 条次日仍有 395 条未收口,
+    旧口径下 10-22 面板整面板显示 0)。
+    """
+    day_window = {name for name, sql in diag.DIAG_SQL_REGISTRY.items()
+                  if "%(day_start)s" in sql or "%(day_end)s" in sql}
+    assert day_window == {"pool_sync_standard_counts"}
+    for name in ("open_crawl_status_counts", "crawl1_commodity_rows", "crawl2_search_flags"):
+        sql = diag.DIAG_SQL_REGISTRY[name]
+        assert "CREATED_TIME >=" not in sql and "CREATED_TIME <" not in sql, name
+        # 未收口口径本身必须一致:三处池范围同为 IS_SYNC_STANDARD = 0
+        assert "IS_SYNC_STANDARD = 0" in sql, name
 
 
 # ---------------------------------------------------------------------------
@@ -209,8 +229,9 @@ def test_diag_db_config_process_env_wins_over_file(tmp_path):
     assert cfg.host == "proc-host"
 
 
-def test_unconfigured_env_returns_unconfigured_payload_without_db_calls():
-    service, executed, _ = make_service({"pool_sync_standard_counts": [("0", 1)]}, config=None)
+def test_unconfigured_env_returns_unconfigured_payload_without_db_calls(tmp_path: Path):
+    service, executed, _ = make_service({"pool_sync_standard_counts": [("0", 1)]}, config=None,
+                                        runtime_root=tmp_path)
     payload = service.get_diagnostic("2026-08-27")
     assert payload["status"] == "unconfigured"
     assert payload["configured"] is False
@@ -373,20 +394,24 @@ def test_crawl_status_routes_into_separate_branches():
 
 
 def test_open_commodities_without_commodity_list_are_reported():
-    """R3:no_commodity_list 只来自 routing query 自身的 LEFT JOIN 报告;
-    pool 与 routing 两个 SELECT 的计数差只能标记 pool_vs_routing drift,不得推导 residual。"""
+    """R3:no_commodity_list 只来自 routing query 自身的 LEFT JOIN 报告。
+
+    2026-10-22 口径修正后"当日新进"与"全部在途"是两个口径,二者相差既不是
+    漂移、也绝不能相减推 residual:当日新进未收口 6 / 全部在途 4 并存时,
+    no_commodity_list 仍必须为 0,且不产生任何 drift。
+    """
     canned = dict(FULL_CANNED)
-    canned["pool_sync_standard_counts"] = [("0", 6)]   # pool 时点:6 个未收口
-    canned["open_crawl_status_counts"] = [(4, 0, 1, 3, 0)]  # routing 时点:4 个,全部在采集列表
+    canned["pool_sync_standard_counts"] = [("0", 6)]        # 当日新进未收口 6
+    canned["open_crawl_status_counts"] = [(4, 0, 1, 3, 0)]  # 全部在途 4,全部在采集列表
     service, _, _ = make_service(canned)
     payload = service.get_diagnostic("2026-08-27")
     stages = payload["stages"]
     assert stages["not_closed"] == 6
     assert stages["routing_open_total"] == 4
     assert stages["no_commodity_list"] == 0            # 绝不从 6-4 推出 2
-    assert stages["snapshot_consistent"] is False
-    assert "pool_vs_routing" in stages["snapshot_drift"]
-    assert payload["status"] == "partial"
+    assert stages["snapshot_consistent"] is True
+    assert stages["snapshot_drift"] == []
+    assert payload["status"] == "ok"
 
 
 # ---------------------------------------------------------------------------
@@ -961,8 +986,11 @@ def test_saas_flow_endpoint_rejects_scope_and_sql_params(client, monkeypatch):
         assert r.status_code == 400, forbidden
 
 
-def test_saas_flow_endpoint_unconfigured_returns_200_degraded(client, monkeypatch):
+def test_saas_flow_endpoint_unconfigured_returns_200_degraded(client, monkeypatch, tmp_path: Path):
     _clear_service(monkeypatch)
+    monkeypatch.setattr(diag, "DEFAULT_DB_ENV_PATH", tmp_path / "no_config.env")
+    for key in ("CNNC_DIAG_DB_HOST", "CNNC_DIAG_DB_PORT", "CNNC_DIAG_DB_USER", "CNNC_DIAG_DB_PASSWORD"):
+        monkeypatch.delenv(key, raising=False)
     r = client.get("/dashboard/api/saas-flow?date=2026-08-27")
     assert r.status_code == 200
     body = r.json()
@@ -1159,7 +1187,11 @@ def test_p1_6_pool_count_not_named_customer_total():
     html = (ROOT / "app" / "static" / "dashboard" / "index.html").read_text(encoding="utf-8")
     assert "customer_total" not in js
     assert "今日客户商品" not in js and "今日客户商品" not in html
-    assert "pool_scope_total" in js and "当日商品池记录" in js
+    assert "pool_scope_total" in js and "当日新进池记录" in js
+    # 链路树的分母必须是"全部在途未收口",不得退回当日口径
+    assert "未最终收口(全部在途)" in js and "routing_open_total" in js
+    # 当日口径的记账必须闭合:既非 0/1/2 的取值要显式暴露,不得静默吞掉
+    assert "unlabeled_standard" in js and "未标注" in js
 
 
 # ---- P1-7:并发强制刷新 single-flight ----
@@ -1514,9 +1546,11 @@ def test_r2_invariants_summary():
 
 # ---- P1:routing 层单语句闭合 + pool vs routing drift ----
 
-def test_r3_p1_a_pool_lt_routing_marks_drift_not_residual():
-    """pool 时点 not_closed=3,routing 时点 open=5(期间新增 2 条):
-    不得伪造 no_commodity_list=2;显式 pool_vs_routing drift。"""
+def test_r3_p1_a_daily_pool_count_below_routing_scope_is_not_drift():
+    """2026-10-22 口径修正:routing 语句自身就是"全部在途未收口"的权威基数,
+    当日 pool 计数是另一口径。两者相差(当日新进 3 / 全部在途 5)不再标记
+    pool_vs_routing drift——旧口径下这里恒报 drift,正是口径错误的残留。
+    真正需要防的时点漂移由 detail-vs-route 校验承担。"""
     service, _, _ = make_service({
         "pool_sync_standard_counts": [("0", 3)],
         "open_crawl_status_counts": [(5, 0, 2, 3, 0)],
@@ -1526,21 +1560,20 @@ def test_r3_p1_a_pool_lt_routing_marks_drift_not_residual():
     })
     payload = service.get_diagnostic("2026-08-27")
     stages = payload["stages"]
-    assert stages["snapshot_consistent"] is False
-    assert "pool_vs_routing" in stages["snapshot_drift"]
-    assert stages["no_commodity_list"] == 0
     assert stages["not_closed"] == 3 and stages["routing_open_total"] == 5
-    assert payload["status"] == "partial"
-    # routing 自身闭合:2+3+0+0=5
+    assert "pool_vs_routing" not in stages["snapshot_drift"]
+    assert stages["snapshot_consistent"] is True
+    assert stages["no_commodity_list"] == 0
+    assert payload["status"] == "ok"
+    # routing 自身闭合:0+2+3+0=5
     assert stages["crawl_status_1"] + stages["crawl_status_2"] + \
         stages["crawl_status_other"] + stages["no_commodity_list"] == stages["routing_open_total"]
     # branch 仍可发布(自身 detail 未漂移)
     assert stages["crawler_branch"] is not None
 
 
-def test_r3_p1_b_pool_gt_routing_marks_drift_not_residual():
-    """pool 时点 not_closed=5,routing 时点 open=3(期间 2 条完成收口):
-    不得从 5-3 推出 no_commodity_list=2。"""
+def test_r3_p1_b_daily_pool_count_above_routing_scope_is_not_drift():
+    """当日新进 5 / 全部在途 3 并存同样不是漂移,也不得从 5-3 推出 residual。"""
     service, _, _ = make_service({
         "pool_sync_standard_counts": [("0", 5)],
         "open_crawl_status_counts": [(3, 0, 1, 2, 0)],
@@ -1551,9 +1584,10 @@ def test_r3_p1_b_pool_gt_routing_marks_drift_not_residual():
     payload = service.get_diagnostic("2026-08-27")
     stages = payload["stages"]
     assert stages["no_commodity_list"] == 0
-    assert stages["snapshot_consistent"] is False
-    assert "pool_vs_routing" in stages["snapshot_drift"]
-    assert payload["status"] == "partial"
+    assert "pool_vs_routing" not in stages["snapshot_drift"]
+    assert stages["snapshot_consistent"] is True
+    assert stages["not_closed"] == 5 and stages["routing_open_total"] == 3
+    assert payload["status"] == "ok"
 
 
 def test_r3_p1_c_routing_statement_closes_internally():
@@ -1957,6 +1991,56 @@ def test_card_k_push_confirmed_no_callback_record():
     stages = service.get_diagnostic("2026-08-27")["stages"]
     assert stages["crawler_branch"]["PUSH_CONFIRMED_NO_CALLBACK_RECORD"] == 1
     assert stages["central_status_detail"] is None
+
+
+# ---- 2026-10-22 口径回归:跨天在途存量必须继续出现在链路树 ----
+
+def test_open_scope_survives_next_day_pool_created_time():
+    """回归:前一天入池、次日仍未收口且仍在推进的商品,必须继续计入链路树。
+
+    旧口径按 CREATED_TIME = business_date 切池范围,会让这批存量在第二天整盘
+    消失——2026-10-21 那批 415 条在 10-22 仍有 395 条未收口,面板却整面板全 0。
+    """
+    service = make_sqlite_service(
+        pool_rows=[
+            pool_row("C_OLD", created="2026-08-20 09:00:00", sync=0),   # 前一天入池,仍未收口
+            pool_row("C_NEW", created="2026-08-27 09:00:00", sync=0),   # 当日新进,未收口
+            pool_row("C_DONE", created="2026-08-27 10:00:00", sync=1),  # 当日新进,已收口
+        ],
+        cl_rows=[cl_row(1, "C_OLD", 2), cl_row(2, "C_NEW", 2), cl_row(3, "C_DONE", 2)],
+    )
+    stages = service.get_diagnostic("2026-08-27")["stages"]
+    # 链路树分母 = 全部在途未收口:C_OLD + C_NEW(C_DONE 已收口,不计)
+    assert stages["routing_open_total"] == 2
+    assert stages["crawl_status_2"] == 2
+    assert sum(stages["downstream_branch"].values()) == 2
+    # 当日口径只描述当日新进(2 条,其中 1 条当日已收口)
+    assert stages["pool_scope_total"] == 2
+    assert stages["not_closed"] == 1
+    assert stages["closed_standard"] == 1
+    assert stages["unlabeled_standard"] == 0
+    # detail 与 route 同范围,不得误判 drift
+    assert stages["snapshot_drift"] == []
+
+
+def test_daily_pool_accounting_exposes_unlabeled_sync_standard():
+    """当日新进的记账必须闭合:IS_SYNC_STANDARD 既非 0/1/2 的取值(含 NULL
+    落进空字符串分组)既不能并进"未收口",也不能静默消失。"""
+    service = make_sqlite_service(
+        pool_rows=[
+            pool_row("C1", created="2026-08-27 08:00:00", sync=0),
+            pool_row("C2", created="2026-08-27 08:00:00", sync=1),
+            pool_row("C3", created="2026-08-27 08:00:00", sync=None),  # IS_SYNC_STANDARD IS NULL
+        ],
+        cl_rows=[],
+    )
+    stages = service.get_diagnostic("2026-08-27")["stages"]
+    assert stages["pool_scope_total"] == 3
+    assert stages["not_closed"] == 1
+    assert stages["closed_standard"] == 1
+    assert stages["unlabeled_standard"] == 1
+    # 未标注不进"未收口"口径,也就不会混进链路树分母
+    assert stages["routing_open_total"] == 1
 
 
 # ===========================================================================
@@ -2382,6 +2466,22 @@ def test_r2_sqlite_partial_batch_coverage():
 
 
 # ---- §15 契约:dominant 参与新状态,EVIDENCE_INCOMPLETE 仍不参与 ----
+
+def test_crawl_status_zero_routes_into_missing_task_instead_of_other():
+    """生产回归: IS_SYNC_STANDARD=0、crawl_status=0、没有 task 应显示未生成task=1。"""
+    service = make_sqlite_service(
+        pool_rows=[pool_row("C0")],
+        cl_rows=[cl_row(101, "C0", 0)],
+    )
+    stages = service.get_diagnostic("2026-08-27")["stages"]
+    assert stages["routing_open_total"] == 1
+    assert stages["crawl_status_1"] == 1  # 兼容前端字段:爬虫未完成(0+1)
+    assert stages["crawl_status_0"] == 1  # 单独暴露原始状态0
+    assert stages["crawl_status_other"] == 0
+    assert stages["crawler_branch"]["TASK_NOT_CREATED"] == 1
+    assert sum(stages["crawler_branch"].values()) == 1
+    assert stages["dominant_stage"]["key"] == "TASK_NOT_CREATED"
+
 
 def test_r2_dominant_uses_new_crawler_states():
     service, _, _ = make_service({

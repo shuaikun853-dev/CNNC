@@ -145,11 +145,14 @@ powershell.exe -NoProfile -File scripts\register_dashboard_recovery.ps1 -RepoRoo
 
 ## SaaS 首次采集链路(生产 DB 只读诊断)
 
-- **这是什么**:一级可见的折叠面板(`SaaS 首次采集链路`,默认收起、展开才显示阶段树),回答"18:00 前客户侧持续新增、但 SaaS 页面数量不涨时,新增数据主要停在哪个阶段"。页面顶部"客户/SaaS"计数只来自权威增长观察;SQL 商品池计数单独标注为"当日商品池记录",不冒充权威客户数。
-- **只读范围**:仅通过指定只读数据库账号(`CNNC_DIAG_DB_*`)执行后端预定义、参数化 SELECT(`app/services/saas_flow_diagnostic.py` 的 SQL registry);scope 永久固定 `tenant_id=188605`、`commodity_pool_id=222`,不接受浏览器/API 提交的任何 SQL、tenant、pool、schema、表名;无任何写操作、无 priority 调整、无审批/驳回/重试/建任务入口。诊断链以 `IS_SYNC_STANDARD=0` → `crawl_status`(1=爬虫未回调走 task/分控链,2=已回调走 search/model/审批链)为准,字段语义来自 `docs/sql_ops` KB。
+- **这是什么**:一级可见的折叠面板(`SaaS 首次采集链路`,默认收起、展开才显示阶段树),回答"18:00 前客户侧持续新增、但 SaaS 页面数量不涨时,新增数据主要停在哪个阶段"。页面顶部"客户/SaaS"计数只来自权威增长观察;SQL 商品池计数单独标注,不冒充权威客户数。
+- **口径(2026-10-22 修正)**:阶段树的分母是**全部在途未收口**(`IS_SYNC_STANDARD=0`,不限池记录创建日),头部写作"未最终收口(全部在途):N",与两个父节点(爬虫链路未完成 / 爬虫已回调)同源同口径。当日新进只作并列参考数字:"当日新进池记录:N(已收口 M / 未标注 K)",其中"未标注"是 `IS_SYNC_STANDARD` 既非 0/1/2(含 NULL)的取值,显式暴露以保证当日记账闭合。**旧口径按 `CREATED_TIME = 业务日` 切片,会让前一天沉淀、次日仍在推进的存量在第二天整批消失(2026-10-21 那批 415 条在 10-22 仍有 395 条未收口,面板却整面板显示 0),不得退回该口径。** 三处池范围(路由语句 + `crawl1_commodity_rows` + `crawl2_search_flags`)必须逐字一致,否则 detail 行数与 route total 失配会误判 drift。
+- **只读范围**:仅通过指定只读数据库账号(`CNNC_DIAG_DB_*`)执行后端预定义、参数化 SELECT(`app/services/saas_flow_diagnostic.py` 的 SQL registry);scope 永久固定 `tenant_id=188605`、`commodity_pool_id=222`,不接受浏览器/API 提交的任何 SQL、tenant、pool、schema、表名;无任何写操作、无 priority 调整、无审批/驳回/重试/建任务入口。诊断链以 `IS_SYNC_STANDARD=0` → `crawl_status`(0/1=爬虫链路未完成,继续按 task→推送→callback 的真实证据逐项分类;2=已回调走 search/model/审批链)为准;2026-10-23 修复了原始状态 0 被归入 other 且所有子阶段显示 0 的漏计,`crawl_status_1` 前端兼容字段现代表 0+1 父节点总量,同时额外返回 `crawl_status_0` 保留原始状态0的数量,字段语义来自 `docs/sql_ops` KB。
 - **18:00 前增长分叉**:增长判断只复用当日 `state.sqlite3` 中已持久化的权威观察序列(`snapshots.observed_at` + `evidence_json` 的 customer/saas 计数),不额外调用客户/SaaS 业务 API;上海时间 18:00 后不再评估。同一业务日连续一个区间"客户增、SaaS 不增"为 `增长落后观察`,连续两个及以上为 `持续增长落后`;触发时面板并列展示各阶段分布,不会仅凭计数差异断言"SaaS 丢数据"。
-- **缓存与限流**:后端 ≥60 秒缓存(CNNC_DIAG_CACHE_SECONDS,下限 60);"刷新 SaaS 链路"按钮触发受限强制读取,间隔 <30 秒(CNNC_DIAG_FRESH_MIN_INTERVAL_SECONDS,下限 30,env 配更低被钳制)按限流返回缓存;强制刷新另有服务端 single-flight,并发刷新只触发一次生产查询。前端 SaaS Flow 有独立 ~60 秒轮询周期(visible 轮询/hidden 停止/回前台补刷),不依赖 summary 的 200/304 生命周期,也绝不形成 5 秒级生产 DB 轮询。查询均带 connect/read 超时、当日固定窗口、有界结果集;核心查询失败时相关计数显示"不可用",不冒充业务 0。
+- **缓存与限流**:后端 ≥60 秒缓存(CNNC_DIAG_CACHE_SECONDS,下限 60);"刷新 SaaS 链路"按钮触发受限强制读取,间隔 <30 秒(CNNC_DIAG_FRESH_MIN_INTERVAL_SECONDS,下限 30,env 配更低被钳制)按限流返回缓存;强制刷新另有服务端 single-flight,并发刷新只触发一次生产查询。前端 SaaS Flow 有独立 ~60 秒轮询周期(visible 轮询/hidden 停止/回前台补刷),不依赖 summary 的 200/304 生命周期,也绝不形成 5 秒级生产 DB 轮询。查询均带 connect/read 超时、有界结果集,日窗口只绑定给"当日新进"那条参考语句(未收口口径不按创建日切片);核心查询失败时相关计数显示"不可用",不冒充业务 0。跨语句的 `pool_vs_routing` 漂移校验已随口径修正移除(routing 语句自身就是全部在途未收口的权威基数),时点漂移由 detail-vs-route 两处校验承担。
 - **降级**:`CNNC_DIAG_DB_*` 未配置时面板显示"数据库诊断未配置"(增长判断仍可用);连接失败/超时/查询失败只降级本面板(整体 unavailable 或部分查询 partial),`/dashboard/api/summary` 与页面其余区域完全不受影响。DB 凭据只从进程环境变量或 ignored 的 `data/CNNC_DIAG_DB.env` 读取,不进 Git、日志或 API 响应。
+
+- **客户待处理来源对账(2026-10-23 新增)**:独立只读接口 `/dashboard/api/customer-saas-coverage` 以当下中核 `sassCheckStatuss=["0"]` 的完整分页为分母,用 `documentId == commodityId` 精确查 SaaS 监控;展示客户待处理、已有参考链接、监控已匹配、监控未返回、监控已匹配的采集状态。必须满足 `matched+missing=customer_total` 且 `collecting+collected+other=matched`;认证、分页或数据错误显示不可用,绝不归零;5 分钟有界缓存,历史日期不使用当前数据。**这批客户队列与原 `IS_SYNC_STANDARD=0` 的 SQL 未收口存量并非同一群体,不得混算或把监控缺失冒充“未生成task”。** 查询仅访问现有固定租户/池的只读列表和监控接口,不发起采集任务、不审批、不更新业务库;不强制刷新认证凭据。
 
 ## 本机人工操作台(2026-08-28)
 

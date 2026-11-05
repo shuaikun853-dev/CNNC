@@ -113,7 +113,9 @@ STAGE_LABELS_ZH = {
 # ---------------------------------------------------------------------------
 
 DIAG_SQL_REGISTRY: dict[str, str] = {
-    # 当日商品池 IS_SYNC_STANDARD 分布(客户商品数 / 未最终收口)
+    # 当日新进池记录的 IS_SYNC_STANDARD 分布。2026-10-22 起本语句只负责头部
+    # 的"当日"参考数字(当日新进 / 当日已收口 / 当日未收口);链路树的分母改为
+    # 全部在途未收口(见 open_crawl_status_counts),不再按创建日切片。
     "pool_sync_standard_counts": """
         SELECT c.IS_SYNC_STANDARD AS is_sync_standard,
                COUNT(DISTINCT c.MY_COMMODITY_ID) AS commodity_count
@@ -132,30 +134,41 @@ DIAG_SQL_REGISTRY: dict[str, str] = {
     #     选择规则,fail-safe,禁止 MAX/MIN(id)/最新时间/优先状态等猜测)
     #   1 条 → 按其 crawl_status 落 crawl1 / crawl2 / other
     # invariant:no_cl + c1 + c2 + other + incomplete == routing_open_total。
+    #
+    # 2026-10-22 口径修正:本语句只按 IS_SYNC_STANDARD = 0 定池范围,**不再按
+    # CREATED_TIME 切当日**。"未最终收口"是跨天状态,按创建日切片会让前一天
+    # 沉淀、次日仍在推进的存量在第二天整批消失(2026-10-21 那批 415 条次日仍有
+    # 395 条未收口,旧口径下 10-22 面板整面板显示 0)。routing_open_total 因此
+    # 就是"全部在途未收口的池商品数",与链路树两个父节点同源同口径。
+    # 代价:该语句返回的是未收口全量(不是当日小集合),故下面两个 detail 语句
+    # (crawl1_commodity_rows / crawl2_search_flags)必须使用完全相同的池范围,
+    # 否则 detail 行数与 route total 会失配并触发 drift。
     "open_crawl_status_counts": """
         SELECT
             COUNT(*) AS routing_open_total,
             SUM(a.commodity_id IS NULL) AS no_commodity_list,
             SUM(a.commodity_id IS NOT NULL AND a.commodity_list_rows = 1
-                AND a.status1_rows = 1) AS crawl_status_1,
+                AND (a.status0_rows = 1 OR a.status1_rows = 1)) AS crawl_status_1,
             SUM(a.commodity_id IS NOT NULL AND a.commodity_list_rows = 1
                 AND a.status2_rows = 1) AS crawl_status_2,
             SUM(a.commodity_id IS NOT NULL AND a.commodity_list_rows = 1
-                AND a.status1_rows = 0 AND a.status2_rows = 0) AS crawl_status_other,
+                AND a.status0_rows = 0 AND a.status1_rows = 0
+                AND a.status2_rows = 0) AS crawl_status_other,
             SUM(a.commodity_id IS NOT NULL AND a.commodity_list_rows > 1)
-                AS routing_evidence_incomplete
+                AS routing_evidence_incomplete,
+            SUM(a.commodity_id IS NOT NULL AND a.commodity_list_rows = 1
+                AND a.status0_rows = 1) AS crawl_status_0
         FROM (
             SELECT DISTINCT c.MY_COMMODITY_ID AS MY_COMMODITY_ID
             FROM saas_onecode_price.commodity_pool_188605 c
             WHERE c.COMMODITY_POOL_ID = %(pool_id)s
               AND c.IS_MONITOR = 1
               AND c.IS_SYNC_STANDARD = 0
-              AND c.CREATED_TIME >= %(day_start)s
-              AND c.CREATED_TIME < %(day_end)s
         ) p
         LEFT JOIN (
             SELECT cl.commodity_id AS commodity_id,
                    COUNT(*) AS commodity_list_rows,
+                   COUNT(CASE WHEN cl.crawl_status = 0 THEN 1 END) AS status0_rows,
                    COUNT(CASE WHEN cl.crawl_status = 1 THEN 1 END) AS status1_rows,
                    COUNT(CASE WHEN cl.crawl_status = 2 THEN 1 END) AS status2_rows
             FROM saas_compare_price.commodity_list_table_188605 cl
@@ -165,28 +178,26 @@ DIAG_SQL_REGISTRY: dict[str, str] = {
                 WHERE c2.COMMODITY_POOL_ID = %(pool_id)s
                   AND c2.IS_MONITOR = 1
                   AND c2.IS_SYNC_STANDARD = 0
-                  AND c2.CREATED_TIME >= %(day_start)s
-                  AND c2.CREATED_TIME < %(day_end)s
             ) sp ON sp.MY_COMMODITY_ID = cl.commodity_id
             GROUP BY cl.commodity_id
         ) a ON a.commodity_id = p.MY_COMMODITY_ID
     """,
-    # crawl_status=1 小集合的目标商品(有界:当日范围 + LIMIT)。
+    # crawl_status=1 的目标商品(有界:未收口全量 + LIMIT 2001)。
     # Cardinality:EXISTS 定 pool scope(duplicate pool 行不再相乘);NOT EXISTS
     # 排除多条 commodity_list 的 ambiguous 商品(routing 层已计 incomplete,
     # 不得再进入正常 crawler branch)。每个 commodity_list_id 最多返回一次。
+    # 池范围必须与 open_crawl_status_counts 逐字一致(同样是 IS_SYNC_STANDARD = 0、
+    # 不按 CREATED_TIME 切当日),否则 detail 行数 > route total → 误判 drift。
     "crawl1_commodity_rows": """
         SELECT cl.id AS commodity_list_id, cl.commodity_id AS commodity_id
         FROM saas_compare_price.commodity_list_table_188605 cl
-        WHERE cl.crawl_status = 1
+        WHERE cl.crawl_status IN (0, 1)
           AND EXISTS (
               SELECT 1
               FROM saas_onecode_price.commodity_pool_188605 c
               WHERE c.COMMODITY_POOL_ID = %(pool_id)s
                 AND c.IS_MONITOR = 1
                 AND c.IS_SYNC_STANDARD = 0
-                AND c.CREATED_TIME >= %(day_start)s
-                AND c.CREATED_TIME < %(day_end)s
                 AND c.MY_COMMODITY_ID = cl.commodity_id
           )
           AND NOT EXISTS (
@@ -232,6 +243,8 @@ DIAG_SQL_REGISTRY: dict[str, str] = {
     # Cardinality:JOIN 商品级去重后的 pool 聚合(每商品一行,duplicate pool 行不再
     # 放大 search_rows);NOT EXISTS 排除多条 commodity_list 的 ambiguous 商品,
     # 与 routing 层 incomplete bucket 保持 branch closure 一致。
+    # 池范围与 open_crawl_status_counts 逐字一致(IS_SYNC_STANDARD = 0,不切当日);
+    # pool_created_at 仍取该商品最早入池时间,只作回调宽限期的参照,不参与范围筛选。
     "crawl2_search_flags": """
         SELECT cl.id AS commodity_list_id,
                COUNT(s.id) AS search_rows,
@@ -256,8 +269,6 @@ DIAG_SQL_REGISTRY: dict[str, str] = {
             WHERE c.COMMODITY_POOL_ID = %(pool_id)s
               AND c.IS_MONITOR = 1
               AND c.IS_SYNC_STANDARD = 0
-              AND c.CREATED_TIME >= %(day_start)s
-              AND c.CREATED_TIME < %(day_end)s
             GROUP BY c.MY_COMMODITY_ID
         ) pc ON pc.commodity_id = cl.commodity_id
         LEFT JOIN saas_compare_price.search_table_188605 s
@@ -278,7 +289,7 @@ QUERY_COLUMNS: dict[str, tuple[str, ...]] = {
     "pool_sync_standard_counts": ("is_sync_standard", "commodity_count"),
     "open_crawl_status_counts": ("routing_open_total", "no_commodity_list",
                                  "crawl_status_1", "crawl_status_2", "crawl_status_other",
-                                 "routing_evidence_incomplete"),
+                                 "routing_evidence_incomplete", "crawl_status_0"),
     "crawl1_commodity_rows": ("commodity_list_id", "commodity_id"),
     "crawl1_task_rows": ("commodity_list_id", "task_id", "task_status"),
     "crawl1_spider_task_rows": ("batch_num", "exe_number", "is_call"),
@@ -948,6 +959,7 @@ class SaasFlowDiagnosticService:
 
         if pool_failed:
             pool_scope_total = not_closed = closed_standard = closed_no_same = None
+            unlabeled_standard = None
         else:
             sync_counts = {_as_str(row.get("is_sync_standard")): int(row.get("commodity_count") or 0)
                            for row in sync_rows}
@@ -955,10 +967,14 @@ class SaasFlowDiagnosticService:
             not_closed = sync_counts.get("0", 0)
             closed_standard = sync_counts.get("1", 0)
             closed_no_same = sync_counts.get("2", 0)
+            # 当日新进的记账闭合:既不是 0/1/2 的取值(含 IS_SYNC_STANDARD IS NULL
+            # 落进空字符串分组)单独暴露,既不并进"未收口",也不静默吞掉。
+            unlabeled_standard = (pool_scope_total - not_closed
+                                  - closed_standard - closed_no_same)
         # R3:路由层计数与 no_commodity_list 全部来自 routing query 同一语句,
         # 不再用 pool 的 not_closed 跨 SELECT 推 residual。
         if crawl_failed:
-            routing_open_total = crawl1_total = crawl2_total = crawl_other = None
+            routing_open_total = crawl1_total = crawl2_total = crawl_other = crawl0_total = None
             no_commodity_list: int | None = None
             routing_incomplete: int | None = None
         else:
@@ -968,6 +984,7 @@ class SaasFlowDiagnosticService:
             crawl1_total = int(crawl_row.get("crawl_status_1") or 0)
             crawl2_total = int(crawl_row.get("crawl_status_2") or 0)
             crawl_other = int(crawl_row.get("crawl_status_other") or 0)
+            crawl0_total = int(crawl_row.get("crawl_status_0") or 0)
             routing_incomplete = int(crawl_row.get("routing_evidence_incomplete") or 0)
 
         # Review P1-1:两个分支各自独立计数,同名 EVIDENCE_INCOMPLETE 不共享。
@@ -978,11 +995,12 @@ class SaasFlowDiagnosticService:
         now_sh = self._now_fn().astimezone(SHANGHAI).replace(tzinfo=None)
         # Review R2 P1-1:多条 SELECT 不是同一快照;detail 行数超过路由快照 = 反向漂移,
         # 该分支本轮不发布确定性分类(不截断多出商品、不覆盖 route total)。
-        # Review R3 P1:pool 与 routing 两个 SELECT 之间的计数差同样只标记 drift,
-        # 绝不解释成 NO_COMMODITY_LIST / 数据丢失 / 业务异常。
+        # 2026-10-22 口径修正:原 pool_vs_routing 跨语句校验已删除——routing 语句
+        # 自身就是"全部在途未收口"的权威基数(routing_open_total),再与当日 pool
+        # 计数相减已无意义。真正的时点漂移由下列两处 detail-vs-route 校验承担:
+        # 两个 detail 语句的池范围与 routing 语句逐字一致,只有 detail 行数超过
+        # route total 才标记 drift。
         snapshot_drift: list[str] = []
-        if not pool_failed and not crawl_failed and not_closed != routing_open_total:
-            snapshot_drift.append("pool_vs_routing")
 
         if not crawl_failed:
             # ---- Branch A (R2): crawl_status=1 → task → batch → spider 推送
@@ -1129,14 +1147,19 @@ class SaasFlowDiagnosticService:
             # Review R2 P1-1:多 SELECT 快照一致性显式可见;drift 是取证时点问题,不是业务异常
             "snapshot_consistent": not snapshot_drift,
             "snapshot_drift": snapshot_drift,
+            # 当日新进口径:只描述"今天新建的池记录"当天收口情况,作头部参考
+            # 数字用;链路树的分母不是它(见下面的 routing 全量)。
             "pool_scope_total": pool_scope_total,
             "not_closed": not_closed,
             "closed_standard": closed_standard,
             "closed_no_same": closed_no_same,
-            # R3:routing 层权威基数(routing query 单语句自洽,不依赖 pool 时点)
+            "unlabeled_standard": unlabeled_standard,
+            # R3:routing 层权威基数(routing query 单语句自洽)。
+            # 2026-10-22 起 = 全部在途未收口的池商品数(不再限当日创建)。
             "routing_open_total": routing_open_total,
             "no_commodity_list": no_commodity_list,
-            "crawl_status_1": crawl1_total,
+            "crawl_status_1": crawl1_total,  # 兼容:本分支包含原始 crawl_status 0 + 1
+            "crawl_status_0": crawl0_total,
             "crawl_status_2": crawl2_total,
             "crawl_status_other": crawl_other,
             # Cardinality:>1 条 commodity_list 的商品(无已验证 current-row 规则);
