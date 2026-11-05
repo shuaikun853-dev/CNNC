@@ -90,6 +90,23 @@ python scripts\audit_saas_excel_file.py `
 
 当前仓库没有“拉快照 + 审计”的单一总入口，不能假装审计脚本会自动拉取最新数据。拉取阶段必须使用现有 cURL 解析/无代理工具并留下 `fetch_summary.json`；不要为每个批次新增永久临时脚本。
 
+## 价格指数管控标记
+
+最终表 `record_results` 出表时自动追加 `是否价格指数管控`（是/否）和 `管控说明` 两列：命中“否”的行整行标红（默认 `FF9999`），`summary` 页同时给出可推送数量与直接推送失败数量。映射用 `四级类目ID` 前 6 位对公告表 `小类代码`；公告表标记“是”才可推送，空白视为“否”，小类不在表内或四级类目ID为空同样落“否”，但无类目ID的行不标红（不把“没数据”当成“不可推送”）。
+
+原表和人工覆盖都在 `config/category_control.json` 配置，改完下次出表生效，不需要改代码：
+
+| 键 | 作用 |
+|---|---|
+| `catalog_xlsx` | 公告《通用物资价格指数管控品类表》路径，可随时替换；环境变量 `CNNC_CATEGORY_CONTROL_CATALOG` 可临时覆盖 |
+| `overrides` | 按 6 位小类代码或 8 位四级类目ID 覆盖为 `"是"` / `"否"`；例 `{"241799": "是", "150599": "否"}` 即把前者改成可推送、后者改成不可推送 |
+| `include_sheet2` | 主表缺失的品类是否回退 `Sheet2` 取名称与标记 |
+| `mark_scope` | `row` 整行标红（默认）/ `cell` 只标这两列 |
+| `fail_fill_color` | “否”的底色，6 位十六进制 |
+| `enabled` | `false` 恢复历史行为（两列留空、不标红） |
+
+配置写错或品类表读不到时只降级为未启用并在 `summary` 注明原因，不阻断出表。改配置后可用 `python -m pytest tests\test_category_control.py -q` 自查。
+
 ## 审计后受控驳回
 
 只有二次授权成立时才可使用 `scripts/reject_saas_audit_excel.py`。认证固定使用 `data/sass-bohui.curl`。脚本默认取 `record_results` 中 F 列固定填充色 `FFFFC7CE` 和 `FFFFFF00` 的行；用户只授权黄色时必须传 `--fill-colors yellow-only`，要求 U 列“客户价”非空时还必须传 `--require-customer-price`。脚本按表头“客户价”定位，空值或空白字符串不得进入清单，数值 0 视为非空。全部模式都锁定 `tenantId=188605` 和 `commodityPoolId=222`，执行时必须提供预览得到的候选数与清单 SHA-256。

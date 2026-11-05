@@ -219,6 +219,8 @@ RESULT_APPENDED_COLUMNS = [
     "over_30pct",
     "price_changed",
     "final_decision",
+    "priceIndexControlled",
+    "priceIndexControlNote",
 ]
 
 HIGHLIGHTED_RESULT_COLUMNS = {
@@ -287,6 +289,9 @@ COLUMN_DISPLAY_NAMES = {
     "saas_price_vs_customer": "SaaS价对比客户价",
     "price_changed": "价格变动",
     "final_decision": "最终决策",
+    # 价格指数管控（公告附件1 品类表口径）
+    "priceIndexControlled": "是否价格指数管控",
+    "priceIndexControlNote": "管控说明",
     # SAAS_LIST 特有
     "commodityName": "商品名称",
     "referenceLink": "参考链接",
@@ -935,7 +940,12 @@ def _format_cell_value(value: Any) -> Any:
     return value
 
 
-def _build_summary_counts(audit_response: Any, enriched: list[dict[str, Any]]) -> dict[str, Any]:
+def _build_summary_counts(
+    audit_response: Any,
+    enriched: list[dict[str, Any]],
+    decisions: list[Any] | None = None,
+    control: Any | None = None,
+) -> dict[str, Any]:
     summary = audit_response.summary or {}
     record_results = audit_response.record_results or []
     customer_price_missing = sum(
@@ -962,8 +972,25 @@ def _build_summary_counts(audit_response: Any, enriched: list[dict[str, Any]]) -
         "客户价缺失数量": customer_price_missing,
         "客户价请求失败数量": customer_price_failed,
         "价格不一致数量": int(summary.get("price_mismatch_count", 0)),
+        **(_price_index_summary(decisions, control)),
         "输出时间": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
+
+
+def _price_index_summary(decisions: list[Any] | None, control: Any | None) -> dict[str, Any]:
+    if decisions is None:
+        warning = getattr(control, "warning", "") if control is not None else ""
+        return {"价格指数管控": f"未启用（{warning}）" if warning else "未启用"}
+    controlled = sum(1 for d in decisions if d is not None and getattr(d, "controlled", "") == "是")
+    blocked = sum(1 for d in decisions if d is not None and getattr(d, "controlled", "") == "否")
+    counts: dict[str, Any] = {
+        "价格指数管控可推送数量": controlled,
+        "价格指数管控直接推送失败数量": blocked,
+    }
+    overwritten = sum(1 for d in decisions if d is not None and getattr(d, "source", "") == "人工配置")
+    if overwritten:
+        counts["价格指数管控人工覆盖数量"] = overwritten
+    return counts
 
 
 def _set_column_widths(sheet: Any, headers: list[str]) -> None:
@@ -1048,12 +1075,17 @@ def _compute_page_price_status(row, audit_result):
 
 
 
+PRICE_INDEX_CONTROL_COLUMNS = ("priceIndexControlled", "priceIndexControlNote")
+
+
 def _write_record_results_sheet(
     workbook: Workbook,
     headers: list[str],
     rows: list[dict[str, Any]],
     enriched: list[dict[str, Any]],
     audit_response: Any,
+    decisions: list[Any] | None = None,
+    control: Any | None = None,
 ) -> None:
     sheet = workbook.create_sheet("record_results")
     base_headers = [header for header in headers if header not in RESULT_APPENDED_COLUMNS]
@@ -1159,6 +1191,21 @@ def _write_record_results_sheet(
             over_30pct_value=over_30,
         )
 
+        # 价格指数管控（公告附件1）：是=可推送，否=直接推送失败
+        decision = decisions[row_index - 2] if decisions is not None and row_index - 2 < len(decisions) else None
+        if decision is not None:
+            merged["priceIndexControlled"] = decision.controlled
+            merged["priceIndexControlNote"] = decision.note
+        else:
+            merged["priceIndexControlled"] = ""
+            merged["priceIndexControlNote"] = ""
+
+        # 没有四级类目ID的行拿不到品类，不参与标红，避免把“没数据”当成“不可推送”
+        has_category = str(row.get("fourCategoryId") or "").strip() != ""
+        blocked_by_control = decision is not None and decision.controlled == "否" and has_category
+        block_fill = _price_index_block_fill(control)
+        mark_scope = getattr(getattr(control, "config", None), "mark_scope", "row")
+
         row_is_over = (
             over_30 == "TRUE"
             or saas_vs_cust_status == "SAAS_HIGHER_THAN_CUSTOMER_30"
@@ -1178,7 +1225,11 @@ def _write_record_results_sheet(
             ):
                 value = float(value)
             cell.value = _format_cell_value(value)
-            if row_is_over:
+            if blocked_by_control and header in PRICE_INDEX_CONTROL_COLUMNS:
+                cell.fill = block_fill
+            elif blocked_by_control and mark_scope == "row":
+                cell.fill = block_fill
+            elif row_is_over:
                 cell.fill = OVER_30_FILL
             elif header in HIGHLIGHTED_RESULT_COLUMNS:
                 cell.fill = HIGHLIGHT_FILL
@@ -1188,20 +1239,71 @@ def _write_record_results_sheet(
     _set_column_widths(sheet, final_headers)
 
 
+def _price_index_block_fill(control: Any | None) -> PatternFill:
+    """“否（直接推送失败）”行的底色，取自配置 fail_fill_color。"""
+    color = getattr(getattr(control, "config", None), "fail_fill_color", None) or "FF9999"
+    cached = _PRICE_INDEX_FILL_CACHE.get(color)
+    if cached is None:
+        cached = PatternFill(start_color=color, end_color=color, fill_type="solid")
+        _PRICE_INDEX_FILL_CACHE[color] = cached
+    return cached
+
+
+def _resolve_price_index_control(control: Any | None) -> Any:
+    """取用价格指数管控上下文：显式传入优先，否则读 config/category_control.json。"""
+    if control is not None:
+        return control
+    try:
+        from app.services.category_control import load_category_control
+    except ImportError as exc:  # 单独跑脚本且仓库根不在 sys.path 时
+        return _InactiveControl(f"无法导入价格指数管控模块：{exc}")
+    return load_category_control()
+
+
+class _InactiveControl:
+    def __init__(self, warning: str = "") -> None:
+        self.config = None
+        self.index = None
+        self.warning = warning
+
+    @property
+    def active(self) -> bool:
+        return False
+
+    def resolve(self, four_category_id: Any):
+        return None
+
+
+_PRICE_INDEX_FILL_CACHE: dict[str, PatternFill] = {}
+
+
 def write_audit_workbook(
     output_path: Path,
     headers: list[str],
     rows: list[dict[str, Any]],
     enriched: list[dict[str, Any]],
     audit_response: Any,
+    *,
+    control: Any | None = None,
 ) -> None:
     if output_path.suffix.lower() not in {".xlsx", ".xlsm"}:
         raise ValueError(f"输出文件必须是 xlsx：{output_path}")
     output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    control_context = _resolve_price_index_control(control)
+    warning = getattr(control_context, "warning", "")
+    if warning:
+        print(f"[价格指数管控] 未启用：{warning}")
+    decisions = (
+        [control_context.resolve(row.get("fourCategoryId")) for row in rows]
+        if getattr(control_context, "active", False)
+        else None
+    )
+
     workbook = Workbook()
-    summary_counts = _build_summary_counts(audit_response, enriched)
+    summary_counts = _build_summary_counts(audit_response, enriched, decisions, control_context)
     _write_summary_sheet(workbook, summary_counts)
-    _write_record_results_sheet(workbook, headers, rows, enriched, audit_response)
+    _write_record_results_sheet(workbook, headers, rows, enriched, audit_response, decisions, control_context)
     workbook.save(str(output_path))
 
 

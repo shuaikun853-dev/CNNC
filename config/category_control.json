@@ -1,0 +1,16 @@
+{
+  "_说明": {
+    "enabled": "true：第一步最终审计表出表时自动追加「是否价格指数管控」「管控说明」两列，并把“否”的行标红。false：出表行为与历史完全一致。",
+    "catalog_xlsx": "价格指数管控品类表的原表路径，可随时替换；环境变量 CNNC_CATEGORY_CONTROL_CATALOG 可临时覆盖。",
+    "include_sheet2": "true：主表缺失的品类回退到 Sheet2 取名称与管控标记。",
+    "mark_scope": "row：命中“否”的整行标红；cell：只给「是否价格指数管控」两列标红。",
+    "fail_fill_color": "“否”的底色，6 位十六进制，默认 FF9999。",
+    "overrides": "按小类代码(6位)或四级类目ID(8位)覆盖管控结论，值只能是 \"是\" 或 \"否\"。例：{\"241799\": \"是\", \"150599\": \"否\"} 表示把 241799 改成可推送、把 150599 改成不可推送。留空 {} 表示完全按原表。"
+  },
+  "enabled": true,
+  "catalog_xlsx": "E:/.A中核运维/中核新邮件1022/公告附件1： 通用物资价格指数管控品类表.xlsx",
+  "include_sheet2": true,
+  "mark_scope": "row",
+  "fail_fill_color": "FF9999",
+  "overrides": {}
+}

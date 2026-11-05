@@ -24,7 +24,7 @@ python -m pytest tests -q
 ### 按改动范围
 ```powershell
 # 第一步审计、Excel/multi-site 安全门；人工模型逐条 fsync、真实 run_main 后续商城失败/并发技术失败仍保留成功回包，独立输入读回、去重/损坏/漂移/原子预留/写盘失败（全 fake worker/model）
-python -m pytest tests\test_manual_title_checkpoint.py tests\test_model_parallel_batches.py tests\test_work_01_saas_approval_json_audit.py -q
+python -m pytest tests\test_manual_title_checkpoint.py tests\test_model_parallel_batches.py tests\test_work_01_saas_approval_json_audit.py tests\test_category_control.py -q
 # 下架/不存在 NOT_FOUND → 业务零价 → 完成；保留证据，清除陈旧远端 blocker，认证/风控/网络错误仍留空（全 fake worker/tmp SQLite）
 python -m pytest tests\test_incremental_local_fallback.py tests\test_work_01_saas_approval_json_audit.py -k "not_found or unavailable" -q
 # SaaS / 招商局 Token 初始化、Rotation、原子保存、并发锁和只读 401 单次重试
