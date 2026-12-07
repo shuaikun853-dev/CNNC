@@ -419,12 +419,13 @@ PERSISTENT_PROFILE = (
 
 
 class _FakeLoginContext:
-    """fake CDP 上下文：cookies() 返回含 TGC 的 cookie（模拟真人登录已完成）。"""
+    """fake CDP 上下文：cookies() 返回新门户 token（模拟真人登录已完成）。"""
 
     def cookies(self):
         return [
-            {"name": "TGC", "value": "tgc-fresh", "domain": "sso.cnncecp.com"},
-            {"name": "SESSION", "value": "sess-fresh", "domain": "sso.cnncecp.com"},
+            {"name": "token",
+             "value": "AT-{WEB}:TEST-0123456789ABCDEF0123456789ABCDEF",
+             "domain": "one.cnncecp.com", "path": "/"},
             {"name": "K5CjYVsXPtdVO", "value": "waf-k5", "domain": ".cnncecp.com"},
         ]
 
@@ -438,14 +439,10 @@ class _FakeLoginBrowser:
 
 
 def test_case21_cmd_login_launches_ephemeral_profile_and_removes_it(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, capsys
 ):
-    """cmd_login 必须用一次性临时 Profile 启动，返回后删除该目录。
-
-    持久 PROFILE_DIR 中物理残留的陈旧 TGC 会被"崩溃恢复"还原，cmd_login
-    启动 ~2 秒即误判登录成功并关窗，用户永远没机会输密码。login 改为空
-    cookie 临时 Profile 启动后，TGC 只可能来自本次真人登录新签发。
-    """
+    """cmd_login 必须用一次性临时 Profile 启动，返回后删除该目录，并以
+    stdout 单行 ``AT=`` 交接新门户 token（不再落 storage_state）。"""
     captured = {}
 
     def fake_launch(url=None, headless=False, *, user_data_dir=None):
@@ -478,9 +475,11 @@ def test_case21_cmd_login_launches_ephemeral_profile_and_removes_it(
     assert captured["url"] == browser.LOGIN_ENTRY
     # (2) cmd_login 返回后临时目录已被 rmtree（成功路径的 finally 清理）
     assert rmtree_calls == [Path(udd)]
-    # 成功路径不回归：storage_state 只落白名单 cookie（陈旧 K5 不落盘）
-    payload = json.loads(storage_state.read_text(encoding="utf-8"))
-    assert {c["name"] for c in payload["cookies"]} == {"TGC", "SESSION"}
+    out = capsys.readouterr().out
+    assert "LOGIN_OK" in out
+    assert "AT=AT-{WEB}:TEST-" in out
+    # 新门户登录不再落 storage_state（token 只经 stdout 交接）
+    assert not storage_state.exists()
 
 
 def test_case21_cmd_login_removes_temp_profile_even_on_launch_failure(
@@ -517,14 +516,17 @@ def test_case21_cmd_login_removes_temp_profile_even_on_launch_failure(
 
 
 def test_case21_cmd_login_source_uses_ephemeral_profile():
-    """源码级断言：cmd_login 只用临时 Profile + rmtree 清理。
+    """源码级断言：默认 login 仍走临时 Profile + rmtree；持久模式显式存在。
 
     2026-09-15 起 mkdtemp 收敛进 _make_browser_profile_dir（E 盘
-    runtime/browser_tmp + 陈旧清扫，见 tests/test_cnnc_auth_browser_tmp_root.py），
-    本断言随之更新为"经由该辅助函数取临时 Profile"（非削弱，理由同 Case 17）。
+    runtime/browser_tmp + 陈旧清扫）；2026-12 新增 --persistent 门户专用
+    Profile（用户可继续使用窗口），必须与默认临时模式并存且清理逻辑保留。
     """
     source = inspect.getsource(browser.cmd_login)
-    assert "PROFILE_DIR" not in source
+    assert "_make_browser_profile_dir(" in source
+    assert "PERSISTENT_PROFILE_DIR" in source
+    assert "_remove_browser_profile(login_dir)" in source
+    assert "BROWSER_KEPT_OPEN" in source
     assert "_make_browser_profile_dir(" in source
     assert "_remove_browser_profile" in source
 

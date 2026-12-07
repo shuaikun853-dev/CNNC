@@ -236,31 +236,23 @@ def test_case1_valid_at_business_request_skips_refresh(tmp_path):
 # ---------------------------------------------------------------------- Case 2
 
 
-def test_case2_auth_failure_triggers_refresh_and_retry_once(tmp_path):
-    state_path, ledger_path = _auth_paths(tmp_path)
+def test_case2_auth_failure_fails_fast_without_refresh(tmp_path):
+    state_path, _ledger_path = _auth_paths(tmp_path)
     _seed_valid_state(state_path, at=OLD_AT)
-    opener = _FakeOpener(
-        [
-            dict(AUTH_FAILURE_PAYLOAD),
-            {"rspCode": "0000", "rows": [{"documentId": "d1"}]},
-        ]
-    )
+    opener = _FakeOpener([dict(AUTH_FAILURE_PAYLOAD)])
     provider, calls = _make_provider(tmp_path, opener=opener)
 
-    payload = provider.request_json_cnnc(
-        _query_factory(), read_only=True, opener=opener
-    )
+    with pytest.raises(CnncAuthError) as excinfo:
+        provider.request_json_cnnc(
+            _query_factory(), read_only=True, opener=opener
+        )
 
-    assert payload["rspCode"] == "0000"
-    assert payload["rows"] == [{"documentId": "d1"}]
-    assert calls == {"harvest": 1, "exchange": 1, "verify": 1}
+    assert excinfo.value.status == CnncAuthStatus.SSO_LOGIN_REQUIRED
+    assert calls == {"harvest": 0, "exchange": 0, "verify": 0}
+    assert len(opener.requests) == 1
     state = _read_state(state_path)
-    assert state["access_token"] == NEW_AT
-    assert state["last_status"] == CnncAuthStatus.REFRESHED
-    assert opener.requests[0].headers["access-token"] == OLD_AT
-    assert opener.requests[1].headers["access-token"] == NEW_AT
-    events = [event["event"] for event in _read_ledger_events(ledger_path)]
-    assert "CNNC_AUTH_REFRESHED" in events
+    assert state["access_token"] == OLD_AT
+    assert state["last_status"] == CnncAuthStatus.SSO_LOGIN_REQUIRED
 
 
 @pytest.mark.parametrize(
@@ -270,10 +262,9 @@ def test_case2_auth_failure_triggers_refresh_and_retry_once(tmp_path):
         urllib.error.HTTPError(CUSTOMER_QUERY_URL, 401, "Unauthorized", {}, None),
     ],
 )
-def test_read_only_request_can_forbid_browser_refresh(tmp_path, event):
+def test_read_only_request_auth_failure_requires_login(tmp_path, event):
     state_path, _ledger_path = _auth_paths(tmp_path)
     _seed_valid_state(state_path)
-    original_state = state_path.read_bytes()
     opener = _FakeOpener([event])
     provider, calls = _make_provider(tmp_path, opener=opener)
 
@@ -282,10 +273,11 @@ def test_read_only_request_can_forbid_browser_refresh(tmp_path, event):
             _query_factory(), read_only=True, opener=opener, allow_refresh=False
         )
 
-    assert excinfo.value.status == CnncAuthStatus.AUTH_RETRY_FAILED
+    assert excinfo.value.status == CnncAuthStatus.SSO_LOGIN_REQUIRED
     assert calls["harvest"] == 0
     assert len(opener.requests) == 1
-    assert state_path.read_bytes() == original_state
+    state = _read_state(state_path)
+    assert state["last_status"] == CnncAuthStatus.SSO_LOGIN_REQUIRED
 
 
 def test_no_refresh_request_does_not_bootstrap_or_record_waf_state(tmp_path):
@@ -379,7 +371,7 @@ def test_case3b_concurrent_refresh_serializes_and_harvests_once(tmp_path):
 # ---------------------------------------------------------------------- Case 4
 
 
-def test_case4_sso_failure_breaker_and_force_bypass(tmp_path):
+def test_case4_auth_failure_no_harvest_then_force_refresh(tmp_path):
     state_path, _ledger_path = _auth_paths(tmp_path)
     _seed_valid_state(state_path, at=OLD_AT)
     harvest_calls = []
@@ -398,21 +390,22 @@ def test_case4_sso_failure_breaker_and_force_bypass(tmp_path):
         provider.request_json_cnnc(_query_factory(), read_only=True, opener=opener)
 
     assert excinfo.value.status == CnncAuthStatus.SSO_LOGIN_REQUIRED
-    assert len(harvest_calls) == 1  # 只 harvest 一次，无循环重试
+    assert len(harvest_calls) == 0  # 不再自动 harvest
     state = _read_state(state_path)
     assert state["last_status"] == CnncAuthStatus.SSO_LOGIN_REQUIRED
 
-    # 冷却期内再次刷新：断路器直接拦截，不再触发 harvest
+    # 冷却期内 refresh：断路器直接拦截，仍不触发 harvest
     with pytest.raises(CnncAuthError) as cooldown_exc:
         provider.refresh()
     assert cooldown_exc.value.status == CnncAuthStatus.SSO_LOGIN_REQUIRED
-    assert len(harvest_calls) == 1
+    assert len(harvest_calls) == 0
 
-    # force=True 绕过冷却（人工显式重试）
+    # force=True 绕过冷却（仅旧 refresh 兼容路径；新门户入口不走这里）
     mode["fail"] = False
     at = provider.refresh(force=True)
 
     assert at == NEW_AT
+    assert len(harvest_calls) == 1
     state = _read_state(state_path)
     assert state["access_token"] == NEW_AT
     assert state["last_status"] == CnncAuthStatus.REFRESHED
@@ -521,21 +514,16 @@ def test_case7_second_curl_replace_failure_no_partial_update(tmp_path, monkeypat
 # ---------------------------------------------------------------------- Case 8
 
 
-def test_case8_running_adapter_picks_up_refreshed_token_without_restart(tmp_path):
+def test_case8_running_adapter_auth_failure_requires_login(tmp_path):
     state_path, _ledger_path = _auth_paths(tmp_path)
     _seed_valid_state(state_path, at=OLD_AT)
-    customer_rows = [{"documentId": "c1"}]
     opener = _FakeOpener(
         [
             {"rspCode": "0000", "count": 0, "rows": []},  # saas page 1
             dict(AUTH_FAILURE_PAYLOAD),  # customer 第 1 次：AT 已失效
-            {"rspCode": "0000", "count": 1, "rows": customer_rows},  # 第 2 次：新 AT
         ]
     )
     provider, calls = _make_provider(tmp_path, opener=opener, monotonic=lambda: 0.0)
-    # 同一 Adapter / 同一 provider 实例，全程不重建；Adapter 与 provider 必须
-    # 共用同一 monotonic 时钟基座——Adapter 注入的 deadline_monotonic 是
-    # monotonic 绝对时刻，provider 也按同一时钟换算剩余预算
     adapter = CnncSaasSnapshotAdapter(
         _saas_config(),
         _customer_config(),
@@ -546,26 +534,20 @@ def test_case8_running_adapter_picks_up_refreshed_token_without_restart(tmp_path
         sleep=lambda _seconds: None,
     )
 
-    snapshot = adapter.fetch(source_label="autorenew-case8")
+    with pytest.raises(CnncAuthError) as excinfo:
+        adapter.fetch(source_label="autorenew-case8")
 
-    assert snapshot.saas_count == 0
-    assert snapshot.customer_count == len(customer_rows)
-    assert [
-        (page.side, page.page, page.row_count, page.count)
-        for page in snapshot.page_evidence
-    ] == [
-        ("saas", 1, 0, 0),
-        ("customer", 1, 1, 1),
-    ]
-    assert calls["harvest"] == 1
+    assert excinfo.value.status == CnncAuthStatus.SSO_LOGIN_REQUIRED
+    assert calls["harvest"] == 0
     customer_requests = [
         request
         for request in opener.requests
         if "quasiStandardCommodityDocumentModel" in request.full_url
     ]
-    assert len(customer_requests) == 2
+    assert len(customer_requests) == 1
     assert customer_requests[0].headers["access-token"] == OLD_AT
-    assert customer_requests[1].headers["access-token"] == NEW_AT
+    state = _read_state(state_path)
+    assert state["last_status"] == CnncAuthStatus.SSO_LOGIN_REQUIRED
 
 
 # --------------------------------------------------------------------- Case 11

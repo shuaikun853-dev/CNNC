@@ -1300,14 +1300,20 @@ def _detail_worker(
                 timeout=max(0.001, remaining),
             )
             if cnnc_provider is not None and _auth_rejected(response):
-                # AT 被拒（payload 认证失败或 HTTP 401）：刷新一次并重发（第二次
-                # 结果为准，不第三次请求）。refresh 受 SSO 冷却断路器与 detail
-                # 总预算 deadline 约束，其 CnncAuthError 是 RuntimeError 子类，
-                # 直接上抛（fail-fast）。
-                current_at = cnnc_provider.refresh(
-                    stale_access_token=current_at,
-                    deadline_monotonic=detail_deadline,
-                )
+                # 新门户无 refresh token：认证被拒时只验证/落状态并要求人工
+                # 重登，绝不启动旧 SSO/OC harvest 浏览器。
+                if hasattr(cnnc_provider, "ensure_valid"):
+                    cnnc_provider.ensure_valid(
+                        deadline_monotonic=detail_deadline,
+                        allow_browser_refresh=False,
+                    )
+                    current_at = cnnc_provider.get_access_token()
+                else:
+                    # 旧 duck-type 测试/provider seam：保留 refresh 一次语义。
+                    current_at = cnnc_provider.refresh(
+                        stale_access_token=current_at,
+                        deadline_monotonic=detail_deadline,
+                    )
                 config = dict(template)
                 _apply_cnnc_at(config, current_at)
                 remaining = timeout_seconds - (monotonic() - started)

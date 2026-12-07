@@ -82,9 +82,32 @@ SSO_RETRY_COOLDOWN_SECONDS = 900.0
 # preflight 缓存窗口：verify 通过后 6 小时内不再发网络验证请求。
 PREFLIGHT_MAX_VERIFY_AGE_SECONDS = 6 * 3600.0
 
-AT_PATTERN = r"AT-\d+-[A-Za-z0-9]+"
+AT_PATTERN = r"AT-[^\s'\";]+"
 AT_RE = re.compile(AT_PATTERN)
 AT_COOKIE_RE = re.compile(r"token=" + AT_PATTERN)
+
+
+def is_access_token(value: str) -> bool:
+    """新/旧中核 AT 的宽松形态判定（不解析语义，只防注入/空白）。"""
+    token = str(value or "").strip()
+    return (
+        token.startswith("AT-")
+        and 20 <= len(token) <= 200
+        and not re.search(r"[\s'\";]", token)
+    )
+
+
+def replace_token_fields(text: str, token: str) -> tuple[str, int]:
+    """按字段替换 token：Cookie 的 ``token=`` 与 ``access-token:`` 头。
+
+    新门户 token 形如 ``AT-{WEB}:XXXXXX-<32hex>``，旧 ``AT_RE`` 不再匹配；
+    字段替换对新旧格式都有效。返回 (new_text, replacement_count)。
+    """
+    new_text, n1 = re.subn(
+        r"(?i)(token=)[^;'\"\s]+", lambda m: m.group(1) + token, text)
+    new_text, n2 = re.subn(
+        r"(?i)(access-token:\s*)[^\s'\"]+", lambda m: m.group(1) + token, new_text)
+    return new_text, n1 + n2
 
 _LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[str, threading.RLock] = {}
@@ -208,9 +231,10 @@ def _process_lock(
 
 
 def inject_auth(request: urllib.request.Request, at: str) -> None:
-    """注入 AT：``access-token`` 头 + Cookie 中 ``token=AT-...`` 子串替换。
+    """注入 AT：``access-token`` 头 + Cookie 中 ``token=`` 值替换。
 
-    无 Cookie 头则不添加。
+    新门户 token 不再匹配旧 ``AT-<数字>-...`` 正则，因此 Cookie 用字段级
+    替换；无 Cookie 头则不添加。
     """
     request.headers["access-token"] = at
     cookie = ""
@@ -219,9 +243,9 @@ def inject_auth(request: urllib.request.Request, at: str) -> None:
             cookie = str(value or "")
             break
     if cookie:
-        replaced = AT_COOKIE_RE.sub(f"token={at}", cookie)
-        if replaced != cookie:
-            request.headers["Cookie"] = replaced
+        new_cookie, count = replace_token_fields(cookie, at)
+        if count and new_cookie != cookie:
+            request.headers["Cookie"] = new_cookie
 
 
 class CnncAuthProvider:
@@ -903,17 +927,15 @@ class CnncAuthProvider:
         deadline_monotonic: float | None = None,
         allow_refresh: bool = True,
     ) -> dict[str, Any]:
-        """带认证的业务 JSON 请求：只读请求允许一次「刷新 + 重试」。
+        """带认证的业务 JSON 请求；认证失败立即要求人工重登。
 
-        deadline 契约：``deadline_monotonic``（monotonic 基准绝对截止）透传给
-        内部 refresh，每次 HTTP 尝试的超时也被剩余时间截断，耗尽即抛
-        AUTH_REFRESH_DEADLINE_EXCEEDED。
-        WAF 语义（§14）：HTTP 412 = WAF 上下文失效拦截，≠ AT 失效——立即抛
-        CNNC_WAF_CONTEXT_STALE，不刷新不重试（禁止误导性续签循环）；
-        401 与 payload 认证失败行为不变。
+        新门户没有 refresh token，旧 SSO/OC harvest 链路已停用：遇到 401 或
+        payload 认证失败时只落 ``SSO_LOGIN_REQUIRED`` 状态并上抛，绝不启动
+        浏览器、绝不自动重试。WAF 语义（§14）：HTTP 412 = WAF 上下文失效
+        拦截，≠ AT 失效——立即抛 CNNC_WAF_CONTEXT_STALE，不刷新不重试。
         """
         direct = opener if opener is not None else self.opener
-        attempts = 2 if read_only and allow_refresh else 1
+        attempts = 1
         for attempt in range(attempts):
             remaining = self._remaining_seconds(deadline_monotonic)
             if remaining <= 0.0:
@@ -949,48 +971,45 @@ class CnncAuthProvider:
                         CnncAuthStatus.CNNC_WAF_CONTEXT_STALE,
                         "WAF 上下文失效（HTTP 412），需重新建立 WAF 会话",
                     ) from exc
-                if read_only and attempt == 0 and exc.code == 401:
-                    if not allow_refresh:
-                        raise CnncAuthError(
-                            CnncAuthStatus.AUTH_RETRY_FAILED,
-                            "CNNC AT rejected; automatic refresh disabled for this request",
-                        ) from exc
-                    self._log("AT 被拒（HTTP 401），刷新后重试一次")
-                    self.refresh(
-                        stale_access_token=stale,
-                        deadline_monotonic=deadline_monotonic,
+                if exc.code == 401:
+                    self._record_failure(
+                        CnncAuthStatus.SSO_LOGIN_REQUIRED,
+                        "登录态已失效，请重新登录",
                     )
-                    continue
+                    raise CnncAuthError(
+                        CnncAuthStatus.SSO_LOGIN_REQUIRED,
+                        "登录态已失效，请重新登录",
+                    ) from exc
                 raise
             if not isinstance(payload, dict):
                 raise CnncAuthError(
                     CnncAuthStatus.AUTH_RETRY_FAILED, "业务接口响应必须是 JSON 对象"
                 )
             if _payload_is_auth_failure(payload):
-                if read_only and allow_refresh and attempt == 0:
-                    self._log("AT 被拒（rspCode 认证失败），刷新后重试一次")
-                    self.refresh(
-                        stale_access_token=stale,
-                        deadline_monotonic=deadline_monotonic,
-                    )
-                    continue
+                self._record_failure(
+                    CnncAuthStatus.SSO_LOGIN_REQUIRED,
+                    "登录态已失效，请重新登录",
+                )
                 raise CnncAuthError(
-                    CnncAuthStatus.AUTH_RETRY_FAILED, "CNNC 认证失败，刷新重试后仍未恢复"
+                    CnncAuthStatus.SSO_LOGIN_REQUIRED,
+                    "登录态已失效，请重新登录",
                 )
             return payload
         raise CnncAuthError(
-            CnncAuthStatus.AUTH_RETRY_FAILED, "CNNC 认证失败，刷新重试后仍未恢复"
+            CnncAuthStatus.SSO_LOGIN_REQUIRED, "登录态已失效，请重新登录"
         )
 
     def ensure_valid(
         self, *, timeout: float = VERIFY_TIMEOUT_SECONDS,
         deadline_monotonic: float | None = None,
+        allow_browser_refresh: bool = True,
     ) -> None:
-        """Verify and optionally refresh within one absolute automatic budget.
+        """Verify current token; optionally refresh within one absolute budget.
 
-        Without a caller deadline, retain the former stage limits as one finite
-        total: existing-token verify + lock wait + harvest + exchange + new-token
-        verify. Manual refresh(force=True) is unaffected.
+        ``allow_browser_refresh=False``（Dashboard“刷新 cURL”/定时 cURL 维护）
+        在验证失败时只落失败状态并抛 ``SSO_LOGIN_REQUIRED``，绝不启动浏览器
+        harvest——新门户已无旧 SSO/OC 链路，自动弹浏览器只会白等并骚扰用户。
+        默认 True 保留内部/历史调用语义。
         """
         if deadline_monotonic is None:
             deadline_monotonic = self.monotonic() + (
@@ -1018,6 +1037,17 @@ class CnncAuthProvider:
         if verified:
             self._mark_verify_ok(deadline_monotonic=deadline_monotonic)
             return
+        if not allow_browser_refresh:
+            # 新门户：没有 refresh token / 旧 harvest 链路已失效；只落状态，
+            # 不启动浏览器，明确要求人工重新登录。
+            self._record_failure(
+                CnncAuthStatus.SSO_LOGIN_REQUIRED,
+                "登录态已失效，请重新登录",
+            )
+            raise CnncAuthError(
+                CnncAuthStatus.SSO_LOGIN_REQUIRED,
+                "登录态已失效，请重新登录",
+            )
         self.refresh(stale_access_token=current, deadline_monotonic=deadline_monotonic)
 
     def get_status(self) -> dict[str, Any]:
@@ -1042,11 +1072,52 @@ class CnncAuthProvider:
             "login_required": status in {
                 CnncAuthStatus.SSO_LOGIN_REQUIRED,
                 CnncAuthStatus.LOGIN_RECOVERY_FAILED,
+                CnncAuthStatus.OC_NOT_CAPTURED,
+                CnncAuthStatus.AT_VERIFY_FAILED,
             },
             "cooldown_remaining_seconds": round(
                 self._sso_cooldown_remaining_seconds(state), 3
             ),
         }
+
+    def publish_manual_token(self, token: str, *, source: str = "manual-portal") -> str:
+        """人工登录捕获的新门户 token：验证→发布 state→同步 cURL→ledger。
+
+        验证失败绝不写 state（防止坏 token 覆盖可用 token）。本方法不触发
+        harvest/refresh；调用方负责确保 token 来自受控浏览器。
+        """
+        token = str(token or "").strip()
+        if not is_access_token(token):
+            raise CnncAuthError(
+                CnncAuthStatus.AT_VERIFY_FAILED, "新门户 token 形态不合法"
+            )
+        if not self._verify(token):
+            raise CnncAuthError(
+                CnncAuthStatus.AT_VERIFY_FAILED, "新门户 token 只读业务验证未通过"
+            )
+        now = _utc_now_iso()
+        state = {
+            "schema": 1,
+            "access_token": token,
+            "obtained_at": now,
+            "source": source,
+            "last_status": CnncAuthStatus.REFRESHED,
+            "last_refresh_at": now,
+            "last_failure_at": "",
+            "last_attempt_at": now,
+            "failure_type": "",
+            "last_verify_at": now,
+            "last_error": "",
+        }
+        with self._locked(wait_seconds=15):
+            self._atomic_write_state(state)
+        synced = self.sync_curl_files(token)
+        try:
+            self.ledger(CnncAuthStatus.REFRESHED, at=redact_secret(token),
+                        files=len(synced), exchange=source)
+        except OSError:
+            pass
+        return token
 
     # ------------------------------------------------------------------ cURL 同步
 
@@ -1060,7 +1131,10 @@ class CnncAuthProvider:
                 if not target.exists():
                     continue
                 text = target.read_bytes().decode("utf-8", errors="replace")
-                new_text, count = AT_RE.subn(new_at, text)
+                new_text, count = replace_token_fields(text, new_at)
+                if count == 0:
+                    # 兼容旧模板：字段名不在时回退旧 AT 形态替换。
+                    new_text, count = AT_RE.subn(new_at, text)
                 if count == 0 or new_text == text:
                     continue
                 tmp = target.with_name(f"{target.name}.{uuid4().hex}.tmp")

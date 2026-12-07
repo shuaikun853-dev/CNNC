@@ -262,13 +262,24 @@ class _RefreshProgressBody(BaseModel):
     business_date: str | None = None
 
 
-def _guard_operator_action(request: Request, expected_action_type: str) -> None:
+class _ImportTokenBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # 不设 max_length：Pydantic 422 会把超长输入回显到 detail.input，
+    # token 属于敏感凭证；长度在端点内手动校验并以 400 返回。
+    token: str = ""
+
+
+def _guard_operator_action(
+    request: Request, expected_action_type: str, *,
+    extra_allowed_origins: frozenset[str] = frozenset(),
+) -> None:
     """Local-only, token-bearing guard; must be the first line of every POST.
 
     1. Host header 的 host 名必须属于本机(端口任意;TestClient 的
        testserver/testclient 供本机进程测试)。
     2. Origin 若存在必须同源(scheme http/https 且 host 同上);缺失 Origin
-       的非浏览器本机调用仍放行。
+       的非浏览器本机调用仍放行。少数本机专用入口可显式放行特定
+       chrome-extension:// Origin（如 CNNC token bridge 扩展）。
     3. X-Dashboard-Action-Token 必须等于进程启动时生成的 _ACTION_TOKEN。
     """
     host = urlsplit("//" + (request.headers.get("host") or "")).hostname
@@ -277,7 +288,7 @@ def _guard_operator_action(request: Request, expected_action_type: str) -> None:
             "error_code": "NON_LOCAL_HOST",
             "message": "驾驶舱操作仅允许本机(127.0.0.1/localhost)访问"})
     origin = request.headers.get("origin")
-    if origin:
+    if origin and origin not in extra_allowed_origins:
         parsed = urlsplit(origin)
         if parsed.scheme not in ("http", "https") or \
                 str(parsed.hostname or "").lower() not in _LOOPBACK_HOSTS:
@@ -541,6 +552,11 @@ def dashboard_job_refresh_progress(
 # ======================================================================
 
 _CNNC_LOGIN_THROTTLE_SECONDS = 60.0
+# 本机 CNNC token bridge 扩展（tools/cnnc_token_bridge_extension）的稳定
+# unpacked ID；只对 import-token 入口放行这个 Origin，其他 POST 仍严格同源。
+_TOKEN_IMPORT_EXTENSION_ORIGINS = frozenset({
+    "chrome-extension://igjcjfglbjgdgcgnmcncajdnpnnjiikb",
+})
 # 进程内单例节流:60 秒内只允许启动一次登录浏览器(monotonic 时间戳)。
 _cnnc_login_launched_at: float | None = None
 # 手动 cURL 刷新的独立 60 秒节流计时(与 login 节流互不影响)。
@@ -637,7 +653,7 @@ def dashboard_cnnc_auth_login(request: Request) -> JSONResponse:
     try:
         subprocess.Popen(
             [sys.executable, str(_ROOT_DIR / "scripts" / "cnnc_auth_refresh.py"),
-             "--login-and-recover"],
+             "--login-and-recover", "--persistent"],
             cwd=str(_ROOT_DIR), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             **popen_kwargs)
     except OSError as exc:  # FileNotFoundError 等:简讯返回,不暴露堆栈
@@ -647,7 +663,7 @@ def dashboard_cnnc_auth_login(request: Request) -> JSONResponse:
     _cnnc_login_launched_at = now
     return JSONResponse(
         {"started": True,
-         "note": "登录浏览器已启动；完成滑块/短信后系统将自动续签并恢复（无需其他操作）"},
+         "note": "登录窗口会保持打开；完成滑块/短信后自动捕获并恢复，之后可直接在该窗口使用门户"},
         status_code=202, headers=_NO_STORE)
 
 
@@ -697,6 +713,60 @@ def dashboard_cnnc_auth_refresh_curl(request: Request) -> JSONResponse:
         {"started": True,
          "note": "正在强制刷新认证并同步 cURL，完成后此处显示结果"},
         status_code=202, headers=_NO_STORE)
+
+
+@router.post("/api/cnnc-auth/import-token")
+def dashboard_cnnc_auth_import_token(
+    request: Request, body: _ImportTokenBody
+) -> JSONResponse:
+    """从用户当前已登录浏览器手动导入 token（不新登录、不弹新窗口）。
+
+    用户在中核门户页 F12 Console 复制 ``document.cookie`` 里的 ``token``，
+    粘贴到 Dashboard；本端点只读验证后发布认证并同步 cURL。token 绝不回显、
+    不写日志。
+    """
+    _guard_operator_action(
+        request, "cnnc-auth-import-token",
+        extra_allowed_origins=_TOKEN_IMPORT_EXTENSION_ORIGINS)
+    token = str(body.token or "").strip()
+    if not token:
+        raise HTTPException(status_code=400, detail={
+            "error_code": "CNNC_TOKEN_EMPTY",
+            "message": "请粘贴当前浏览器里的 token"})
+    if len(token) > 512:
+        raise HTTPException(status_code=400, detail={
+            "error_code": "CNNC_TOKEN_INVALID",
+            "message": "token 过长，请确认粘贴的是当前门户 token"})
+    from app.services.daily_audit_store import ProcessLock
+    if ProcessLock.inspect(_AUTH_MAINTENANCE_LOCK_PATH)["active"]:
+        return JSONResponse(
+            {"error": "CNNC 认证维护正在进行，请先完成当前操作",
+             "error_code": "AUTH_MAINTENANCE_BUSY",
+             "status_name": "AUTH_MAINTENANCE_BUSY"},
+            status_code=409, headers=_NO_STORE)
+    from scripts.cnnc_auth_core import (
+        CnncAuthError, CnncAuthProvider, is_access_token,
+    )
+    if not is_access_token(token):
+        raise HTTPException(status_code=400, detail={
+            "error_code": "CNNC_TOKEN_INVALID",
+            "message": "token 形态不合法，请确认复制的是当前门户的 token"})
+    try:
+        CnncAuthProvider().publish_manual_token(token, source="browser-import")
+    except CnncAuthError as exc:
+        # 只报受控文案，绝不把 token 或底层细节回显到页面/日志。
+        raise HTTPException(status_code=400, detail={
+            "error_code": "CNNC_TOKEN_IMPORT_FAILED",
+            "message": "token 只读验证失败；请确认它仍有效且来自当前已登录门户"}) from exc
+    except Exception as exc:  # noqa: BLE001 — 读取/写入异常只降级本端点
+        raise HTTPException(status_code=503, detail={
+            "error_code": "CNNC_TOKEN_IMPORT_UNAVAILABLE",
+            "message": "认证导入暂时不可用，请稍后重试",
+            "type": type(exc).__name__}) from exc
+    return JSONResponse(
+        {"imported": True,
+         "note": "已导入当前浏览器登录态并同步 cURL；无需新登录"},
+        headers=_NO_STORE)
 
 
 # ======================================================================
