@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Iterable
 
-from app.services.customer_price_semantics import customer_price_business_state
+from app.services.customer_price_semantics import CUSTOMER_ABSENT_SKIPPED, customer_price_business_state
 from app.services.daily_audit_store import ProcessLock
 from app.services.incremental_audit_runtime import DEFAULT_RUNTIME_ROOT, runtime_paths
 from app.services.legacy_zhaoshang_adapter import EXTERNAL_TOOL_PATH
@@ -23,6 +23,7 @@ from app.services.page_price_semantics import (
     valid_page_price_result,
 )
 from app.services.remote_stall_breaker import evaluate_remote_stall
+from app.services.same_product_match_policy import BINARY_POLICY_VERSION, pinned_contract
 from app.services.snapshot_membership import membership_source_id, snapshot_row_expression
 
 
@@ -151,7 +152,7 @@ def _empty_status(
         "frozen_snapshot_id": None,
         "counts": {"discovered": 0, "unique_items": 0, "new": 0, "changed": 0, "processed": 0},
         "detail": {**_empty_stage(), **_empty_customer_price()},
-        "model": _empty_stage(),
+        "model": {**_empty_stage(), "skipped": 0},
         "crawl": {
             "pending": 0, "running": 0, "completed": 0, "no_result": 0,
             "unplanned": 0, "planning_pending": 0, "unknown": 0, "manual": 0,
@@ -334,8 +335,8 @@ def _stage_status(connection: sqlite3.Connection, snapshot_id: int, stage: str, 
 
 
 def _customer_price_summary(
-    connection: sqlite3.Connection, snapshot_id: int, expected: int
-) -> dict[str, int]:
+    connection: sqlite3.Connection, snapshot_id: int, expected: int, *, binary_policy: bool
+) -> tuple[dict[str, int], int]:
     """Classify each DETAIL row's evidence with the shared semantics module.
 
     Read-only: joins the same snapshot membership the technical
@@ -355,6 +356,9 @@ def _customer_price_summary(
     with ``detail.terminal`` it is the exact set finalize treats as actionable
     blockers, and the two sets are disjoint by stage state, so adding both
     never double-counts.
+
+    The second return value counts binary-policy rows skipped before a MODEL
+    stage was created. An existing MODEL stage always retains its own status.
     """
     summary = {
         "ready": 0,
@@ -367,8 +371,11 @@ def _customer_price_summary(
         "absent_skipped": 0,
         "success_blockers": 0,
     }
+    model_skipped = 0
     rows = connection.execute(
-        """SELECT w.state, w.result_json, w.error_text
+        """SELECT w.state, w.result_json, w.error_text,
+                  EXISTS(SELECT 1 FROM stage_work model
+                         WHERE model.audit_item_id=w.audit_item_id AND model.stage='MODEL') AS has_model
            FROM stage_work w
            JOIN (SELECT DISTINCT audit_item_id FROM snapshot_members WHERE snapshot_id=?) m
              ON m.audit_item_id=w.audit_item_id
@@ -394,8 +401,9 @@ def _customer_price_summary(
             summary["missing"] += 1
         elif state.key == "MISSING_PROVEN":
             summary["absent_proven"] += 1
-        elif state.key == "CUSTOMER_ABSENT_SKIPPED":
+        elif state.key == CUSTOMER_ABSENT_SKIPPED:
             summary["absent_skipped"] += 1
+            model_skipped += int(binary_policy and not row["has_model"])
         elif state.key == "FAILED":
             summary["failed"] += 1
         elif state.key == "INVALID":
@@ -422,7 +430,7 @@ def _customer_price_summary(
         "customer_absent_skipped": summary["absent_skipped"],
         "customer_price_success_blockers": summary["success_blockers"],
         "customer_price_ratio": round(summary["ready"] / required, 2) if required else 0,
-    }
+    }, model_skipped
 
 
 def _next_actions(status: dict[str, Any]) -> list[str]:
@@ -499,7 +507,7 @@ def collect_runtime_status(
         membership: dict[str, int] = {}
         unique_items = 0
         detail = _empty_stage()
-        model = _empty_stage()
+        model = {**_empty_stage(), "skipped": 0}
         if latest_id is not None:
             membership = _group_counts(
                 connection.execute(
@@ -516,8 +524,15 @@ def collect_runtime_status(
                 ).fetchone()[0]
             )
             detail = _stage_status(connection, target_snapshot_id, "DETAIL", unique_items)
-            detail.update(_customer_price_summary(connection, target_snapshot_id, unique_items))
+            contract = pinned_contract(dict(run)) or {}
+            customer_prices, model_skipped = _customer_price_summary(
+                connection, target_snapshot_id, unique_items,
+                binary_policy=contract.get("policy_version") == BINARY_POLICY_VERSION,
+            )
+            detail.update(customer_prices)
             model = _stage_status(connection, target_snapshot_id, "MODEL", unique_items)
+            model["pending"] -= model_skipped
+            model["skipped"] = model_skipped
 
         crawl_rows = connection.execute(
             """SELECT id, source_id, sku_id, exact_url, state, result_json, remote_job_id

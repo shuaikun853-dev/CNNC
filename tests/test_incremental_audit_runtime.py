@@ -1346,9 +1346,11 @@ def test_project_resources_and_default_runtime_root_do_not_depend_on_cwd(
     captured = {}
 
     class SnapshotAdapterSpy:
-        def __init__(self, saas_path, cnnc_path, *, auth_manager, cnnc_provider=None):
+        def __init__(self, saas_path, cnnc_path, *, auth_manager, cnnc_provider=None, policy):
             captured["saas"] = Path(saas_path)
             captured["cnnc"] = Path(cnnc_path)
+            assert policy.saas_page_size == 100_000
+            assert policy.customer_page_size == 100_000
 
     monkeypatch.setattr(runtime_module, "CnncSaasSnapshotAdapter", SnapshotAdapterSpy)
     monkeypatch.setattr(

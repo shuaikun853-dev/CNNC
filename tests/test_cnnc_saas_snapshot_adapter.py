@@ -401,3 +401,36 @@ def test_serialization_contract_preserves_order_and_duplicates():
 
     assert saas == {"rspCode": "0000", "count": 2, "rows": [{"vCommodityId": "a"}, {"vCommodityId": "a"}], "success": True}
     assert customer == {"rspCode": "0000", "count": 1, "rows": [{"documentId": "c"}], "success": True}
+
+def test_incremental_large_saas_page_does_not_change_customer_pagination():
+    adapter, opener = _adapter(
+        [
+            _ok([{"vCommodityId": "a"}, {"vCommodityId": "b"}], 2),
+            _ok([{"documentId": "c1"}], 2),
+            _ok([{"documentId": "c2"}], 2),
+        ],
+        policy=SnapshotFetchPolicy(page_size=1, saas_page_size=6000),
+    )
+
+    snapshot = adapter.fetch()
+
+    assert snapshot.saas_count == len(snapshot.saas_rows) == 2
+    assert snapshot.customer_count == len(snapshot.customer_rows) == 2
+    requests = [json.loads(request.data.decode("utf-8")) for request in opener.requests]
+    assert [(body["page"], body["limit"]) for body in requests] == [(1, 6000), (1, 1), (2, 1)]
+
+def test_incremental_large_customer_page_preserves_saas_and_counts():
+    adapter, opener = _adapter(
+        [
+            _ok([{"vCommodityId": "a"}], 1),
+            _ok([{"documentId": "c1"}, {"documentId": "c2"}], 2),
+        ],
+        policy=SnapshotFetchPolicy(saas_page_size=100000, customer_page_size=100000),
+    )
+
+    snapshot = adapter.fetch()
+
+    assert snapshot.saas_count == len(snapshot.saas_rows) == 1
+    assert snapshot.customer_count == len(snapshot.customer_rows) == 2
+    requests = [json.loads(request.data.decode("utf-8")) for request in opener.requests]
+    assert [(body["page"], body["limit"]) for body in requests] == [(1, 100000), (1, 100000)]

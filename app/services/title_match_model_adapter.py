@@ -7,8 +7,19 @@ import time
 from urllib import error, request
 
 from pydantic import Field
+from typing import Any
 
 from app.schemas.workflow import StrictModel
+from app.services.same_product_match_policy import (
+    BINARY_INSTRUCTION_SHA256,
+    BINARY_OUTPUT_LABELS,
+    BINARY_POLICY_VERSION,
+    BINARY_PROMPT_HASH,
+    BINARY_REQUIRED_FIELDS,
+    BINARY_RESPONSE_PROTOCOL_VERSION,
+    MAX_REQUEST_TIMEOUT_SECONDS,
+    build_binary_prompt_text,
+)
 from app.services.title_match_calibration import (
     CALIBRATED_MODEL,
     CALIBRATION_VERSION,
@@ -28,6 +39,17 @@ class TitleMatchModelRequest(StrictModel):
     sku_name: str
     model_audit_result: str = ""
     is_match: str = ""
+    #: Program-grouped CNNC attributes (exact-name rules).  Empty keeps the
+    #: calibrated legacy path unchanged.
+    customer_attributes: list[dict[str, Any]] = Field(default_factory=list)
+    #: Strategy selector.  ``legacy`` keeps every existing caller on the
+    #: calibrated prompt; only the formal STEP-1 entry that already pinned the
+    #: new contract passes ``attributes_binary_v1``.
+    policy_version: str = "legacy"
+
+    @property
+    def uses_binary_policy(self) -> bool:
+        return self.policy_version == BINARY_POLICY_VERSION
 
 
 class TitleMatchModelResult(StrictModel):
@@ -557,6 +579,194 @@ def _apply_shared_post_validation(req: TitleMatchModelRequest, result: TitleMatc
     return _apply_substitute_risk_guard(req, result)
 
 
+class ModelConfigurationError(RuntimeError):
+    """The binary policy cannot build a request (technical, never NOT_SAME).
+
+    Raised instead of returning a ``MODEL_UNAVAILABLE`` business result: under
+    the new policy a missing model configuration is a technical failure that
+    must stay FAILED/retryable-or-terminal, never a successful third label.
+    """
+
+
+# ---------------------------------------------------------------------------
+# attributes_binary_v1: frozen short prompt + strict two-label protocol
+# ---------------------------------------------------------------------------
+#: Cache/provenance identity of the new policy's prompt and result contract.
+BINARY_PROMPT_VERSION = BINARY_PROMPT_HASH
+BINARY_SCHEMA_VERSION = "sha256:" + hashlib.sha256(
+    json.dumps(
+        {
+            "predicate": "same_product_binary_json",
+            "response_protocol": BINARY_RESPONSE_PROTOCOL_VERSION,
+            "instruction_sha256": BINARY_INSTRUCTION_SHA256,
+            "labels": sorted(BINARY_OUTPUT_LABELS),
+            "required_fields": list(BINARY_REQUIRED_FIELDS),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+).hexdigest()
+
+
+def build_binary_prompt(req: TitleMatchModelRequest) -> str:
+    """The frozen ``attributes_binary_v1`` prompt for one candidate.
+
+    Byte-for-byte the payload of the final 366-row live run: the frozen
+    instruction, a newline, then the compact JSON with the program-grouped
+    attributes.  Never appends the legacy long rules, examples or upstream
+    match fields.
+    """
+    return build_binary_prompt_text(req.query_str, req.sku_name, req.customer_attributes)
+
+
+def parse_binary_result(data: dict, raw_response: str = "") -> TitleMatchModelResult:
+    """Map the two allowed labels to ``SAME``/``NOT_SAME`` or fail closed.
+
+    Anything outside the frozen protocol - a missing field, a blank reason,
+    ``无法确认``, an unknown label - raises :class:`ModelResponseContractError`
+    so the caller treats it as a *technical* failure.  It is never coerced to
+    ``NOT_SAME`` and never becomes ``MANUAL_REVIEW``.
+
+    Provider-noise keys beyond the two contract fields are ignored (the
+    business contract is the label plus the reason); the model's own
+    confidence is not invented and stays at the documented unknown default.
+    """
+    if not isinstance(data, dict):
+        raise ModelResponseContractError("binary model response must be a JSON object")
+    for field in BINARY_REQUIRED_FIELDS:
+        if field not in data:
+            raise ModelResponseContractError(f"binary model response is missing {field!r}")
+    label = data["是否同款"]
+    reason = data["原因"]
+    if not isinstance(label, str):
+        raise ModelResponseContractError("binary model response label must be a string")
+    normalised = label.strip()
+    if normalised not in BINARY_OUTPUT_LABELS:
+        raise ModelResponseContractError(
+            "binary model response label must be exactly 是同款 or 不是同款"
+        )
+    if not isinstance(reason, str) or not reason.strip():
+        raise ModelResponseContractError("binary model response needs a nonempty 原因")
+    return TitleMatchModelResult(
+        match_result=BINARY_OUTPUT_LABELS[normalised],
+        confidence=0.0,
+        model_match="unknown",
+        reason=reason.strip(),
+        raw_response=raw_response,
+    )
+
+
+def _parse_binary_response(raw: str) -> TitleMatchModelResult:
+    data = _decode_model_json(raw)
+    if "choices" in data:
+        data = _decode_model_choices(data)
+    return parse_binary_result(data, raw)
+
+
+def _binary_model_payload(req: TitleMatchModelRequest, model_name: str) -> dict:
+    return {
+        "model": model_name,
+        "messages": [{"role": "user", "content": build_binary_prompt(req)}],
+        "temperature": 0,
+        "response_format": {"type": "json_object"},
+    }
+
+
+def _binary_timeout_seconds(timeout_seconds: float | None, remaining_seconds: float) -> float:
+    """min(configured 180s ceiling, caller value, remaining budget)."""
+    configured = MAX_REQUEST_TIMEOUT_SECONDS if timeout_seconds is None else float(timeout_seconds)
+    if not math.isfinite(configured) or configured <= 0:
+        configured = MAX_REQUEST_TIMEOUT_SECONDS
+    return max(0.0, min(configured, MAX_REQUEST_TIMEOUT_SECONDS, remaining_seconds))
+
+
+def _call_binary_title_match_model(
+    req: TitleMatchModelRequest,
+    timeout_seconds: float | None = None,
+    *,
+    max_attempts: int | None = None,
+    max_elapsed_seconds: float | None = None,
+) -> TitleMatchModelResult:
+    """One candidate per HTTP request under the frozen binary contract.
+
+    Deliberate differences from the calibrated legacy path: a missing model
+    configuration raises instead of returning a business label, and the
+    response is parsed by :func:`parse_binary_result` only - no
+    ``MANUAL_REVIEW`` downgrade, no ``is_same`` coercion, no hard-rule veto,
+    no substitute-risk guard.
+    """
+    model_env = _model_env()
+    if model_env is None:
+        raise ModelConfigurationError(
+            "TITLE_MATCH_MODEL_API_KEY 或 TITLE_MATCH_MODEL_BASE_URL 未配置"
+        )
+    _api_key, _base_url, model_name = model_env
+    payload = _binary_model_payload(req, model_name)
+    # Exactly one HTTP request per scheduled attempt unless a caller explicitly
+    # asks for more (audit fix 3).  The durable scheduler owns the total budget.
+    attempts = 1 if max_attempts is None else max(1, int(max_attempts))
+
+    def _call_and_parse(effective_timeout_seconds: float) -> TitleMatchModelResult:
+        deadline = time.monotonic() + effective_timeout_seconds
+        raw = _post_model_payload(payload, timeout_seconds=effective_timeout_seconds)
+        if time.monotonic() > deadline:
+            # A response that arrives after its granted deadline is a technical
+            # failure even if the transport returned it happily.
+            raise TimeoutError("binary model response arrived after its deadline")
+        request_sha = hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode("utf-8")).hexdigest()
+        return _parse_binary_response(raw).model_copy(update={"request_sha256": request_sha})
+
+    return _retry_model_call(
+        "binary title match model call",
+        lambda remaining_seconds: _call_and_parse(
+            _binary_timeout_seconds(timeout_seconds, remaining_seconds)
+        ),
+        max_attempts=attempts,
+        max_elapsed_seconds=max_elapsed_seconds,
+    )
+
+
+def _call_binary_title_match_model_batch(
+    requests: list[TitleMatchModelRequest],
+    timeout_seconds: float | None = None,
+    *,
+    max_attempts: int | None = None,
+    max_elapsed_seconds: float | None = None,
+) -> dict[int, TitleMatchModelResult]:
+    """Send one short request per candidate and keep the caller's indexes.
+
+    The formal batch size is 1, so the scheduler's bounded worker pool - not
+    this function - provides concurrency.  A shared elapsed deadline keeps the
+    documented ``min(180s, tick budget, remaining input budget)`` per call from
+    multiplying into ``N x 180s``.
+    """
+    if not requests:
+        return {}
+    started = time.monotonic()
+    elapsed_limit = (
+        _model_retry_elapsed_limit_seconds()
+        if max_elapsed_seconds is None
+        else float(max_elapsed_seconds)
+    )
+    if not math.isfinite(elapsed_limit) or elapsed_limit <= 0:
+        elapsed_limit = DEFAULT_MODEL_MAX_ELAPSED_SECONDS
+    elapsed_limit = min(elapsed_limit, MAX_REQUEST_TIMEOUT_SECONDS * DEFAULT_MODEL_MAX_ATTEMPTS)
+    attempts = 1 if max_attempts is None else max(1, int(max_attempts))
+    results: dict[int, TitleMatchModelResult] = {}
+    for index, req in enumerate(requests):
+        remaining = elapsed_limit - (time.monotonic() - started)
+        if remaining <= 0:
+            raise ModelCallRetryExhaustedError("binary logical batch", index, elapsed_limit, None)
+        results[index] = _call_binary_title_match_model(
+            req,
+            timeout_seconds=timeout_seconds,
+            max_attempts=attempts,
+            max_elapsed_seconds=remaining,
+        )
+    return results
+
+
 def _legacy_call_title_match_model(
     req: TitleMatchModelRequest,
     timeout_seconds: float | None = None,
@@ -676,6 +886,13 @@ def call_title_match_model(
     max_elapsed_seconds: float | None = None,
 ) -> TitleMatchModelResult:
     """Production binary calibration; never fall back to legacy title vetoes."""
+    if req.uses_binary_policy:
+        return _call_binary_title_match_model(
+            req,
+            timeout_seconds,
+            max_attempts=max_attempts,
+            max_elapsed_seconds=max_elapsed_seconds,
+        )
     model_env = _model_env()
     if model_env is None:
         raise CalibrationConfigurationError("Title model credentials are not configured")
@@ -717,6 +934,18 @@ def call_title_match_model_batch(
     max_elapsed_seconds: float | None = None,
 ) -> dict[int, TitleMatchModelResult]:
     """Keep caller indexes while sending one target per actual HTTP request."""
+    binary_indexes = [index for index, item in enumerate(requests) if item.uses_binary_policy]
+    if binary_indexes:
+        if len(binary_indexes) != len(requests):
+            raise ValueError(
+                "cannot mix attributes_binary_v1 and legacy requests in one batch"
+            )
+        return _call_binary_title_match_model_batch(
+            requests,
+            timeout_seconds,
+            max_attempts=max_attempts,
+            max_elapsed_seconds=max_elapsed_seconds,
+        )
     if not requests:
         return {}
     started = time.monotonic()

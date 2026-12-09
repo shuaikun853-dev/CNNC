@@ -12,6 +12,7 @@ from app.schemas.workflow import (
     SaasSameProductApprovalItem,
     WorkflowAction,
 )
+from app.services.customer_match_attributes import customer_attribute_cache_key
 from app.services.link_audit_worker import (
     LinkAuditRequest,
     LinkAuditResult,
@@ -371,6 +372,19 @@ def _title_result_from_model_or_rule(
     )
     if not use_model:
         return rule_result, 0.0, rule_evidence
+    if _matching_policy_of(item) != "legacy" and str(
+        getattr(item, "attributeStatus", "") or ""
+    ) not in {"VERIFIED", "VERIFIED_EMPTY"}:
+        # Technical state: no verified Detail evidence means no model call and no
+        # title-only fallback (second audit fix 2/3).
+        return (
+            "MODEL_UNAVAILABLE",
+            0.0,
+            [
+                "title_model.skipped=attribute_evidence_unverified",
+                *rule_evidence,
+            ],
+        )
 
     model_result = call_title_match_model(
         TitleMatchModelRequest(
@@ -378,6 +392,8 @@ def _title_result_from_model_or_rule(
             sku_name=item.skuName,
             model_audit_result=item.modelAuditResult,
             is_match=item.isMatch,
+            customer_attributes=item.customerAttributes,
+            policy_version=_matching_policy_of(item),
         )
     )
     evidence = [
@@ -395,13 +411,43 @@ def _title_result_from_model_or_rule(
     return model_result.match_result, model_result.confidence, evidence
 
 
-def _title_model_cache_key(item: SaasSameProductApprovalItem) -> tuple[str, str, str, str]:
-    return (
+def _matching_policy_of(item: SaasSameProductApprovalItem) -> str:
+    """The record's matching policy; absent means the historic legacy path."""
+    policy = str(getattr(item, "matchingPolicy", "") or "").strip()
+    return policy or "legacy"
+
+
+def _model_evidence_required(item: SaasSameProductApprovalItem) -> bool:
+    """May this record reach the model at all?
+
+    Legacy records keep their historic behaviour; a new-policy record needs
+    verified Detail attribute evidence, otherwise it stays in a technical state
+    with no model call (second audit fixes 2/3).
+    """
+    if _matching_policy_of(item) == "legacy":
+        return True
+    return str(getattr(item, "attributeStatus", "") or "") in {"VERIFIED", "VERIFIED_EMPTY"}
+
+
+def _title_model_cache_key(item: SaasSameProductApprovalItem) -> tuple[str, ...]:
+    """Model cache key: legacy stays byte-identical, the new policy is isolated.
+
+    The production legacy key was exactly the four title fields, *without*
+    attributes.  Keeping that shape for legacy records is what lets a
+    pre-deploy SUCCESS stay reusable (audit fix 4).  The ``attributes_binary_v1``
+    key adds the exact attribute group and the policy identity so the two
+    policies can never share a slot.
+    """
+    base = (
         item.queryStr or "",
         item.skuName or "",
         item.modelAuditResult or "",
         item.isMatch or "",
     )
+    policy = _matching_policy_of(item)
+    if policy == "legacy":
+        return base
+    return base + (customer_attribute_cache_key(item.customerAttributes), policy)
 
 
 def _title_model_concurrency(default: int = 4) -> int:
@@ -437,6 +483,8 @@ def _call_title_model_for_item(item: SaasSameProductApprovalItem) -> TitleMatchM
             sku_name=item.skuName,
             model_audit_result=item.modelAuditResult,
             is_match=item.isMatch,
+            customer_attributes=item.customerAttributes,
+            policy_version=_matching_policy_of(item),
         )
     )
 
@@ -444,9 +492,11 @@ def _call_title_model_for_item(item: SaasSameProductApprovalItem) -> TitleMatchM
 def _precompute_title_model_results(
     records: list[SaasSameProductApprovalItem],
     on_title_model_result: Callable[[tuple[str, str, str, str], TitleMatchModelResult], None] | None = None,
-) -> dict[tuple[str, str, str, str], TitleMatchModelResult]:
-    unique_records: dict[tuple[str, str, str, str], SaasSameProductApprovalItem] = {}
+) -> dict[tuple[str, str, str, str, str, str], TitleMatchModelResult]:
+    unique_records: dict[tuple[str, ...], SaasSameProductApprovalItem] = {}
     for record in records:
+        if not _model_evidence_required(record):
+            continue
         unique_records.setdefault(_title_model_cache_key(record), record)
     if not unique_records:
         return {}
@@ -454,7 +504,7 @@ def _precompute_title_model_results(
     batch_size = _title_model_batch_size()
     if batch_size > 1:
         items = list(unique_records.items())
-        results: dict[tuple[str, str, str, str], TitleMatchModelResult] = {}
+        results: dict[tuple[str, ...], TitleMatchModelResult] = {}
         total_batches = (len(items) + batch_size - 1) // batch_size
         batch_concurrency = min(_title_model_batch_concurrency(), total_batches)
         print(
@@ -472,6 +522,8 @@ def _precompute_title_model_results(
                     sku_name=record.skuName,
                     model_audit_result=record.modelAuditResult,
                     is_match=record.isMatch,
+                    customer_attributes=record.customerAttributes,
+                    policy_version=_matching_policy_of(record),
                 )
                 for _key, record in chunk
             ]
@@ -518,7 +570,7 @@ def _precompute_title_model_results(
 
     concurrency = min(_title_model_concurrency(), len(unique_records))
     print(f"[model] 标题模型逐条调用: rows={len(records)} unique={len(unique_records)} concurrency={concurrency}", flush=True)
-    results: dict[tuple[str, str, str, str], TitleMatchModelResult] = {}
+    results: dict[tuple[str, ...], TitleMatchModelResult] = {}
     if concurrency <= 1:
         for key, record in unique_records.items():
             results[key] = _call_title_model_for_item(record)
@@ -756,14 +808,15 @@ def audit_saas_approval_records(
     use_link_audit: bool = True,
     crawl_results: list[InternalCrawlResult] | None = None,
     use_crawl_result: bool = True,
-    precomputed_title_model_results: dict[tuple[str, str, str, str], TitleMatchModelResult] | None = None,
+    precomputed_title_model_results: dict[tuple[str, ...], TitleMatchModelResult] | None = None,
     on_title_model_result: Callable[[tuple[str, str, str, str], TitleMatchModelResult], None] | None = None,
 ) -> SaasSameProductApprovalAuditResponse:
     if precomputed_title_model_results is not None:
         missing = {
             _title_model_cache_key(record)
             for record in records
-            if _title_model_cache_key(record) not in precomputed_title_model_results
+            if _model_evidence_required(record)
+            and _title_model_cache_key(record) not in precomputed_title_model_results
         }
         if missing:
             raise ValueError(f"missing precomputed title model results: {len(missing)} unique inputs")
@@ -781,7 +834,16 @@ def audit_saas_approval_records(
             record,
             use_model=False if (use_model or precomputed_title_model_results is not None) else use_model,
             use_link_audit=use_link_audit,
-            title_model_result=title_model_results.get(_title_model_cache_key(record)),
+            title_model_result=(
+                # Unverified new-policy rows get an explicit technical result so
+                # the generic rules cannot turn them into a title-only verdict.
+                TitleMatchModelResult(
+                    match_result="MODEL_UNAVAILABLE",
+                    reason="attribute evidence unverified; model not called",
+                )
+                if not _model_evidence_required(record)
+                else title_model_results.get(_title_model_cache_key(record))
+            ),
             crawl_results=crawl_results,
             use_crawl_result=use_crawl_result,
         )

@@ -47,7 +47,17 @@ $hour = $now.Hour
 $minute = $now.Minute
 $phases = @()
 $isWeekday = $now.DayOfWeek -notin @([DayOfWeek]::Saturday, [DayOfWeek]::Sunday)
-if ($isWeekday -and $hour -eq 17 -and ($minute % 3) -eq 0 -and $minute -le 57) {
+# One-time production peak window for the 2026-12-04 business day.
+$peakStartToday = [datetime]::new(2026, 12, 4, 11, 30, 0)
+$closeoutToday = [datetime]::new(2026, 12, 4, 19, 0, 0)
+$inExtendedPeak = $now -ge $peakStartToday -and $now -lt $closeoutToday
+if ($inExtendedPeak) {
+    # The original triggers still exist. Route only the three-minute slots.
+    if (($minute % 3) -eq 0) {
+        $phases = @("tick")
+    }
+}
+elseif ($isWeekday -and $hour -eq 17 -and ($minute % 3) -eq 0 -and $minute -le 57) {
     # 17:00-17:57 is the recovery peak: every 3-minute wakeup is a full tick
     # with harvest, reconcile and local fallback eligibility. IgnoreNew drops
     # a boundary when the preceding tick still owns the writer.
@@ -90,7 +100,13 @@ function Get-PhaseBudgetSeconds([string] $Phase) {
     if ($Phase -eq "closeout") {
         return [int][math]::Min($CloseoutBudgetSeconds, $HardTimeoutMinutes * 60 - 90)
     }
-    return [int][math]::Min($BudgetSeconds, $HardTimeoutMinutes * 60 - 60)
+    $tickBudget = [int][math]::Min($BudgetSeconds, $HardTimeoutMinutes * 60 - 60)
+    if ($inExtendedPeak) {
+        # Near 19:00 leave an exit margin for the first closeout slot.
+        $remainingSeconds = [int][math]::Floor(($closeoutToday - $now).TotalSeconds)
+        $tickBudget = [math]::Min($tickBudget, [math]::Max(1, $remainingSeconds - 60))
+    }
+    return $tickBudget
 }
 function Get-PhaseArguments([string] $Phase, [int] $PhaseBudgetSeconds) {
     $arguments = @(

@@ -79,6 +79,8 @@ python -m pytest tests\test_refresh_v2_cross_contract.py -q
 ```
 历史 fixture 缺失时，最后一项会 skip；不得用生产接口补齐它。
 ### Dashboard 测试（只读看板）
+
+`tests/test_same_product_audit_fixes.py::test_customer_absence_skips_model_and_allows_final_workbook` 覆盖二元策略下客户侧本轮缺席的记录不发起模型调用、不进入看板和调度的模型待办，且仍以“本轮无需处理”写入正式 Excel。
 Batch 兼容修复须额外运行 `tests/test_customer_prewarm_batch_reuse.py`、`tests/test_batch_dashboard_progress.py`、`tests/test_zhaoshang_progress_probe.py`、`tests/test_dashboard_projection.py`、`tests/test_dashboard_actions_api.py` 和 `tests/js/run_dashboard_js_tests.js`。必须先记录原代码 RED,再以 fake adapter/临时 SQLite 验证：STEP1 Batch 同日及跨日复用只读已有 exact priority 证据、不进入 legacy/不新增提优；缺证据及异常诚实计未确认、正常模式证据复用计数与 canary 原键集分离；durable contract/hash/商城/任务/日期/executeNumbers 冲突 fail-closed。进度验证完整六计数映射、排队与执行中分离、身份漂移和旧后台查询回写隔离、TTL/single-flight/限流、单行失败不影响 summary；Batch 查询 tripwire 禁止 AuthManager、SQL、POST 与 legacy adapter。只读 refresh-progress 可读取已验证 Batch,同一任务的 re-export/rebuild 仍拒绝且 runner 零调用；缺身份的 SUBMIT_UNKNOWN 不查询/不伪造/不重发。测试所有 TEMP/TMP、Python/包缓存和 pytest --basetemp 必须指向 E 盘,生产发布/重启/自然验收另行授权。
 `tests\test_dashboard_projection.py`（投影/分级/日历/scheduler 降级/fingerprint）+ `tests\test_dashboard_api.py`（GET-only、400/503、ETag/304、自启脚本与 runbook 的 -Apply 门控）：
 `E:\Python314\python.exe -m pytest tests\test_dashboard_projection.py tests\test_remote_diagnostics.py tests\test_dashboard_api.py tests\test_dashboard_action_runner.py tests\test_dashboard_actions_api.py tests\test_manual_reexport.py tests\test_manual_rebuild.py tests\test_live_proof_fallback.py tests\test_incremental_price_audit_force_finalize.py tests\test_incremental_audit_status.py -q --basetemp=runtime\pytest-tmp\dash; node tests\js\run_dashboard_js_tests.js`（受控操作台均用 fake runner/tmp SQLite,不触网、不碰生产 runtime；投影/JS 同时覆盖 MANUAL priority 具体原因、SUBMIT_UNKNOWN 原始诊断、最近 reconcile 与 `1/4`、历史诊断不可恢复诚实文案，以及 Token/Cookie/Authorization/camel-snake-hyphen credential/JWT/Windows 与 Unix 私有路径脱敏；其中包括任意 token/secret/API-key/Authorization 后缀键、X-API-Key、Proxy-Authorization、多值 Cookie/Set-Cookie、Basic Authorization、escaped quoted secret、无扩展名 Windows 路径，并验证 SUBMIT_UNKNOWN durable 写边界不落原始值。`test_live_proof_fallback.py` 额外覆盖历史 collapsed `MANUAL_REQUIRED` 只有在 exact durable `PRIORITY_UNCONFIRMED(reason=PriorityScopeSafetyError,retryable=false)`（`retryable` 必须是显式 JSON boolean false）+ live `REMOTE_TERMINAL` 六计数严格满足 `total=finished=immutable request count` 且 `pending=running=failed=waiting_db=0` 时才允许 re-export existing task；计数缺失/规模不一致/任一失败、ACTIVE/UNKNOWN/身份冲突/可重试或其它非重试型 priority reason 均保持 fail-closed；同文件还覆盖 collapsed MANUAL 的 exact customer-prewarm producer group 可切 `prewarm_payload`，以及缺 link/错 producer/额外 candidate 继续 frozen-snapshot fail-closed，普通 prewarm production-shape 仍由 lifecycle 独占；re-export 绝不 create/prioritize/stop）。
@@ -249,3 +251,9 @@ python -m pytest tests\test_diagnose_integration.py tests\test_workflow_api.py -
 ## 10. 生产就绪只读检查
 
 一行命令：`python scripts\production_readiness_check.py --json`（退出码 0=READY、1=NOT READY、2=意外错误）；只读不注册任务/不连库/不刷新认证/不发网络请求，详见 [docs/runbooks/PRODUCTION_READINESS.md](docs/runbooks/PRODUCTION_READINESS.md)，测试 `tests\test_production_readiness.py`。
+
+增量 SaaS 大页验收运行 tests/test_cnnc_saas_snapshot_adapter.py 与 tests/test_snapshot_consistency_drift.py，覆盖 SaaS 和客户侧各 100,000 行的大页请求、默认分页以及漂移保护。
+
+同款模型的预算回归须验证：详情耗时超过本轮可用时间时，已验证详情的行仍能进入模型，积压行保留检查点。招商局开场回收耗时过长时，单轮仍应完成快照发现和至少一项模型校验。
+
+模型并发调整回归覆盖已锁定批次采用 256 并发、仍复用同一业务合约，并拒绝超出 256 的配置。

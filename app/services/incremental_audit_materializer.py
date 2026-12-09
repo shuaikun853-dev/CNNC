@@ -45,6 +45,9 @@ class FrozenAuditArtifact:
     frozen_rows: Sequence[Mapping[str, Any]]
     enriched_rows: Sequence[Mapping[str, Any]]
     audit_response: Any
+    #: Presentation-only marking of model NOT_SAME rows (new policy only).
+    #: ``None`` keeps the historic formatting byte-for-byte for legacy runs.
+    not_same_highlight: Any | None = None
 
 
 @dataclass(frozen=True)
@@ -396,10 +399,25 @@ class LegacyWorkbookMaterializer:
         )
 
     @staticmethod
-    def _default_writer(path: Path, headers: list[str], rows: list[dict[str, Any]], enriched: list[dict[str, Any]], audit_response: Any) -> None:
+    def _default_writer(
+        path: Path,
+        headers: list[str],
+        rows: list[dict[str, Any]],
+        enriched: list[dict[str, Any]],
+        audit_response: Any,
+        *,
+        not_same_highlight: Any | None = None,
+    ) -> None:
         from scripts.audit_saas_excel_file import write_audit_workbook
 
-        write_audit_workbook(path, headers, rows, enriched, audit_response)
+        write_audit_workbook(
+            path,
+            headers,
+            rows,
+            enriched,
+            audit_response,
+            not_same_highlight=not_same_highlight,
+        )
 
     def materialize(self, artifact: FrozenAuditArtifact, output_path: Path | str) -> MaterializationResult:
         output_path = Path(output_path)
@@ -413,7 +431,20 @@ class LegacyWorkbookMaterializer:
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
         temp_path = output_path.with_name(f".{output_path.stem}.{uuid.uuid4().hex}.tmp{output_path.suffix}")
-        writer = self._writer or self._default_writer
+        if self._writer is not None:
+            writer = self._writer
+        else:
+            highlight = artifact.not_same_highlight
+
+            def writer(path, headers, rows, enriched, audit_response):  # type: ignore[misc]
+                self._default_writer(
+                    path,
+                    headers,
+                    rows,
+                    enriched,
+                    audit_response,
+                    not_same_highlight=highlight,
+                )
         try:
             writer(
                 temp_path,

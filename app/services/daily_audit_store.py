@@ -991,6 +991,32 @@ class DailyAuditStore:
         with self._reader() as connection:
             return self._row(connection.execute("SELECT * FROM stage_work WHERE id=?", (work_id,)).fetchone())
 
+    def invalidate_stage_work(self, token: LeaseToken, work_id: int, *, reason: str) -> dict[str, Any]:
+        """Re-open a SUCCESS row whose evidence no longer matches its input.
+
+        Used when a persisted MODEL result lacks the markers of the currently
+        pinned contract (or was copied from another input): leaving it SUCCESS
+        would make every later finalize fail forever, so the row goes back to
+        PENDING with a fresh bounded attempt budget and the reason recorded as
+        failure evidence.  No schema change, no manual SQL.
+        """
+        reason_text = str(reason or "").strip() or "stage evidence is stale"
+        with self._transaction(immediate=True) as connection:
+            self._validate_stage_lease(connection, token, work_id)
+            work = connection.execute("SELECT * FROM stage_work WHERE id=?", (work_id,)).fetchone()
+            assert work is not None
+            if str(work["state"]) != "SUCCESS":
+                return self._row(work)  # type: ignore[return-value]
+            connection.execute(
+                """UPDATE stage_work SET state='PENDING', attempts=0, elapsed_seconds=0,
+                   retryable=1, error_text=?, result_json=NULL, claimed_at=NULL, updated_at=?
+                   WHERE id=?""",
+                (reason_text, self._utcnow(), work_id),
+            )
+            return self._row(
+                connection.execute("SELECT * FROM stage_work WHERE id=?", (work_id,)).fetchone()
+            )  # type: ignore[return-value]
+
     def list_stage_work(
         self, token: LeaseToken, *, stage: str | None = None, states: set[str] | None = None
     ) -> list[dict[str, Any]]:

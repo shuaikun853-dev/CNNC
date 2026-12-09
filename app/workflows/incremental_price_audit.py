@@ -15,13 +15,25 @@ import math
 import queue
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Callable, Mapping, Sequence
 from urllib import error
 
 from app.services import customer_price_semantics
 from app.services.customer_price_semantics import DetailBusinessRetryRequired
+from app.services.customer_match_attributes import (
+    attribute_evidence_is_verified,
+    collect_customer_attributes,
+    customer_attribute_cache_key,
+)
+from app.services.same_product_match_policy import (
+    LEGACY_POLICY,
+    SameProductPolicy,
+    model_input_fingerprint,
+    pin_same_product_contract,
+    resolve_run_policy,
+)
 from app.services.daily_audit_store import (
     DailyAuditStore,
     LeaseToken,
@@ -43,9 +55,24 @@ from app.services.remote_running_recovery import (
 )
 from app.services.saas_audit_core import crawl_fingerprint, detail_fingerprint, model_fingerprint
 from app.services.title_match_model_adapter import (
+    BINARY_PROMPT_VERSION,
+    BINARY_SCHEMA_VERSION,
     ModelCallRetryExhaustedError,
     ModelResponseContractError,
 )
+
+
+#: Slack above a granted model timeout before a returned result counts as late.
+MODEL_DEADLINE_TOLERANCE_SECONDS = 1.0
+
+
+class ModelSettleDeadlineExceeded(RuntimeError):
+    """A model worker was still running at the shared settlement deadline.
+
+    Deliberately non-retryable: the request may already have reached the
+    provider, so the row becomes a durable *technical* terminal failure that
+    needs a human, never a fresh automatic attempt and never ``NOT_SAME``.
+    """
 
 
 class SubmitNotAttemptedError(RuntimeError):
@@ -89,6 +116,11 @@ class TickConfig:
     # serial behaviour; production composes its benchmarked value through
     # TITLE_MATCH_MODEL_MAX_CONCURRENCY.
     model_max_concurrency: int = 1
+    # Model-only request ceiling.  Kept separate from external_timeout_seconds
+    # so raising it for the attributes binary policy can never widen the
+    # Detail / Zhaoshang waits.  ``0`` follows the external timeout, which is
+    # the exact historic legacy behaviour.
+    model_timeout_seconds: float = 0.0
     external_timeout_seconds: float = 60
     snapshot_discovery_timeout_seconds: float = 180
     model_name: str = "title-match"
@@ -110,6 +142,10 @@ class TickConfig:
     # span at least this long before a finalize freeze may trust them.  A single
     # complete pagination only proves one fetch was internally consistent.
     source_stability_seconds: float = 600
+    # Matching strategy requested for this invocation.  ``LEGACY_POLICY`` keeps
+    # every historic behaviour; the tick resolves it against the existing run
+    # and may replace this config with the pinned policy's bounded parameters.
+    matching_policy: SameProductPolicy = LEGACY_POLICY
 
     def __post_init__(self) -> None:
         numeric = (
@@ -150,6 +186,15 @@ class TickConfig:
             raise ValueError("harvest batch size must be positive")
         if self.source_stability_seconds < 0:
             raise ValueError("source stability window must be zero or positive")
+        if self.model_timeout_seconds < 0:
+            raise ValueError("model timeout must not be negative")
+
+    @property
+    def effective_model_timeout_seconds(self) -> float:
+        """Model request ceiling; legacy follows the external timeout exactly."""
+        if self.model_timeout_seconds > 0:
+            return self.model_timeout_seconds
+        return self.external_timeout_seconds
 
     @property
     def cutoff_utc(self) -> datetime | None:
@@ -742,6 +787,7 @@ def _stage(
     retry_classifier: Callable[[BaseException], bool] | None = None,
     retry_backoff: bool = False,
     wall_clock: Callable[[], datetime] | None = None,
+    result_markers: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
 ) -> bool:
     if not budget.can_start_heavy():
         return False
@@ -749,6 +795,21 @@ def _stage(
     reused = store.reuse_successful_stage_work(token, int(work["id"]))
     if reused is not None:
         work = reused
+    if work["state"] == "SUCCESS" and result_markers is not None:
+        # A reused SUCCESS whose markers are missing/stale cannot be published;
+        # invalidate it so this pass recomputes it within the bounded budget
+        # instead of looping between "always reuse" and "always block" (fix 4).
+        persisted = _decoded_result_dict(work)
+        expected = dict(result_markers(item["row"]))
+        if not isinstance(persisted, Mapping) or any(
+            persisted.get(key) != value for key, value in expected.items()
+        ):
+            store.invalidate_stage_work(
+                token,
+                int(work["id"]),
+                reason="model result markers missing or stale for the current input",
+            )
+            work = store.get_stage_work(int(work["id"])) or work
     if work["state"] == "SUCCESS":
         return True
     if callback is None or not budget.can_start_heavy():
@@ -780,6 +841,15 @@ def _stage(
         )
         return False
     elapsed = budget.monotonic() - started
+    if stage == "MODEL" and elapsed > timeout + MODEL_DEADLINE_TOLERANCE_SECONDS:
+        # A response that arrives after the granted deadline is a technical
+        # failure, never a SUCCESS (audit fix 3).
+        store.fail_stage_work(
+            token, int(work["id"]), elapsed_seconds=elapsed,
+            error="model callback returned after its granted deadline", retryable=False,
+            max_attempts=max_attempts, max_elapsed_seconds=max_elapsed_seconds,
+        )
+        return False
     if float(claimed["elapsed_seconds"]) + elapsed > max_elapsed_seconds:
         store.fail_stage_work(
             token, int(work["id"]), elapsed_seconds=elapsed,
@@ -787,6 +857,10 @@ def _stage(
             max_attempts=max_attempts, max_elapsed_seconds=max_elapsed_seconds,
         )
         return False
+    if stage == "MODEL" and isinstance(result, Mapping):
+        result = {**result, "_customer_attributes_key": customer_attribute_cache_key(collect_customer_attributes(item["row"]))}
+        if result_markers is not None:
+            result = {**result, **dict(result_markers(item["row"]))}
     store.complete_stage_work(token, int(work["id"]), result)
     counters["detail_requests" if stage == "DETAIL" else "model_attempts"] += 1
     return True
@@ -867,6 +941,124 @@ def _durable_retry_backoff_blocks_claim(
     return now < failed_at + timedelta(seconds=_model_retry_backoff_seconds(attempts))
 
 
+def _config_for_policy(config: "TickConfig", policy: SameProductPolicy) -> "TickConfig":
+    """Adopt the pinned policy's bounded model parameters for this pass."""
+    if not policy.is_binary:
+        if config.matching_policy is LEGACY_POLICY:
+            return config
+        return replace(config, matching_policy=LEGACY_POLICY)
+    bound = policy if policy.model_name else policy.with_model(config.model_name)
+    return replace(
+        config,
+        matching_policy=bound,
+        model_name=bound.model_name or config.model_name,
+        model_prompt_version=BINARY_PROMPT_VERSION,
+        model_schema_version=BINARY_SCHEMA_VERSION,
+        model_batch_size=bound.batch_size,
+        model_max_concurrency=bound.max_concurrency,
+        model_max_attempts=bound.max_attempts,
+        model_max_elapsed_seconds=bound.max_elapsed_seconds,
+        model_timeout_seconds=bound.request_timeout_seconds,
+    )
+
+
+def _model_result_markers(config: "TickConfig", row: Mapping[str, Any]) -> dict[str, str]:
+    """Locally generated markers proving *which* input produced a success.
+
+    Computed by the orchestrator from the input it actually sent - never read
+    from the model - and validated by the finalizer before any row is
+    published.  Legacy runs get an empty mapping so their persisted shape is
+    unchanged.
+    """
+    policy: SameProductPolicy = config.matching_policy
+    if not policy.is_binary:
+        return {}
+    attributes = collect_customer_attributes(row)
+    return {
+        "_matching_contract_hash": policy.contract_hash,
+        "_matching_model": config.model_name,
+        "_model_input_fingerprint": model_input_fingerprint(
+            policy,
+            config.model_name,
+            str(row.get("queryStr") or "").strip(),
+            str(row.get("skuName") or "").strip(),
+            attributes,
+        ),
+    }
+
+
+def _model_cache_attributes_key(config: "TickConfig", row: Mapping[str, Any]) -> str | None:
+    """Attribute component of the MODEL cache key, new policy only.
+
+    Legacy must keep the production-original key (no attribute component) so a
+    pre-deploy SUCCESS stays reusable (audit fix 4).
+    """
+    if not config.matching_policy.is_binary:
+        return None
+    return customer_attribute_cache_key(collect_customer_attributes(row))
+
+
+def _model_markers_are_valid(config: "TickConfig", row: Mapping[str, Any], result: Mapping[str, Any]) -> bool:
+    """Do persisted markers prove this result belongs to the current input?"""
+    policy: SameProductPolicy = config.matching_policy
+    if not policy.is_binary:
+        return True
+    markers = _model_result_markers(config, row)
+    return (
+        result.get("_matching_contract_hash") == markers["_matching_contract_hash"]
+        and result.get("_matching_model") == markers["_matching_model"]
+        and result.get("_model_input_fingerprint") == markers["_model_input_fingerprint"]
+    )
+
+
+def _is_rate_limited(exc: BaseException) -> bool:
+    """A 429 stops new dispatches in this tick instead of an immediate retry."""
+    cause: BaseException = exc
+    if isinstance(cause, ModelCallRetryExhaustedError) and isinstance(
+        cause.last_cause, BaseException
+    ):
+        cause = cause.last_cause
+    return isinstance(cause, error.HTTPError) and cause.code == 429
+
+
+class AttributeEvidenceRequired(RuntimeError):
+    """A binary-policy row's Detail result carries no verified attribute evidence.
+
+    Raised at the Detail boundary so the row stays in a bounded *technical*
+    state (retryable -> terminal).  It must never fall through to a title-only
+    model call and must never become a business ``NOT_SAME``.
+    """
+
+
+#: Detail business states that legitimately need no attribute evidence: the
+#: authoritative customer snapshot proved this document does not exist.
+ATTRIBUTE_EVIDENCE_EXEMPT_DETAIL_STATUSES = frozenset({"CUSTOMER_NOT_FOUND"})
+
+
+def _detail_callback_for_policy(
+    callback: Callable[[Mapping[str, Any], float], Any] | None,
+    policy: SameProductPolicy,
+) -> Callable[[Mapping[str, Any], float], Any] | None:
+    """Wrap the Detail callback with the new policy's attribute admission rule."""
+    if callback is None or not policy.is_binary:
+        return callback
+
+    def checked(row: Mapping[str, Any], timeout: float) -> Any:
+        result = callback({**row, "matchingPolicy": policy.policy_version}, timeout)
+        if not isinstance(result, Mapping):
+            raise AttributeEvidenceRequired("detail result is not a mapping")
+        status = str(result.get("customerPriceStatus") or "")
+        if status in ATTRIBUTE_EVIDENCE_EXEMPT_DETAIL_STATUSES:
+            return result
+        if not attribute_evidence_is_verified(result):
+            raise AttributeEvidenceRequired(
+                f"no verified attribute evidence for detail status {status or 'UNKNOWN'}"
+            )
+        return result
+
+    return checked
+
+
 def _model_items_with_retry_backlog(
     store: DailyAuditStore,
     token: LeaseToken,
@@ -916,6 +1108,7 @@ def _stage_model_batches(
     for item in items:
         fingerprint = model_fingerprint(
             item["row"], config.model_name, config.model_prompt_version, config.model_schema_version,
+            attributes_key=_model_cache_attributes_key(config, item["row"]),
         )
         entries.append((int(item["id"]), "MODEL", fingerprint))
         fingerprints[int(item["id"])] = fingerprint
@@ -937,7 +1130,22 @@ def _stage_model_batches(
         reused_work = reused.get(int(work["id"]))
         if reused_work is not None:
             work = reused_work
-        if reused_work is None and work["state"] != "SUCCESS":
+        if work["state"] == "SUCCESS" and config.matching_policy.is_binary:
+            # Reused SUCCESS must prove it belongs to this exact input.  A stale
+            # or marker-less result is invalidated so this pass recomputes it
+            # within the bounded budget instead of blocking every later
+            # finalize (audit fix 4).
+            persisted = _decoded_result_dict(work)
+            if not isinstance(persisted, Mapping) or not _model_markers_are_valid(
+                config, item["row"], persisted
+            ):
+                store.invalidate_stage_work(
+                    token,
+                    int(work["id"]),
+                    reason="model result markers missing or stale for the current input",
+                )
+                work = store.get_stage_work(int(work["id"])) or work
+        if work["state"] != "SUCCESS":
             grouped.setdefault(fingerprints[item_id], []).append((item, work))
 
     def claim_groups(group: list[tuple[Mapping[str, Any], Mapping[str, Any]]]) -> list[tuple[Mapping[str, Any], Mapping[str, Any]]]:
@@ -965,6 +1173,7 @@ def _stage_model_batches(
         claimed_groups: list[list[tuple[Mapping[str, Any], Mapping[str, Any]]]],
         elapsed: float,
         outcome: tuple[str, Any],
+        granted_timeout: float,
     ) -> None:
         kind, payload = outcome
         if kind == "error":
@@ -986,10 +1195,21 @@ def _stage_model_batches(
             overruns: list[tuple[int, float, str, bool]] = []
             for index, group in enumerate(claimed_groups):
                 for _item, work in group:
-                    if float(work["elapsed_seconds"]) + elapsed > config.model_max_elapsed_seconds:
+                    if elapsed > granted_timeout + MODEL_DEADLINE_TOLERANCE_SECONDS:
+                        # Late result: never accepted as SUCCESS (audit fix 3).
+                        overruns.append((
+                            int(work["id"]), elapsed,
+                            "model callback returned after its granted deadline", False,
+                        ))
+                    elif float(work["elapsed_seconds"]) + elapsed > config.model_max_elapsed_seconds:
                         overruns.append((int(work["id"]), elapsed, "stage callback exceeded elapsed limit", False))
                     else:
-                        completions.append((int(work["id"]), results[index]))
+                        result = {
+                            **results[index],
+                            "_customer_attributes_key": customer_attribute_cache_key(collect_customer_attributes(_item["row"])),
+                            **_model_result_markers(config, _item["row"]),
+                        }
+                        completions.append((int(work["id"]), result))
             if completions:
                 store.complete_stage_work_batch(token, completions)
             if overruns:
@@ -1031,16 +1251,21 @@ def _stage_model_batches(
                 config.model_max_elapsed_seconds - float(work["elapsed_seconds"])
                 for group in claimed_groups for _item, work in group
             )
-            timeout = budget.callback_timeout(config.external_timeout_seconds, stage_remaining)
+            timeout = budget.callback_timeout(config.effective_model_timeout_seconds, stage_remaining)
             started = budget.monotonic()
             store.renew_lease(token, max(1, budget.remaining() + budget.reserve_seconds))
             outcome = dispatch_callback(claimed_groups, timeout)
             elapsed = budget.monotonic() - started
-            settle_batch(claimed_groups, elapsed, outcome)
+            settle_batch(claimed_groups, elapsed, outcome, timeout)
+            if outcome[0] == "error" and _is_rate_limited(outcome[1]):
+                # 429: stop dispatching new batches in this tick; the durable
+                # stage decides the retry on a later tick (no immediate retry).
+                counters["model_rate_limited"] = counters.get("model_rate_limited", 0) + 1
+                return
         return
 
     max_inflight = 0
-    inflight: dict[int, tuple[list[list[tuple[Mapping[str, Any], Mapping[str, Any]]]], float]] = {}
+    inflight: dict[int, tuple[list[list[tuple[Mapping[str, Any], Mapping[str, Any]]]], float, float]] = {}
     completed: dict[int, tuple[str, Any]] = {}
     completed_lock = threading.Lock()
     completed_event = threading.Event()
@@ -1092,11 +1317,11 @@ def _stage_model_batches(
                     config.model_max_elapsed_seconds - float(work["elapsed_seconds"])
                     for group in claimed_groups for _item, work in group
                 )
-                timeout = budget.callback_timeout(config.external_timeout_seconds, stage_remaining)
+                timeout = budget.callback_timeout(config.effective_model_timeout_seconds, stage_remaining)
                 started = budget.monotonic()
                 store.renew_lease(token, max(1, budget.remaining() + budget.reserve_seconds))
                 work_queue.put((sequence, claimed_groups, timeout))
-                inflight[sequence] = (claimed_groups, started)
+                inflight[sequence] = (claimed_groups, started, timeout)
                 sequence += 1
                 max_inflight = max(max_inflight, len(inflight))
             if not inflight:
@@ -1109,15 +1334,44 @@ def _stage_model_batches(
                 ready = sorted(completed)
                 outcomes = [(item, completed.pop(item)) for item in ready]
             for item, outcome in outcomes:
-                claimed_groups, started = inflight.pop(item)
+                claimed_groups, started, granted_timeout = inflight.pop(item)
                 elapsed = budget.monotonic() - started
-                settle_batch(claimed_groups, elapsed, outcome)
+                settle_batch(claimed_groups, elapsed, outcome, granted_timeout)
+                if outcome[0] == "error" and _is_rate_limited(outcome[1]):
+                    # 429: stop dispatching new batches; inflight ones settle.
+                    counters["model_rate_limited"] = counters.get("model_rate_limited", 0) + 1
+                    batch_index = len(batches)
     finally:
         for _worker in workers:
             work_queue.put(None)
-        join_deadline = config.external_timeout_seconds + 5.0
+        # One shared settlement deadline, not one per worker: a per-thread
+        # ``external_timeout_seconds + 5`` multiplied the wait by the worker
+        # count once the model timeout moved to 180s.
+        join_deadline_at = budget.monotonic() + config.effective_model_timeout_seconds + 5.0
         for worker in workers:
-            worker.join(timeout=join_deadline)
+            worker.join(timeout=max(0.0, join_deadline_at - budget.monotonic()))
+        # A worker still alive past the shared deadline never writes state (only
+        # this thread does), so its claimed batch stays unsettled here.  Record it
+        # as a non-retryable technical failure instead of silently handing the same
+        # request to the next tick, and never accept a late success.
+        with completed_lock:
+            for sequence in sorted(completed):
+                completed.pop(sequence, None)
+        for sequence, (claimed_groups, started, granted_timeout) in list(inflight.items()):
+            elapsed = budget.monotonic() - started
+            settle_batch(
+                claimed_groups,
+                elapsed,
+                (
+                    "error",
+                    ModelSettleDeadlineExceeded(
+                        "model worker did not settle before the shared join deadline"
+                    ),
+                ),
+                max(0.0, granted_timeout),
+            )
+            inflight.pop(sequence, None)
+            counters["model_settle_timeouts"] = counters.get("model_settle_timeouts", 0) + 1
     counters["model_max_inflight"] = max(counters.get("model_max_inflight", 0), max_inflight)
 
 
@@ -1256,6 +1510,8 @@ def _backlog(
     store: DailyAuditStore,
     token: LeaseToken,
     snapshot_items: Sequence[Mapping[str, Any]] | None = None,
+    *,
+    binary_policy: bool = False,
 ) -> dict[str, int]:
     stages = store.list_stage_work(token)
     crawls = store.list_crawl_work(token)
@@ -1278,7 +1534,6 @@ def _backlog(
     def _remote_blocks(job: Mapping[str, Any]) -> bool:
         job_id = int(job["id"])
         return job_id not in linked_job_ids or job_id not in local_closed_job_ids
-    missing_stages = 0
     # DETAIL rows are only re-scoped when the caller passes an authoritative
     # snapshot.  ``None`` means "no authoritative snapshot this pass"
     # (drain/harvest/sweep or no-snapshot fallback) and keeps the historical
@@ -1291,17 +1546,6 @@ def _backlog(
     current_item_ids = (
         {int(item["id"]) for item in snapshot_items} if snapshot_items is not None else set()
     )
-    if snapshot_items is not None:
-        established = {
-            (int(work["audit_item_id"]), str(work["stage"]))
-            for work in stages
-        }
-        missing_stages = sum(
-            (audit_item_id, stage) not in established
-            for audit_item_id in current_item_ids
-            for stage in ("DETAIL", "MODEL")
-        )
-
     def _in_current_detail_scope(work: Mapping[str, Any]) -> bool:
         return (
             not scope_detail_to_current
@@ -1328,6 +1572,7 @@ def _backlog(
     customer_price_failed = 0
     customer_price_invalid = 0
     customer_absent_skipped = 0
+    absent_item_ids: set[int] = set()
     customer_price_success_blockers = 0
     for work in stages:
         if work["stage"] != "DETAIL" or not _in_current_detail_scope(work):
@@ -1348,6 +1593,7 @@ def _backlog(
             # succeeded and the documentId is absent — a non-blocking skip,
             # tracked for observability only.
             customer_absent_skipped += 1
+            absent_item_ids.add(int(work["audit_item_id"]))
         if (
             work["state"] == "SUCCESS"
             and state.key in {
@@ -1363,6 +1609,13 @@ def _backlog(
             # is kept in the set defensively).  CUSTOMER_ABSENT_SKIPPED is
             # deliberately excluded: it never blocks.
             customer_price_success_blockers += 1
+    established = {(int(work["audit_item_id"]), str(work["stage"])) for work in stages}
+    missing_stages = sum(
+        (audit_item_id, stage) not in established
+        for audit_item_id in current_item_ids
+        for stage in ("DETAIL", "MODEL")
+        if not (binary_policy and stage == "MODEL" and audit_item_id in absent_item_ids)
+    )
     return {
         "stage_pending": missing_stages + detail_pending + model_pending,
         "detail_terminal": sum(
@@ -1853,6 +2106,11 @@ def run_incremental_tick(
     token: LeaseToken | None = None
     snapshot_items: Sequence[Mapping[str, Any]] | None = None
     try:
+        # Read the run *before* anything can create it: only a run created by
+        # this invocation may select the new policy.  The process lock is
+        # already held, so no other writer can race this read.
+        existing_run = store.get_run(config.business_date)
+        created_in_this_invocation = existing_run is None
         store.ensure_run(config.business_date, cutoff_at=cutoff.isoformat(timespec="seconds") if cutoff else None)
         try:
             token = store.acquire_lease(
@@ -1873,6 +2131,22 @@ def run_incremental_tick(
                 {},
                 run["frozen_snapshot_id"],
             )
+        # Resolve and durably pin this batch's matching contract before any
+        # stage work, then adopt the pinned policy's bounded run parameters.
+        policy = resolve_run_policy(
+            config.matching_policy,
+            existing_run,
+            created_in_this_invocation=created_in_this_invocation,
+        )
+        pin_same_product_contract(
+            store,
+            token,
+            policy,
+            created_in_this_invocation=created_in_this_invocation,
+        )
+        config = _config_for_policy(config, policy)
+        if policy.is_binary:
+            trace.append("matching_policy:attributes_binary_v1")
         budget = TickBudget(deps.monotonic(), config.runtime_budget_seconds, config.heavy_work_reserve_seconds, deps.monotonic)
         trace.append("recover")
         counters["recovered_stage_claims"] = store.recover_claimed_stage_work(token)
@@ -1885,11 +2159,21 @@ def run_incremental_tick(
         trace.append("harvest")
         swept_remote_jobs: set[int] = set()
         checked_remote_jobs: set[int] = set()
+        opening_harvest_limited = False
         if skip_opening_harvest:
             trace.append("harvest_deferred")
         else:
+            opening_budget = budget
+            if config.matching_policy.is_binary and deps.model_batch is not None:
+                # Leave time for discovery and the local model even when many
+                # remote jobs need a slow priority/readback sweep.
+                available = max(0.0, budget.remaining() - budget.reserve_seconds)
+                opening_budget = TickBudget(
+                    budget.monotonic(), min(90.0, available / 2), 0.0, budget.monotonic
+                )
+                opening_harvest_limited = True
             swept_remote_jobs = _harvest_or_record(
-                store, token, deps, budget, counters, config,
+                store, token, deps, opening_budget, counters, config,
                 checked_job_ids=checked_remote_jobs,
             )
         if not budget.can_start_heavy():
@@ -1956,8 +2240,17 @@ def run_incremental_tick(
         # so the remote Zhaoshang task should start crawling while the local
         # MODEL pass still runs in parallel wall-clock.  MODEL state is not an
         # eligibility gate for crawl-required rows.
+        pre_model_budget = budget
+        if items and config.matching_policy.is_binary and deps.model_batch is not None:
+            # Verified rows can reach MODEL before the rest of Detail completes.
+            # Keep submission and Detail from consuming the whole usable window.
+            available = max(0.0, budget.remaining() - budget.reserve_seconds)
+            reserved_for_model = min(180.0, available / 2)
+            pre_model_budget = replace(budget, total_seconds=budget.total_seconds - reserved_for_model)
         trace.append("submit")
-        if budget.can_start_heavy() and _submit(store, token, items, config, deps, budget, counters):
+        if pre_model_budget.can_start_heavy() and _submit(
+            store, token, items, config, deps, pre_model_budget, counters
+        ):
             counters["submit_pass_snapshot_id"] = snapshot_id or 0
 
         trace.append("detail")
@@ -1975,16 +2268,53 @@ def run_incremental_tick(
                 token, snapshot_id
             )
         for item in items:
-            if not budget.can_start_heavy():
+            if not pre_model_budget.can_start_heavy():
                 break
             if not _stage(
                 store, token, item, "DETAIL", detail_fingerprint(item["row"], config.business_date, config.detail_schema_version),
-                deps.detail, budget, config.external_timeout_seconds, config.detail_max_attempts, config.detail_max_elapsed_seconds, counters,
+                _detail_callback_for_policy(deps.detail, config.matching_policy), pre_model_budget, config.external_timeout_seconds, config.detail_max_attempts, config.detail_max_elapsed_seconds, counters,
                 retry_classifier=_is_retryable_detail_failure,
             ):
                 continue
         trace.append("model")
         model_items = _model_items_with_retry_backlog(store, token, items)
+        # Consume successful DETAIL evidence on a copy: never overwrite the
+        # persisted discovery snapshot or attach another document's values.
+        detail_results = {
+            int(work["audit_item_id"]): _decoded_result_dict(work) or {}
+            for work in store.list_stage_work(token, stage="DETAIL", states={"SUCCESS"})
+        }
+        model_items = [
+            {**item, "row": {**item["row"], "customerAttributes": collect_customer_attributes(item["row"], detail_results[int(item["id"])])}}
+            if "customerAttributes" in detail_results.get(int(item["id"]), {}) else item
+            for item in model_items
+        ]
+        if config.matching_policy.is_binary:
+            # The new policy consumes the exact merged list+detail copy, so a
+            # row whose Detail evidence is not SUCCESS never reaches the model -
+            # an empty list-attribute set is not proof of "no attributes".
+            model_items = [
+                {
+                    **item,
+                    "row": {
+                        **item["row"],
+                        "matchingPolicy": config.matching_policy.policy_version,
+                        "matchingModel": config.model_name,
+                    },
+                }
+                for item in model_items
+            ]
+            # Attribute admission: only a Detail success that carries verified
+            # attribute evidence (legal empty arrays included) may run the model.
+            # Everything else stays in a technical state - never a title-only
+            # judgement and never a business NOT_SAME (audit fix 2).
+            model_items = [
+                item
+                for item in model_items
+                if attribute_evidence_is_verified(detail_results.get(int(item["id"])))
+            ]
+        else:
+            model_items = [item for item in model_items if not item["row"].get("customerAttributes") or int(item["id"]) in detail_results]
         if deps.model_batch is not None:
             _stage_model_batches(store, token, model_items, config, deps.model_batch, budget, counters, deps.wall_clock)
         else:
@@ -1993,18 +2323,23 @@ def run_incremental_tick(
                     break
                 _stage(
                     store, token, item, "MODEL",
-                    model_fingerprint(item["row"], config.model_name, config.model_prompt_version, config.model_schema_version),
-                    deps.model, budget, config.external_timeout_seconds, config.model_max_attempts, config.model_max_elapsed_seconds, counters,
+                    model_fingerprint(
+                        item["row"], config.model_name, config.model_prompt_version, config.model_schema_version,
+                        attributes_key=_model_cache_attributes_key(config, item["row"]),
+                    ),
+                    deps.model, budget, config.effective_model_timeout_seconds, config.model_max_attempts, config.model_max_elapsed_seconds, counters,
                     retry_classifier=_is_retryable_model_failure,
                     retry_backoff=True,
                     wall_clock=deps.wall_clock,
+                    result_markers=lambda row: _model_result_markers(config, row),
                 )
-        if counters["crawl_submitted"] and budget.can_start_heavy() and store.list_remote_jobs(
-            token, states=_HARVESTABLE_REMOTE_STATES
+        if (
+            (counters["crawl_submitted"] or opening_harvest_limited)
+            and budget.can_start_heavy()
+            and store.list_remote_jobs(token, states=_HARVESTABLE_REMOTE_STATES)
         ):
             trace.append("post_harvest")
-            # Jobs already checked by this run's opening sweep must not be
-            # polled twice in one tick; only submissions made after it apply.
+            # Check jobs not visited before the model, including new submissions.
             swept_remote_jobs.update(_harvest_or_record(
                 store, token, deps, budget, counters, config,
                 skip_job_ids=swept_remote_jobs,
@@ -2070,7 +2405,7 @@ def run_incremental_tick(
             counters["local_fallback_success"] = int(local_fallback_metrics["success"])
             counters["local_fallback_failed"] = int(local_fallback_metrics["failed"])
         trace.append("checkpoint")
-        backlog = _backlog(store, token, snapshot_items)
+        backlog = _backlog(store, token, snapshot_items, binary_policy=config.matching_policy.is_binary)
         waiting_source_count = False
         if finalize and run["frozen_snapshot_id"] is None:
             if snapshot is None:
@@ -2181,7 +2516,8 @@ def run_incremental_tick(
         try:
             return TickSummary(
                 "FAILED", tuple(trace), counters,
-                _backlog(store, token, snapshot_items), None, _safe_error(exc),
+                _backlog(store, token, snapshot_items, binary_policy=config.matching_policy.is_binary),
+                None, _safe_error(exc),
             )
         except BaseException:
             return TickSummary("FAILED", tuple(trace), counters, {}, None, _safe_error(exc))

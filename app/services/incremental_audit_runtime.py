@@ -21,7 +21,12 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
-from app.services.cnnc_saas_snapshot_adapter import CnncSaasSnapshotAdapter
+from app.services.cnnc_saas_snapshot_adapter import (
+    MAX_CUSTOMER_PAGE_SIZE,
+    MAX_SAAS_PAGE_SIZE,
+    CnncSaasSnapshotAdapter,
+    SnapshotFetchPolicy,
+)
 from app.services.customer_price_semantics import (
     CUSTOMER_PRICE_RETRYABLE_DETAIL_STATUSES,
     DetailBusinessRetryRequired,
@@ -108,6 +113,11 @@ from app.services.saas_audit_core import (
     parse_decimal,
     source_fingerprint,
 )
+from app.services.same_product_match_policy import (
+    BINARY_POLICY_VERSION,
+    LEGACY_POLICY,
+    load_same_product_policy,
+)
 from app.workflows.incremental_price_audit import (
     CrawlMember,
     CrawlPlan,
@@ -139,6 +149,7 @@ from scripts.auth_manager import AuthManager, _payload_is_auth_failure
 from scripts.cnnc_auth_core import AT_COOKIE_RE, CnncAuthProvider
 from scripts.curl_utils import load_curl_command
 from app.services.title_match_model_adapter import (
+    ModelConfigurationError,
     TITLE_MATCH_PROMPT_VERSION,
     TITLE_MATCH_SCHEMA_VERSION,
     TitleMatchModelRequest,
@@ -1228,8 +1239,16 @@ def _detail_worker(
     from app.services.saas_audit_core import extract_customer_price_from_detail
 
     def detail(row: Mapping[str, Any], timeout_seconds: float) -> Mapping[str, Any]:
+        from app.services.customer_match_attributes import (
+            AttributeEvidenceError,
+            verify_detail_attribute_evidence,
+        )
+
+        binary_policy = (
+            normalize_cell_str(row.get("matchingPolicy")) == BINARY_POLICY_VERSION
+        )
         existing_price = parse_decimal(row.get("customerPrice"))
-        if is_valid_reference_price(existing_price):
+        if is_valid_reference_price(existing_price) and not binary_policy:
             return {
                 "customerPrice": existing_price,
                 "customerPriceStatus": "EXISTS",
@@ -1237,6 +1256,12 @@ def _detail_worker(
                 "customerPriceWarning": "",
                 "customerPriceEvidence": "existing input reference price",
             }
+        if is_valid_reference_price(existing_price) and binary_policy:
+            # The price may be kept, but the new policy still needs the verified
+            # detail attributes before the model may run (audit fix 2).
+            keep_existing_price = True
+        else:
+            keep_existing_price = False
         if normalize_cell_str(row.get("customer_lookup_status")) == "NOT_FOUND":
             # 2026-09-11 rule change: the authoritative customer snapshot round
             # completed (fetch guards count drift/exhaustion) and this
@@ -1361,6 +1386,28 @@ def _detail_worker(
         # cannot change the answer.
         if str(result.get("customerPriceStatus") or "") in CUSTOMER_PRICE_RETRYABLE_DETAIL_STATUSES:
             raise DetailBusinessRetryRequired(result)
+        if binary_policy:
+            # Attribute admission: the model may only run on verified evidence.
+            # The shared verifier checks the *detail* response on its own first -
+            # a list row that happens to carry ``specs`` can never substitute for
+            # missing detail evidence (second-audit fix 2) - and only then merges
+            # the list attributes with the same exact-dedupe rule.
+            evidence = verify_detail_attribute_evidence(
+                payload,
+                row,
+                document_id=document_id,
+                category_id=category_id,
+            )
+            result = {**result, **evidence}
+            if keep_existing_price:
+                result = {
+                    **result,
+                    "customerPrice": existing_price,
+                    "customerPriceStatus": "EXISTS",
+                    "customerPriceSource": "EXCEL_INPUT",
+                    "customerPriceWarning": "",
+                    "customerPriceEvidence": "existing input reference price; detail queried for attributes",
+                }
         return result
 
     return detail
@@ -1465,8 +1512,28 @@ def _persistable_model_result(result: Any) -> Mapping[str, Any]:
     return payload
 
 
+def _assert_batch_model_identity(row: Mapping[str, Any], configuration: Mapping[str, str]) -> None:
+    """The model actually asked must be the one this batch's contract pinned.
+
+    A persisted result is marked with the contract model; accepting a response
+    from another model would attach the old marker to a different model's
+    answer (audit fix 4).
+    """
+    if normalize_cell_str(row.get("matchingPolicy")) != BINARY_POLICY_VERSION:
+        return
+    expected = normalize_cell_str(row.get("matchingModel"))
+    configured = str(configuration.get("TITLE_MATCH_MODEL_NAME", "") or "").strip()
+    if expected and configured != expected:
+        raise ModelConfigurationError(
+            "configured model does not match the pinned batch contract: "
+            f"contract={expected} configured={configured or 'UNSET'}"
+        )
+
+
 def _model_worker(row: Mapping[str, Any], timeout_seconds: float) -> Mapping[str, Any]:
     configuration = _load_model_configuration()
+    _assert_batch_model_identity(row, configuration)
+    binary_policy = normalize_cell_str(row.get("matchingPolicy")) == BINARY_POLICY_VERSION
     with _temporary_model_environment(configuration):
         result = call_title_match_model(
             TitleMatchModelRequest(
@@ -1474,9 +1541,13 @@ def _model_worker(row: Mapping[str, Any], timeout_seconds: float) -> Mapping[str
                 sku_name=normalize_cell_str(row.get("skuName")),
                 model_audit_result=normalize_cell_str(row.get("modelAuditResult")),
                 is_match=normalize_cell_str(row.get("isMatch")),
+                customer_attributes=list(row.get("customerAttributes") or []),
+                policy_version=normalize_cell_str(row.get("matchingPolicy")) or "legacy",
             ),
             timeout_seconds=max(0.001, timeout_seconds),
-            max_attempts=3,
+            # The new policy sends exactly one HTTP request per scheduled
+            # attempt; the durable scheduler owns the 3x/300s total budget.
+            max_attempts=1 if binary_policy else 3,
             max_elapsed_seconds=max(0.001, timeout_seconds),
         )
     return _persistable_model_result(result)
@@ -1484,12 +1555,19 @@ def _model_worker(row: Mapping[str, Any], timeout_seconds: float) -> Mapping[str
 
 def _model_batch_worker(rows: list[Mapping[str, Any]], timeout_seconds: float) -> Mapping[int, Mapping[str, Any]]:
     configuration = _load_model_configuration()
+    for row in rows:
+        _assert_batch_model_identity(row, configuration)
+    binary_policy = any(
+        normalize_cell_str(row.get("matchingPolicy")) == BINARY_POLICY_VERSION for row in rows
+    )
     requests = [
         TitleMatchModelRequest(
             query_str=normalize_cell_str(row.get("queryStr")),
             sku_name=normalize_cell_str(row.get("skuName")),
             model_audit_result=normalize_cell_str(row.get("modelAuditResult")),
             is_match=normalize_cell_str(row.get("isMatch")),
+            customer_attributes=list(row.get("customerAttributes") or []),
+            policy_version=normalize_cell_str(row.get("matchingPolicy")) or "legacy",
         )
         for row in rows
     ]
@@ -1497,7 +1575,7 @@ def _model_batch_worker(rows: list[Mapping[str, Any]], timeout_seconds: float) -
     results = call_title_match_model_batch(
         requests,
         timeout_seconds=max(0.001, timeout_seconds),
-        max_attempts=3,
+        max_attempts=1 if binary_policy else 3,
         max_elapsed_seconds=max(0.001, timeout_seconds),
     )
     return {index: _persistable_model_result(result) for index, result in results.items()}
@@ -2722,6 +2800,11 @@ def build_default_dependencies(
         PROJECT_DATA_ROOT / "latest_cnnc_query.curl",
         auth_manager=AuthManager(),
         cnnc_provider=shared_cnnc_provider(),
+        # Larger pages reduce count drift and duplicate customers across page boundaries.
+        policy=SnapshotFetchPolicy(
+            saas_page_size=MAX_SAAS_PAGE_SIZE,
+            customer_page_size=MAX_CUSTOMER_PAGE_SIZE,
+        ),
     )
     detail_template = load_curl_command(PROJECT_DATA_ROOT / "detail_request.curl")
     if zhaoshang_backend not in {"legacy", "batch"}:
@@ -3115,6 +3198,13 @@ def _run_runtime_command_locked(
         # every process, so a scheduler restart cannot forget an open breaker.
         deps.submit_gate = lambda: remote_submit_pause_reason(store, day)
     lifecycle_only = command in {"drain-only", "harvest-only"}
+    # The switch is read from the non-secret tracked config and never from the
+    # secret model.env.  The tick itself decides whether *this* run may use it:
+    # an existing (pinned or unpinned) run always wins, so deploying this file
+    # can never re-label a batch that already produced results.
+    matching_policy = load_same_product_policy(PROJECT_ROOT, day)
+    if matching_policy.is_binary and not lifecycle_only:
+        matching_policy = matching_policy.with_model(_configured_model_name())
     config = TickConfig(
         business_date=day,
         runtime_budget_seconds=runtime_budget_seconds,
@@ -3124,6 +3214,7 @@ def _run_runtime_command_locked(
         model_schema_version=TITLE_MATCH_SCHEMA_VERSION,
         model_batch_size=10 if lifecycle_only else _runtime_model_batch_size(),
         model_max_concurrency=1 if lifecycle_only else _runtime_model_max_concurrency(),
+        matching_policy=LEGACY_POLICY if lifecycle_only else matching_policy,
         **(
             {"source_stability_seconds": source_stability_seconds}
             if source_stability_seconds is not None

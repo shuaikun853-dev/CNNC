@@ -140,6 +140,8 @@ powershell.exe -NoProfile -File scripts\register_dashboard_recovery.ps1 -RepoRoo
 |---|---|
 | 监听地址 | 仅 `127.0.0.1:8765`(本机回环) |
 | 状态来源 | 主看板:`runtime/incremental_price_audit/<业务日>/daily_status.json`、`state.sqlite3`(只读);SaaS Flow 面板:生产 DB 只读诊断(见"SaaS 首次采集链路"节) |
+
+`attributes_binary_v1` 下，若 Detail 已确认客户侧本轮缺席，且该行未建立 MODEL 工作，数据准备卡从模型分母扣除该行并显示“模型跳过”。已存在的 MODEL 工作照常显示其真实状态。
 | Scheduler 区 | 对现有审计计划任务做 PowerShell Get-ScheduledTask/Get-ScheduledTaskInfo 只读查询(10 秒超时、30 秒缓存) |
 | 刷新方式 | 前端按指纹条件轮询(ETag/304);页面不可见时暂停轮询 |
 

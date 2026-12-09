@@ -25,6 +25,8 @@ SAAS_QUERY_ALL_PATH = "/improxy/saas/iio2/sameAudit/queryAll"
 SAAS_HOST = "saasportal.iio.com"
 CNNC_TRUSTED_HOSTS = frozenset({"www.cnncmall.com", "one.cnncecp.com"})
 CNNC_QUERY_PATH = "/emp/onecode/improxy/iio2/quasiStandardCommodityDocumentModel/query"
+MAX_SAAS_PAGE_SIZE = 100_000
+MAX_CUSTOMER_PAGE_SIZE = 100_000
 
 
 @dataclass(frozen=True)
@@ -34,10 +36,19 @@ class SnapshotFetchPolicy:
     max_attempts_per_page: int = 3
     max_elapsed_seconds: float = 180.0
     retry_sleep_seconds: float = 1.0
+    saas_page_size: int | None = None
+    customer_page_size: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.page_size, int) or not 1 <= self.page_size <= 200:
             raise ValueError("page_size must be an integer between 1 and 200")
+        for field_name, maximum in (
+            ("saas_page_size", MAX_SAAS_PAGE_SIZE),
+            ("customer_page_size", MAX_CUSTOMER_PAGE_SIZE),
+        ):
+            size = getattr(self, field_name)
+            if size is not None and (type(size) is not int or not 1 <= size <= maximum):
+                raise ValueError(f"{field_name} must be an integer between 1 and {maximum}")
         if not isinstance(self.max_attempts_per_page, int) or self.max_attempts_per_page <= 0:
             raise ValueError("max_attempts_per_page must be a positive integer")
         for field_name in (
@@ -375,9 +386,10 @@ class CnncSaasSnapshotAdapter:
         rows: list[dict[str, Any]] = []
         evidence: list[SnapshotPageEvidence] = []
         expected_count: int | None = None
+        page_size = self.policy.saas_page_size if side == "saas" else self.policy.customer_page_size
         page = 1
         while expected_count is None or len(rows) < expected_count:
-            payload = {**base_body, "page": page, "limit": self.policy.page_size}
+            payload = {**base_body, "page": page, "limit": page_size or self.policy.page_size}
             response_payload = self._request_page(
                 side, page, config, payload, deadline, started_at
             )

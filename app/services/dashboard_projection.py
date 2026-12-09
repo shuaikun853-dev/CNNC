@@ -171,6 +171,8 @@ def _stages(s: Mapping, finalized: bool, recovery_exhausted_invalid: int = 0) ->
     zs_bad = bool(r["manual"] or recovery_exhausted_invalid or c["manual"] or c["unplanned"])
     zs_yellow = bool(r["unknown"] or c["unknown"] or h.get("stall_detected"))
     uniq = s["counts"]["unique_items"]
+    model_skipped = m.get("skipped", 0)
+    model_required = uniq - model_skipped
     stages = []
     # 客户价门禁(2026-09-03,R2-B 同步 fail-closed;2026-09-11 单据缺席改跳过态):
     # missing/failed/invalid = 重试预算耗尽的人工阻塞;absent_proven(缺详情身份/
@@ -180,12 +182,12 @@ def _stages(s: Mapping, finalized: bool, recovery_exhausted_invalid: int = 0) ->
         + _cp(d, "customer_price_invalid") + _cp(d, "customer_price_absent_proven") > 0
     prep_bad = m["terminal"] or cp_blocking
     has_snapshot = _has_snapshot(s)
-    # “完成”= 已有快照 且 每一行都到过 Detail/模型终态(completed+terminal),
+    # “完成”要求 Detail 全覆盖、需模型校验的记录到达终态。
     # 而不是“当前没有 pending”。2026-11-05 事故:快照未落地或阶段工作尚未入队时
     # pending=0,旧逻辑会谎报“✓ 完成”。
     prep_processed = (
         d["completed"] + d["terminal"] >= uniq
-        and m["completed"] + m["terminal"] >= uniq
+        and m["completed"] + m["terminal"] >= model_required
     )
     prep_done = has_snapshot and prep_processed and not prep_pending and not prep_bad
     if prep_bad:
@@ -198,11 +200,12 @@ def _stages(s: Mapping, finalized: bool, recovery_exhausted_invalid: int = 0) ->
         prep_state, prep_word = "wait", "○ 等待发现"
     stages.append({"key": "prep", "name": "数据准备",
         "state": prep_state, "state_word": prep_word,
-        "num": f"{m['completed']} / {uniq}" if has_snapshot else "—",
+        "num": f"{m['completed']} / {model_required}" if has_snapshot else "—",
         "sub": [("SaaS 发现", (f"{s['counts']['discovered']} 行(新 {s['counts']['new']} / 变 {s['counts']['changed']})"
                                if has_snapshot else "尚未取得快照")),
                 ("Detail", f"{d['completed']}/{uniq}" if has_snapshot else "—"),
-                ("模型校验", f"{m['completed']}/{uniq}" if has_snapshot else "—"),
+                ("模型校验", f"{m['completed']}/{model_required}" if has_snapshot else "—"),
+                *([("模型跳过", f"{model_skipped} 条")] if model_skipped else []),
                 # 客户价业务口径(门禁可见性):ready/required;无必需求价的行显示占位。
                 ("客户价", f"{_cp(d, 'customer_price_ready')}/{_cp(d, 'customer_price_required')}")
                 if _cp(d, "customer_price_required") else ("客户价", "—")]})
@@ -365,7 +368,8 @@ def _explanation(s: Mapping, attention: list, recovering: int, word: str) -> str
         if not _has_snapshot(s):
             parts.append("正在等待第一次数据发现;快照落地后才开始 Detail、模型校验与最终表。")
         else:
-            parts.append(f"已发现 {counts['discovered']} 行,Detail {d['completed']}/{counts['unique_items']},模型 {m['completed']}/{counts['unique_items']}。")
+            model_required = counts['unique_items'] - m.get('skipped', 0)
+            parts.append(f"已发现 {counts['discovered']} 行,Detail {d['completed']}/{counts['unique_items']},模型 {m['completed']}/{model_required}。")
     elif word == "等待最终收口":
         parts.append("今日数据处理和招商局任务已全部完成,等待 18:00 口径冻结并进入最终收口。")
     elif word == "正在最终收口":

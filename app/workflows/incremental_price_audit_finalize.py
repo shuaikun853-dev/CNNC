@@ -48,7 +48,16 @@ from app.services.page_price_semantics import (
     remote_job_is_closed_by_local_fallback,
     valid_page_price_result,
 )
+from app.services.customer_match_attributes import collect_customer_attributes, customer_attribute_cache_key
 from app.services.saas_audit_core import build_records, normalize_cell_str, parse_decimal
+from app.services.same_product_match_policy import (
+    LEGACY_POLICY_VERSION,
+    SameProductPolicy,
+    SameProductPolicyError,
+    load_same_product_policy,
+    model_input_fingerprint,
+    resolve_run_policy,
+)
 from app.services.title_match_model_adapter import TitleMatchModelResult
 from app.workflows.work_01_saas_approval_json_audit import audit_saas_approval_records
 
@@ -279,11 +288,49 @@ def _stage_maps(store: DailyAuditStore, token: LeaseToken) -> tuple[dict[int, Ma
     return details, models
 
 
-def _model_key(row: Mapping[str, Any]) -> tuple[str, str, str, str]:
-    return tuple(
+def _model_key(row: Mapping[str, Any]) -> tuple[str, ...]:
+    """Model evidence key: the legacy shape must stay the production original."""
+    base = tuple(
         normalize_cell_str(row.get(name))
         for name in ("queryStr", "skuName", "modelAuditResult", "isMatch")
-    )  # type: ignore[return-value]
+    )
+    policy = normalize_cell_str(row.get("matchingPolicy")) or LEGACY_POLICY_VERSION
+    if policy == LEGACY_POLICY_VERSION:
+        return base
+    return base + (
+        customer_attribute_cache_key(collect_customer_attributes(row)),
+        policy,
+    )
+
+
+#: Marker keys the orchestrator writes onto a *successful* model result from
+#: the input it actually sent.  They are never read from the model and never
+#: part of the persisted model schema, so they are stripped before validation.
+MODEL_INPUT_FINGERPRINT_KEY = "_model_input_fingerprint"
+MATCHING_CONTRACT_HASH_KEY = "_matching_contract_hash"
+MATCHING_MODEL_KEY = "_matching_model"
+
+
+def _policy_repo_root() -> Path:
+    """Repository root that owns ``config/same_product_match.json``."""
+    return Path(__file__).resolve().parents[2]
+
+
+def _resolve_finalize_policy(
+    store: DailyAuditStore, token: LeaseToken, run: Mapping[str, Any]
+) -> SameProductPolicy:
+    """Resolve this run's matching policy; contract drift blocks the output.
+
+    An existing run always wins: a pinned contract is authoritative and a run
+    without a pin stays legacy, so deploying the new policy can never re-label
+    a batch that already produced results under another contract.
+    """
+    try:
+        loaded = load_same_product_policy(_policy_repo_root(), token.business_date)
+        policy = resolve_run_policy(loaded, run, created_in_this_invocation=False)
+    except SameProductPolicyError as exc:
+        raise FinalizeBlocked(f"matching policy cannot be resolved for this run: {exc}") from exc
+    return policy
 
 
 def _detail_failure(error_text: object) -> dict[str, Any]:
@@ -339,6 +386,7 @@ def _project_customer_absent_results(
     audit_response: SaasSameProductApprovalAuditResponse,
     price_states: list[CustomerPriceBusinessState],
     enriched: list[dict[str, Any]],
+    model_skipped_ordinals: set[int],
 ) -> SaasSameProductApprovalAuditResponse:
     """Final projection of customer-absent rows onto the frozen audit response.
 
@@ -367,7 +415,7 @@ def _project_customer_absent_results(
         )
     projected: list[SaasSameProductApprovalAuditResult] = []
     touched_groups: set[str] = set()
-    for result, price_state, info in zip(record_results, price_states, enriched):
+    for ordinal, (result, price_state, info) in enumerate(zip(record_results, price_states, enriched)):
         if price_state.key != CUSTOMER_ABSENT_SKIPPED:
             projected.append(result)
             continue
@@ -377,7 +425,7 @@ def _project_customer_absent_results(
             value = normalize_cell_str(info.get(key))
             if value:
                 evidence.append(f"{key}={value}")
-        projected.append(result.model_copy(update={
+        updates = {
             "price_vs_customer_check": CUSTOMER_ABSENT_SKIPPED,
             "primary_action": WorkflowAction.NO_ACTION,
             "suggested_actions": [WorkflowAction.NO_ACTION],
@@ -386,7 +434,12 @@ def _project_customer_absent_results(
             "executed": False,
             "reason": CUSTOMER_ABSENT_SKIP_REASON,
             "evidence": evidence,
-        }))
+        }
+        if ordinal in model_skipped_ordinals:
+            updates["title_match_result"] = CUSTOMER_ABSENT_SKIPPED
+            evidence[:] = [item for item in evidence if not item.startswith(("title_model.reason=", "title_model.risk="))]
+            evidence.append(f"title_model.reason={CUSTOMER_ABSENT_SKIP_REASON}")
+        projected.append(result.model_copy(update=updates))
 
     summary = dict(audit_response.summary)
     summary["manual_check_count"] = sum(
@@ -398,6 +451,10 @@ def _project_customer_absent_results(
     summary["customer_absent_skipped_count"] = sum(
         1 for result in projected if result.price_vs_customer_check == CUSTOMER_ABSENT_SKIPPED
     )
+    if model_skipped_ordinals:
+        summary["model_unavailable_count"] = sum(
+            1 for result in projected if result.title_match_result == "MODEL_UNAVAILABLE"
+        )
     if touched_groups:
         grouped: dict[str, list[SaasSameProductApprovalAuditResult]] = {}
         for result in projected:
@@ -723,6 +780,8 @@ def build_frozen_audit_artifact(
     run = store.get_run(token.business_date)
     if run is None or int(run["id"]) != token.run_id or run["frozen_snapshot_id"] is None:
         raise FinalizeBlocked("daily run has no frozen authoritative snapshot")
+    matching_policy = _resolve_finalize_policy(store, token, run)
+    frozen_contract = matching_policy.as_contract() if matching_policy.is_binary else None
     snapshot = store.get_snapshot(int(run["frozen_snapshot_id"]))
     if snapshot is None:
         raise FinalizeBlocked("frozen snapshot metadata is missing")
@@ -797,10 +856,15 @@ def build_frozen_audit_artifact(
     price_states: list[CustomerPriceBusinessState] = []
     model_results: dict[tuple[str, str, str, str], TitleMatchModelResult] = {}
 
-    for item in items:
+    model_skipped_ordinals: set[int] = set()
+    for ordinal, item in enumerate(items):
         item_id = int(item["id"])
         row = dict(item["row"])
         row["__source_fingerprint"] = item["source_fingerprint"]
+        if matching_policy.is_binary:
+            # Only the new policy labels its rows; the legacy frozen-row shape
+            # (and therefore every historic manifest hash) stays untouched.
+            row["matchingPolicy"] = matching_policy.policy_version
         detail = details.get(item_id)
         if detail is None or detail["state"] in {"PENDING", "CLAIMED", "RETRYABLE_FAILED"}:
             counts["detail_pending"] += 1
@@ -825,17 +889,56 @@ def build_frozen_audit_artifact(
             price_state = customer_price_business_state(detail["state"], None, "")
         _accumulate_customer_price_state(counts, price_state)
         enriched.append(info)
+        if "customerAttributes" in info:
+            # The model consumed the exact list+detail merge; the finalizer must
+            # rebuild that same evidence before validating the persisted markers.
+            row["customerAttributes"] = collect_customer_attributes(row, info)
         price_states.append(price_state)
 
         model = models.get(item_id)
-        if model is None or model["state"] in {"PENDING", "CLAIMED", "RETRYABLE_FAILED"}:
+        if model is None and matching_policy.is_binary and price_state.key == CUSTOMER_ABSENT_SKIPPED:
+            model_skipped_ordinals.add(ordinal)
+        elif model is None or model["state"] in {"PENDING", "CLAIMED", "RETRYABLE_FAILED"}:
             counts["model_pending"] += 1
         elif model["state"] == "TERMINAL_FAILED":
             counts["model_terminal"] += 1
         elif model["state"] == "SUCCESS":
-            parsed = TitleMatchModelResult.model_validate(
-                _decode_json(model.get("result_json"), dict, "model result")
-            )
+            persisted = _decode_json(model.get("result_json"), dict, "model result")
+            marker = persisted.pop("_customer_attributes_key", None)
+            input_fingerprint = persisted.pop(MODEL_INPUT_FINGERPRINT_KEY, None)
+            persisted_contract = persisted.pop(MATCHING_CONTRACT_HASH_KEY, None)
+            persisted_model = persisted.pop(MATCHING_MODEL_KEY, None)
+            attributes = collect_customer_attributes(row)
+            expected = customer_attribute_cache_key(attributes)
+            if (marker is not None and marker != expected) or (attributes and marker is None):
+                counts["model_pending"] += 1
+                raise FinalizeBlocked("persisted model attributes differ from current inputs; rerun model", FinalizeReadiness(**counts))
+            if matching_policy.is_binary:
+                if persisted_model != matching_policy.model_name:
+                    raise FinalizeBlocked(
+                        "persisted model result was produced by another model than the "
+                        "pinned contract requires",
+                        FinalizeReadiness(**counts),
+                    )
+                if persisted_contract != matching_policy.contract_hash:
+                    raise FinalizeBlocked(
+                        "persisted model result was produced under another matching contract; "
+                        "rerun model before publishing this snapshot",
+                        FinalizeReadiness(**counts),
+                    )
+                expected_fingerprint = model_input_fingerprint(
+                    matching_policy,
+                    matching_policy.model_name,
+                    normalize_cell_str(row.get("queryStr")),
+                    normalize_cell_str(row.get("skuName")),
+                    attributes,
+                )
+                if input_fingerprint != expected_fingerprint:
+                    raise FinalizeBlocked(
+                        "persisted model result does not match the actual model input of this row",
+                        FinalizeReadiness(**counts),
+                    )
+            parsed = TitleMatchModelResult.model_validate(persisted)
             key = _model_key(row)
             previous = model_results.get(key)
             if previous is not None and previous != parsed:
@@ -1041,6 +1144,7 @@ def build_frozen_audit_artifact(
         ),
         price_states,
         enriched,
+        model_skipped_ordinals,
     )
     if include_failed_customer_links:
         rows, enriched, audit_response, projection = _append_failed_customer_link_rows(
@@ -1075,11 +1179,15 @@ def build_frozen_audit_artifact(
             "observed_at": snapshot["observed_at"],
             "row_count": snapshot["row_count"],
             "source": evidence,
+            # The matching contract joins the frozen evidence only for the new
+            # policy, so every legacy manifest hash keeps its historic value.
+            **({"matching_contract": frozen_contract} if frozen_contract else {}),
         },
         headers=headers,
         frozen_rows=rows,
         enriched_rows=enriched,
         audit_response=audit_response,
+        not_same_highlight=matching_policy.not_same_highlight,
     )
     return FrozenArtifactBuild(readiness, artifact)
 

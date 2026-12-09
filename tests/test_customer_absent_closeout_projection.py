@@ -321,7 +321,7 @@ def test_projection_guard_raises_on_length_mismatch():
 
     price_states = [CustomerPriceBusinessState("READY", "FOUND", "SUCCESS", False, "NONE")]
     with pytest.raises(ValueError):
-        _project_customer_absent_results(_Response(), price_states, [{}])
+        _project_customer_absent_results(_Response(), price_states, [{}], set())
 
 
 # ---- T10: the published Excel carries the projected final decision ----

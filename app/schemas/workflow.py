@@ -1,5 +1,6 @@
 from enum import Enum
 from decimal import Decimal
+from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
@@ -251,6 +252,17 @@ class SupplementSameProductAnalyzeRequest(StrictModel):
 
 
 class SaasSameProductApprovalItem(StrictModel):
+    #: Program-grouped CNNC attributes (exact-name rules, see
+    #: ``app.services.customer_match_attributes``). Empty keeps the
+    #: historic title-only behaviour for records built without detail.
+    customerAttributes: list[dict[str, Any]] = Field(default_factory=list)
+    #: Matching strategy a formal STEP-1 entry selected for this record.
+    #: Absent/empty keeps ``legacy`` so every other same-product tool is
+    #: unaffected.
+    matchingPolicy: str = "legacy"
+    #: ``VERIFIED`` / ``VERIFIED_EMPTY`` when the Detail response proved the
+    #: attributes; ``UNVERIFIED`` (or empty) means the model stage must not run.
+    attributeStatus: str = ""
     vCommodityId: str = ""
     queryStr: str = ""
     syncState: str = ""
