@@ -16,6 +16,13 @@ Design invariants (non-negotiable, see the spec):
   the missing-price record set; the other three counts must still be zero.
   Remote / unaccounted gaps can never be excused.
 * ``BLOCKED`` is fail-closed and carries an explicit ``reason_code``.
+* The four frozen counts must be **proven**: the only accepted shape is a
+  mapping carrying exactly the four :data:`COUNT_KEYS` as exact non-negative
+  ``int`` values (``bool`` is not an ``int`` here).  Missing keys, non-mapping
+  payloads, ``None``/bool/float/str/negative values and unknown extra keys are
+  UNPROVEN and classify as a BLOCKED ``COMPLETENESS_COUNTS_UNPROVEN`` decision;
+  they are never silently converted to zero, so no unproven payload can ever be
+  COMPLETE (and the observe-mode switch cannot override it).
 * ``COMPLETE_LEGACY_UNVERIFIED`` describes a FINALIZED batch whose durable
   metrics predate completeness evidence; it is never counted as COMPLETE.
 * No code path may invent/auto-approve an exception.
@@ -81,6 +88,10 @@ REASON_FORCE_FINALIZE_RECOVERY_EVIDENCE_DRIFT = REASON_RECOVERY_EVIDENCE_DRIFT
 REASON_LEGACY_UNVERIFIED = "COMPLETE_LEGACY_UNVERIFIED"
 REASON_EXCEPTION_PROVIDED_WITHOUT_MISSING = "EXCEPTION_PROVIDED_WITHOUT_MISSING"
 REASON_INVALID_EXCEPTION = "STALE_EXCEPTION"
+#: The four frozen counts were not proven (missing/unknown/non-integer/negative
+#: keys or values).  Fail-closed: an unproven count payload can never be
+#: COMPLETE and cannot be overridden by the emergency observe mode.
+REASON_COMPLETENESS_COUNTS_UNPROVEN = "COMPLETENESS_COUNTS_UNPROVEN"
 
 BUSINESS_SKIP_CUSTOMER_ABSENT = "CUSTOMER_ABSENT_SKIPPED"
 BUSINESS_SKIP_NO_LINK = "NO_LINK"
@@ -116,6 +127,22 @@ class MissingPriceExceptionError(ValueError):
     def __init__(self, reason_code: str, message: str) -> None:
         self.reason_code = reason_code
         super().__init__(f"{reason_code}: {message}")
+
+
+class CountsUnprovenError(ValueError):
+    """The four frozen completeness counts are not proven.
+
+    Raised by the strict :func:`normalize_counts` prover; never caught to
+    fabricate zeros.  Decision-producing paths (:func:`assess_completeness`,
+    :func:`decision_from_metrics`) convert it into an explicit BLOCKED
+    ``COMPLETENESS_COUNTS_UNPROVEN`` state instead of raising.
+    """
+
+    def __init__(self, problems: Sequence[str]) -> None:
+        self.problems = tuple(str(problem) for problem in problems)
+        super().__init__(
+            "completeness counts are not proven: " + "; ".join(self.problems)
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -187,19 +214,45 @@ class CompletenessThresholds:
 
 
 def normalize_counts(counts: Mapping[str, Any] | None) -> dict[str, int]:
-    """Return exactly the four count keys, rejecting impossible values."""
+    """Prove the four frozen counts; never fabricate zeros.
+
+    Fail-closed contract: the only *proven* shape is a mapping carrying exactly
+    the four ``COUNT_KEYS`` with exact non-negative ``int`` values.  ``bool`` is
+    rejected even though it subclasses ``int``, and numeric strings/floats are
+    rejected even when they are numerically zero: a persisted/publication count
+    must be a proven integer, never a coercion.
+
+    Any other payload -- ``None``, a non-mapping, missing keys, unknown extra
+    keys, ``None``/bool/float/str values or negatives -- raises
+    :class:`CountsUnprovenError` (a ``ValueError``) listing the problems instead
+    of silently turning unproven keys into 0.  Read-only consumers handling
+    already-persisted blocks must go through :func:`decision_from_metrics`,
+    which maps this error to a BLOCKED decision (never COMPLETE).
+    """
+    if counts is None:
+        raise CountsUnprovenError(("counts payload is missing (None)",))
+    if not isinstance(counts, Mapping):
+        raise CountsUnprovenError(
+            (f"counts payload must be a mapping, got {type(counts).__name__}",)
+        )
+    problems: list[str] = []
     normalized: dict[str, int] = {}
-    source = counts or {}
     for key in COUNT_KEYS:
-        raw = source.get(key, 0)
+        if key not in counts:
+            problems.append(f"{key} is missing")
+            continue
+        raw = counts[key]
         if isinstance(raw, bool) or not isinstance(raw, int):
-            try:
-                raw = int(raw or 0)
-            except (TypeError, ValueError) as exc:
-                raise ValueError(f"{key} must be an integer") from exc
-        if raw < 0:
-            raise ValueError(f"{key} must not be negative")
-        normalized[key] = raw
+            problems.append(f"{key} is not an integer (got {type(raw).__name__})")
+        elif raw < 0:
+            problems.append(f"{key} is negative ({raw})")
+        else:
+            normalized[key] = raw
+    unknown = sorted(str(key) for key in counts if key not in COUNT_KEYS)
+    if unknown:
+        problems.append("unknown count key(s): " + ", ".join(unknown))
+    if problems:
+        raise CountsUnprovenError(problems)
     return normalized
 
 
@@ -703,7 +756,10 @@ def assess_completeness(
 
     Priority is the spec's §4.2 order: evidence/exception errors, hard blockers,
     the three never-excusable count gates, then missing price (COMPLETE / CWX /
-    BLOCKED).
+    BLOCKED).  ``counts`` must be *proven* (see :func:`normalize_counts`); an
+    unproven payload short-circuits to an enforced BLOCKED
+    ``COMPLETENESS_COUNTS_UNPROVEN`` decision, so it can never be COMPLETE and
+    is not overridable by the observe mode.
 
     The function itself is mode-independent; callers consult ``decision.enforced``
     / :func:`should_block_publication` to implement the emergency observe mode.
@@ -712,12 +768,34 @@ def assess_completeness(
         limit_values = thresholds
     else:
         limit_values = CompletenessThresholds.from_mapping(thresholds)
-    normalized = normalize_counts(counts)
     limits = limit_values.as_dict()
     scope = dict(input_scope or {})
     proven = scope.get("proven", True) if input_scope_proven is None else bool(input_scope_proven)
     scope["proven"] = bool(proven)
     skip_manifest = tuple(dict(item) for item in business_skips)
+    try:
+        normalized = normalize_counts(counts)
+    except CountsUnprovenError as exc:
+        # Unproven counts are a contract violation, not a tolerable operational
+        # completeness gap: block unconditionally (`enforced=True`), so the
+        # emergency observe mode can never turn unknown counts into a
+        # publication.
+        return CompletenessDecision(
+            state=STATE_BLOCKED,
+            reason_code=REASON_COMPLETENESS_COUNTS_UNPROVEN,
+            counts={},
+            thresholds=limits,
+            blocker_text=f"frozen completeness counts are not proven: {exc}",
+            next_action=(
+                "freeze/rebuild the publication so the four frozen counts are "
+                "known non-negative integers; do not publish"
+            ),
+            input_scope=scope,
+            business_skips=skip_manifest,
+            unrecorded_business_skips=int(unrecorded_business_skips),
+            enforced=True,
+            mode=integrity_mode(),
+        )
 
     hard_blockers = {
         str(name): int(value)
@@ -894,10 +972,66 @@ def should_block_publication(decision: CompletenessDecision) -> bool:
 # ---------------------------------------------------------------------------
 # durable metrics helpers
 # ---------------------------------------------------------------------------
+#
+# Compatibility path (labelled): already-persisted ``metrics_json.completeness``
+# blocks are decoded through ``decision_from_metrics``.  A block that does not
+# prove the four counts is downgraded to an explicit BLOCKED
+# ``COMPLETENESS_COUNTS_UNPROVEN`` decision -- this is a *read-only* downgrade:
+# it never rewrites durable data, never raises (status/dashboard projections
+# must stay available for old batches) and never yields COMPLETE.  Only a block
+# carrying exactly the four non-negative integer counts keeps its recorded
+# state.
+
+
+def _unproven_durable_decision(
+    block: Mapping[str, Any], error: CountsUnprovenError
+) -> CompletenessDecision:
+    """Decode an already-persisted block whose counts are not proven."""
+    recorded_state = str(block.get("state") or "").strip()
+    return CompletenessDecision(
+        state=STATE_BLOCKED,
+        reason_code=REASON_COMPLETENESS_COUNTS_UNPROVEN,
+        counts={},
+        thresholds=CompletenessThresholds.from_mapping(
+            block.get("thresholds") if isinstance(block.get("thresholds"), Mapping) else None
+        ).as_dict(),
+        blocker_text=(
+            f"durable completeness block recorded state={recorded_state or 'unknown'} "
+            f"but its counts are unproven: {error}"
+        ),
+        next_action=(
+            "treat this publication as unverified; re-finalize from a frozen "
+            "snapshot with proven counts if a COMPLETE record is required"
+        ),
+        input_scope=dict(block.get("input_scope") or {}),
+        business_skips=tuple(
+            dict(item) for item in (block.get("business_skips") or []) if isinstance(item, Mapping)
+        ),
+        unrecorded_business_skips=int(block.get("unrecorded_business_skip_rows", 0) or 0),
+        # Unproven evidence is a contract violation, not a tolerable operational
+        # gap: it blocks even if the decision is read while mode=observe.
+        enforced=True,
+        mode=str(block.get("mode") or MODE_ENFORCE),
+        schema_version=int(block.get("schema_version", SCHEMA_VERSION) or SCHEMA_VERSION),
+        basis=str(block.get("basis") or "frozen_publication"),
+        counts_snapshot_id=(
+            int(block["counts_snapshot_id"])
+            if block.get("counts_snapshot_id") is not None
+            else None
+        ),
+        counts_observed_at=(
+            str(block["counts_observed_at"]) if block.get("counts_observed_at") else None
+        ),
+    )
 
 
 def decision_from_metrics(metrics: Mapping[str, Any] | None) -> CompletenessDecision | None:
-    """Parse a durable ``metrics_json.completeness`` block, if present."""
+    """Parse a durable ``metrics_json.completeness`` block, if present.
+
+    The recorded state is honoured only when the four counts are proven; an
+    unproven payload is downgraded to BLOCKED/COMPLETENESS_COUNTS_UNPROVEN (see
+    the compatibility-path note above) and can never decode as COMPLETE.
+    """
     if not isinstance(metrics, Mapping):
         return None
     block = metrics.get("completeness")
@@ -913,12 +1047,16 @@ def decision_from_metrics(metrics: Mapping[str, Any] | None) -> CompletenessDeci
         STATE_COMPLETE_LEGACY_UNVERIFIED,
     }:
         return None
+    try:
+        counts = normalize_counts(block.get("counts"))
+    except CountsUnprovenError as exc:
+        return _unproven_durable_decision(block, exc)
     return CompletenessDecision(
         state=state,
         reason_code=(
             str(block.get("reason_code")) if block.get("reason_code") is not None else None
         ),
-        counts=normalize_counts(block.get("counts") if isinstance(block.get("counts"), Mapping) else {}),
+        counts=counts,
         thresholds=CompletenessThresholds.from_mapping(
             block.get("thresholds") if isinstance(block.get("thresholds"), Mapping) else None
         ).as_dict(),
@@ -948,7 +1086,13 @@ def decision_from_metrics(metrics: Mapping[str, Any] | None) -> CompletenessDeci
 
 
 def legacy_decision() -> CompletenessDecision:
-    """Decision for a historical FINALIZED batch without completeness evidence."""
+    """Decision for a historical FINALIZED batch without completeness evidence.
+
+    The zero counts here are display placeholders for a batch that never had
+    completeness evidence (``basis="legacy_metrics"``, blocker says the counts
+    are not proven); the state is ``COMPLETE_LEGACY_UNVERIFIED`` and is never
+    counted as COMPLETE.
+    """
     return CompletenessDecision(
         state=STATE_COMPLETE_LEGACY_UNVERIFIED,
         reason_code=REASON_LEGACY_UNVERIFIED,
@@ -969,7 +1113,9 @@ def assess_already_finalized(metrics: Mapping[str, Any] | None) -> CompletenessD
     """Durable-state reuse for the ALREADY_FINALIZED / recovering paths.
 
     NEVER recomputes counts from live state; the durable publication is the only
-    authority (spec §4.5/I-7).  Missing completeness evidence is legacy.
+    authority (spec §4.5/I-7).  A block whose counts are unproven is downgraded
+    to BLOCKED/``COMPLETENESS_COUNTS_UNPROVEN`` (never COMPLETE); a batch with no
+    completeness block at all stays ``COMPLETE_LEGACY_UNVERIFIED``.
     """
     decision = decision_from_metrics(metrics)
     if decision is None:
@@ -999,12 +1145,20 @@ def validate_durable_completeness(metrics: Mapping[str, Any]) -> None:
     """Store-level anti-bypass invariant (see daily_audit_store).
 
     A durable COMPLETE block may never carry a non-zero count; a CWX block must
-    carry a complete exception digest; all four counts must be present ints.
-    Raises ``ValueError`` when the invariants are violated.
+    carry a complete exception digest; a completeness block must prove all four
+    counts as non-negative integers (an unproven block is rejected here: this
+    runs on the publication/write path, where fabrication is never acceptable).
+    Read-only projections never call this; they downgrade via
+    :func:`decision_from_metrics` instead.  Raises ``ValueError`` when the
+    invariants are violated.
     """
     decision = decision_from_metrics(metrics)
     if decision is None:
         return
+    if decision.reason_code == REASON_COMPLETENESS_COUNTS_UNPROVEN:
+        raise ValueError(
+            "durable completeness block does not prove the four frozen counts"
+        )
     if decision.state == STATE_COMPLETE:
         if any(int(value) != 0 for value in decision.counts.values()):
             raise ValueError("COMPLETE requires zero completeness counters")
