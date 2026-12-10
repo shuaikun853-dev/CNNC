@@ -188,13 +188,16 @@ def _duplicate_identity_count(rows) -> int:
 # engine-level mini run
 # ----------------------------------------------------------------------
 def _engine_config(profile: LatencyProfile):
+    from app.services.same_product_match_policy import MAX_CONCURRENCY
     from .lab import _tick_config
 
     class _ClockProxy:
         pass
 
     clock = VirtualClock(wall_base=_now())
-    policy = build_binary_policy(max_concurrency=profile.model_concurrency)
+    policy = build_binary_policy(
+        max_concurrency=min(profile.model_concurrency, MAX_CONCURRENCY)
+    )
     config = _tick_config(clock, policy, profile)
     return clock, config
 
@@ -756,7 +759,7 @@ def scenario_process_interrupt() -> ScenarioResult:
     shape = generate(20)
     harness = BoundaryHarness(shape, clock, metrics, profile=LatencyProfile(remote_round_trip_seconds=120.0))
     deps = harness.dependencies()
-    policy = build_binary_policy(max_concurrency=256)
+    policy = build_binary_policy()
     from .lab import _tick_config
 
     config = replace(_tick_config(clock, policy, harness.profile), runtime_budget_seconds=720.0)

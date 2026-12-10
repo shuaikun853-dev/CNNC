@@ -62,24 +62,39 @@ def _profiles() -> dict[str, object]:
 
     return {
         "conservative": LatencyProfile(
-            label="conservative (2026-12-04 measured upper bounds)",
+            label="conservative C=12 (2026-12-04 measured upper bounds, aggregate projection)",
+            snapshot_seconds=6.0,
+            detail_seconds=5.22,
+            submit_seconds=11.35,
+            harvest_per_job_seconds=2.14,
+            model_seconds=4.965,
+            model_concurrency=12,
+            remote_round_trip_seconds=900.0,
+        ),
+        "optimistic": LatencyProfile(
+            label="optimistic C=12 (unverified lower bounds, aggregate projection)",
+            snapshot_seconds=3.0,
+            detail_seconds=1.5,
+            submit_seconds=3.0,
+            harvest_per_job_seconds=1.0,
+            model_seconds=4.965,
+            model_concurrency=12,
+            remote_round_trip_seconds=600.0,
+        ),
+        # Historical / theoretical only.  The 2026-12-04 production tick did
+        # briefly run at 256 in-flight calls before the hard ceiling was
+        # enforced; this profile answers "what would the arithmetic have been"
+        # and must never be used as the candidate configuration or a verdict.
+        "c256-sensitivity": LatencyProfile(
+            label="C=256 historical sensitivity (UNVERIFIED, not a candidate configuration)",
             snapshot_seconds=6.0,
             detail_seconds=5.22,
             submit_seconds=11.35,
             harvest_per_job_seconds=2.14,
             model_seconds=4.965,
             model_concurrency=256,
+            unverified_sensitivity=True,
             remote_round_trip_seconds=900.0,
-        ),
-        "optimistic": LatencyProfile(
-            label="optimistic (unverified lower bounds)",
-            snapshot_seconds=3.0,
-            detail_seconds=1.5,
-            submit_seconds=3.0,
-            harvest_per_job_seconds=1.0,
-            model_seconds=4.965,
-            model_concurrency=256,
-            remote_round_trip_seconds=600.0,
         ),
     }
 
@@ -89,11 +104,13 @@ def parse_args(argv=None):
     parser.add_argument("--rows", nargs="+", type=int, default=list(DEFAULT_ROWS),
                         help="row counts to measure (default: 1000 6000 10000 12000)")
     parser.add_argument("--out", type=Path, default=None, help="evidence output directory")
-    parser.add_argument("--profile", choices=["conservative", "optimistic"], default="conservative")
+    parser.add_argument("--profile", choices=["conservative", "optimistic", "c256-sensitivity"],
+                        default="conservative")
     parser.add_argument("--no-scenarios", action="store_true", help="skip the 18 fault scenarios")
     parser.add_argument("--keep-temp", action="store_true", help="keep temporary SQLite databases")
-    parser.add_argument("--day-cap-seconds", type=float, default=3.0 * 3600.0,
-                        help="simulated day wall cap for full completion (default 3h)")
+    parser.add_argument("--day-cap-seconds", type=float, default=9.0 * 3600.0,
+                        help="simulated day wall cap for full completion (default 9h; "
+                             "C=12 10K/12K need ~3-3.6h)")
     parser.add_argument("--sequential", action="store_true",
                         help="run the row sizes in one process (default: one parallel process per size)")
     parser.add_argument("--_single", type=int, default=None, help=argparse.SUPPRESS)
@@ -152,11 +169,21 @@ def run(argv=None) -> int:
             for item in scenario_results:
                 tee.write(f"[{item['status']}] {item['id']}: {item['detail'][:180]}\n")
 
-        verdict_info = _verdict(capacity_results, scenario_results, args.profile)
+        verdict_info = _verdict(
+            capacity_results,
+            scenario_results,
+            args.profile,
+            unverified_sensitivity=bool(getattr(profile, "unverified_sensitivity", False)),
+        )
         payload = {
             "kind": "cnnc_offline_capacity_lab",
             "generated_at": datetime.now().isoformat(timespec="seconds"),
             "profile": args.profile,
+            "configuration_class": (
+                "unverified_sensitivity"
+                if getattr(profile, "unverified_sensitivity", False)
+                else "candidate"
+            ),
             "latency_profile": profile.__dict__,
             "rows_requested": args.rows,
             "capacity": capacity_results,
@@ -268,7 +295,8 @@ def _run_single(args) -> int:
     return 0
 
 
-def _verdict(capacity_results, scenario_results, profile_name: str) -> dict:
+def _verdict(capacity_results, scenario_results, profile_name: str,
+             *, unverified_sensitivity: bool = False) -> dict:
     reasons: list[str] = []
     by_rows = {int(item.get("rows", 0)): item for item in capacity_results}
     ten_k = by_rows.get(10000)
@@ -294,9 +322,17 @@ def _verdict(capacity_results, scenario_results, profile_name: str) -> dict:
         "real provider latency/QPS/429 distribution was never measured against an authorized "
         "isolated provider; offline latency profiles are planning inputs, not measurements"
     )
-    verdict = "NOT_READY" if reasons else "READY"
+    if unverified_sensitivity:
+        reasons.append(
+            "C=256 is a historical/theoretical sensitivity only: the product hard ceiling is 12, "
+            "the provider quota is NOT_VERIFIED, and this run is not a candidate configuration"
+        )
+        verdict = "NOT_VERIFIED_SENSITIVITY"
+    else:
+        verdict = "NOT_READY" if reasons else "READY"
     return {
         "verdict": verdict,
+        "candidate_configuration": not unverified_sensitivity,
         "reasons": reasons,
         "profile": profile_name,
         "scenario_pass": sum(1 for item in scenario_results if item.get("status") == "PASS"),
@@ -325,6 +361,19 @@ def _write_markdown(out: Path, payload: dict) -> None:
     add("")
     add(f"- generated: {payload['generated_at']}")
     add(f"- profile: **{payload['profile']}** (`{payload['latency_profile'].get('label')}`)")
+    add(f"- configuration class: **{payload.get('configuration_class', 'candidate')}**")
+    model_config = next(
+        (item.get("capacity_model") for item in payload["capacity"] if item.get("capacity_model")),
+        None,
+    )
+    if model_config:
+        add(
+            "- model timing: **aggregate throughput projection**, "
+            f"throughput C={model_config['throughput_concurrency']}, "
+            f"policy max_concurrency={model_config['policy_max_concurrency']}, "
+            f"engine workers={model_config['effective_engine_workers']} "
+            f"(real parallel measurement: {model_config['is_real_parallel_measurement']})"
+        )
     add(f"- total real runtime: {payload['total_real_seconds']} s")
     add(f"- verdict: **CNNC_10K_CAPACITY_VERDICT={payload['verdict']['verdict']}**")
     add("")

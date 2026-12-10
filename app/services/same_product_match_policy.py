@@ -176,6 +176,49 @@ class SameProductPolicy:
     degraded: bool = False
     degraded_reason: str = ""
 
+    def __post_init__(self) -> None:
+        """Enforce the frozen bounds on *every* construction path.
+
+        The config loader already validates the JSON file, but a caller could
+        previously instantiate (or ``dataclasses.replace``) this policy with
+        ``max_concurrency=256`` and hand it straight to the engine, bypassing
+        the loader.  The capacity lab did exactly that.  Keeping the invariant
+        on the dataclass makes the hard ceiling independent of the caller.
+        """
+        if isinstance(self.max_concurrency, bool) or not isinstance(self.max_concurrency, int):
+            raise SameProductPolicyError("max_concurrency must be an integer")
+        if not 1 <= self.max_concurrency <= MAX_CONCURRENCY:
+            raise SameProductPolicyError(
+                f"max_concurrency must be within 1..{MAX_CONCURRENCY} "
+                f"(got {self.max_concurrency}); the code hard ceiling is not configurable"
+            )
+        if (
+            isinstance(self.request_timeout_seconds, bool)
+            or not isinstance(self.request_timeout_seconds, (int, float))
+            or not 0 < float(self.request_timeout_seconds) <= MAX_REQUEST_TIMEOUT_SECONDS
+        ):
+            raise SameProductPolicyError(
+                f"request_timeout_seconds must be within 0..{MAX_REQUEST_TIMEOUT_SECONDS}"
+            )
+        if self.batch_size != BINARY_BATCH_SIZE:
+            raise SameProductPolicyError(
+                f"batch_size must be {BINARY_BATCH_SIZE} (one candidate per request)"
+            )
+        if (
+            isinstance(self.max_attempts, bool)
+            or not isinstance(self.max_attempts, int)
+            or not 1 <= self.max_attempts <= MAX_ATTEMPTS
+        ):
+            raise SameProductPolicyError(f"max_attempts must be within 1..{MAX_ATTEMPTS}")
+        if (
+            isinstance(self.max_elapsed_seconds, bool)
+            or not isinstance(self.max_elapsed_seconds, (int, float))
+            or not 0 < float(self.max_elapsed_seconds) <= MAX_ELAPSED_SECONDS
+        ):
+            raise SameProductPolicyError(
+                f"max_elapsed_seconds must be within 0..{MAX_ELAPSED_SECONDS}"
+            )
+
     # -- identity ---------------------------------------------------------
     @property
     def is_binary(self) -> bool:

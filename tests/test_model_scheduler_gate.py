@@ -182,18 +182,44 @@ def test_env_concurrency_above_hard_ceiling_fails_loud(tmp_path, monkeypatch):
 
 
 def test_config_for_policy_cannot_exceed_hard_ceiling():
-    from app.services.same_product_match_policy import BINARY_POLICY_VERSION, SameProductPolicy
+    from app.services.same_product_match_policy import (
+        BINARY_POLICY_VERSION,
+        MAX_CONCURRENCY,
+        SameProductPolicy,
+        SameProductPolicyError,
+    )
+
+    # Direct construction is now the same fail-closed boundary as the loader:
+    # a 256-concurrency policy cannot even exist, so it cannot reach the engine.
+    with pytest.raises(SameProductPolicyError):
+        SameProductPolicy(
+            policy_version=BINARY_POLICY_VERSION,
+            selected=True,
+            max_concurrency=256,
+            model_name="offline-model",
+        )
 
     policy = SameProductPolicy(
         policy_version=BINARY_POLICY_VERSION,
         selected=True,
-        max_concurrency=256,
+        max_concurrency=MAX_CONCURRENCY,
         model_name="offline-model",
     )
     effective = _config_for_policy(
-        TickConfig(business_date=BUSINESS_DATE, model_max_concurrency=12), policy
+        TickConfig(business_date=BUSINESS_DATE, model_max_concurrency=MAX_CONCURRENCY),
+        policy,
     )
-    assert effective.model_max_concurrency <= 12
+    assert effective.model_max_concurrency <= MAX_CONCURRENCY
+    # The lab-only worker cap is a lower bound, never a way to raise it.
+    capped = _config_for_policy(
+        TickConfig(
+            business_date=BUSINESS_DATE,
+            model_max_concurrency=MAX_CONCURRENCY,
+            model_worker_limit=1,
+        ),
+        policy,
+    )
+    assert capped.model_max_concurrency == 1
 
 
 def test_invalid_model_config_fails_before_run_dir_or_batch_state(tmp_path, monkeypatch, capsys):

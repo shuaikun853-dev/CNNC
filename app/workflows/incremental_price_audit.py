@@ -140,6 +140,13 @@ class TickConfig:
     # serial behaviour; production composes its benchmarked value through
     # TITLE_MATCH_MODEL_MAX_CONCURRENCY.
     model_max_concurrency: int = 1
+    # Optional execution cap for the model worker fan-out, independent of the
+    # policy's throughput bound.  ``None`` (production) lets the policy choose
+    # up to the hard ceiling.  The offline capacity lab sets this to 1 because
+    # its virtual clock books the *aggregate* C=12 throughput projection
+    # (each call charges L/C) rather than running 12 real concurrent requests;
+    # leaving the engine at 12 workers there would count the concurrency twice.
+    model_worker_limit: int | None = None
     # Model-only request ceiling.  Kept separate from external_timeout_seconds
     # so raising it for the attributes binary policy can never widen the
     # Detail / Zhaoshang waits.  ``0`` follows the external timeout, which is
@@ -197,6 +204,14 @@ class TickConfig:
             raise ValueError("model batch size must be positive")
         if self.model_max_concurrency <= 0:
             raise ValueError("model max concurrency must be positive")
+        if self.model_worker_limit is not None:
+            if isinstance(self.model_worker_limit, bool) or not isinstance(self.model_worker_limit, int):
+                raise ValueError("model worker limit must be an integer or None")
+            if not 1 <= self.model_worker_limit <= HARD_MODEL_MAX_CONCURRENCY:
+                raise ValueError(
+                    "model worker limit must be within "
+                    f"1..{HARD_MODEL_MAX_CONCURRENCY}"
+                )
         if self.detail_max_elapsed_seconds <= 0 or self.model_max_elapsed_seconds <= 0:
             raise ValueError("stage elapsed limits must be positive")
         if (
@@ -1210,6 +1225,18 @@ def _config_for_policy(config: "TickConfig", policy: SameProductPolicy) -> "Tick
             return config
         return replace(config, matching_policy=LEGACY_POLICY)
     bound = policy if policy.model_name else policy.with_model(config.model_name)
+    # WP2: the policy may only pick a value at or below the code hard
+    # ceiling.  A policy object cannot raise the runtime bound; the loader
+    # (and the policy dataclass itself) already reject values above it.
+    # ``model_worker_limit`` is a separate execution cap used by the offline
+    # lab when its virtual clock already books aggregate throughput.
+    effective_concurrency = min(
+        int(bound.max_concurrency), HARD_MODEL_MAX_CONCURRENCY
+    )
+    if config.model_worker_limit is not None:
+        effective_concurrency = min(
+            effective_concurrency, int(config.model_worker_limit)
+        )
     return replace(
         config,
         matching_policy=bound,
@@ -1217,12 +1244,7 @@ def _config_for_policy(config: "TickConfig", policy: SameProductPolicy) -> "Tick
         model_prompt_version=BINARY_PROMPT_VERSION,
         model_schema_version=BINARY_SCHEMA_VERSION,
         model_batch_size=bound.batch_size,
-        # WP2: the policy may only pick a value at or below the code hard
-        # ceiling.  A policy object cannot raise the runtime bound; the loader
-        # already rejects file values above the ceiling at startup.
-        model_max_concurrency=min(
-            int(bound.max_concurrency), HARD_MODEL_MAX_CONCURRENCY
-        ),
+        model_max_concurrency=effective_concurrency,
         model_max_attempts=bound.max_attempts,
         model_max_elapsed_seconds=bound.max_elapsed_seconds,
         model_timeout_seconds=bound.request_timeout_seconds,
@@ -3190,6 +3212,7 @@ def run_incremental_tick(
                 },
                 "model_effective_config": {
                     "effective_concurrency": int(config.model_max_concurrency),
+                    "worker_limit": config.model_worker_limit,
                     "hard_ceiling": int(HARD_MODEL_MAX_CONCURRENCY),
                     "batch_size": int(config.model_batch_size),
                     "request_timeout_seconds": float(config.effective_model_timeout_seconds),

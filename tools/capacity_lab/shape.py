@@ -8,8 +8,12 @@ The generator reproduces the 2026-12-04 production distribution measured in
   types), tuned to **889 B/row** average;
 * **14.70 SaaS rows per distinct documentId** (one DETAIL request per document);
 * **34 exact duplicate rows** (legal ``duplicate_ordinal > 0`` in production);
-* **18 malls** with the production top-5 mix (lxwl / nbdeli / comix / zjmi /
-  xhgj) plus thirteen long-tail malls;
+* **16 malls** exactly as measured in the 2026-12-04 frozen snapshot (38),
+  including the late `qstbg/tima/xfs/guangbo/zkh/ehsy` sources.  The earlier
+  generator invented 18 malls from the design document and used wrong
+  `mall_source_id` values; that made the crawler task count incomparable with
+  production.  `source_id`/`shop_name` are carried per mall so the scheduler
+  can group by the production ``(mall_key, mall_source_id, mall_name)`` key.
 * customer documents at **9.74 SaaS rows per customer document**.
 
 No network, no production reads. Everything is deterministic from a seed.
@@ -26,45 +30,44 @@ ROWS_PER_CUSTOMER_DOCUMENT = 9.74
 TARGET_ROW_BYTES = 889
 PRODUCTION_DUPLICATE_ROWS = 34
 
-# 18 malls. Weights approximate the 2026-12-04 crawl distribution; the top five
-# carry ~78% of rows. ``url_template`` receives ``{sku}`` and ``{doc}``.
+# 16 malls measured in the 2026-12-04 frozen snapshot 38 (crawl-required rows
+# with an extLink, grouped by the production 3-key).  ``weight`` is the measured
+# row count; total = 6,671 rows = 74 tasks at 100 URLs/job.  Using this
+# distribution instead of the design-document guess is what makes the
+# submit/harvest cost comparable with production.
 MALLS: tuple[dict[str, Any], ...] = (
-    {"mall_key": "lxwl", "source_id": "34", "vendor_name": "领先未来", "shop_name": "领先未来商城",
-     "url": "https://www.66123123.com//Goods/GoodsDetail?id={sku}", "weight": 22},
-    {"mall_key": "nbdeli", "source_id": "21", "vendor_name": "得力商城", "shop_name": "得力商城",
-     "url": "https://b2b.nbdeli.com/item/{sku}", "weight": 18},
-    {"mall_key": "comix", "source_id": "12", "vendor_name": "齐心商城", "shop_name": "齐心集团",
-     "url": "https://www.comix.com.cn/goods/{sku}", "weight": 16},
-    {"mall_key": "zjmi", "source_id": "8", "vendor_name": "震坤行", "shop_name": "震坤行工业超市",
-     "url": "https://www.zkh.com/item/{sku}.html", "weight": 12},
-    {"mall_key": "xhgj", "source_id": "5", "vendor_name": "咸亨国际", "shop_name": "咸亨国际商城",
-     "url": "https://www.xhgj.com/goods/{sku}", "weight": 10},
-    {"mall_key": "jd", "source_id": "3", "vendor_name": "京东", "shop_name": "京东商城",
-     "url": "https://item.jd.com/{sku}.html", "weight": 4},
-    {"mall_key": "haoxiny", "source_id": "41", "vendor_name": "好信优采", "shop_name": "好信优采",
-     "url": "https://www.haoxiny.com/item/{sku}", "weight": 3},
-    {"mall_key": "ofs", "source_id": "44", "vendor_name": "office", "shop_name": "欧菲斯",
-     "url": "https://www.ofs.com/item/{sku}", "weight": 3},
-    {"mall_key": "colipu", "source_id": "15", "vendor_name": "科力普", "shop_name": "晨光科力普",
-     "url": "https://www.colipu.com/item/{sku}", "weight": 2},
-    {"mall_key": "mymro", "source_id": "20", "vendor_name": "固安捷", "shop_name": "固安捷",
-     "url": "https://www.mymro.cn/item/{sku}", "weight": 2},
-    {"mall_key": "jslink", "source_id": "22", "vendor_name": "得力集实采", "shop_name": "得力集实采",
-     "url": "https://www.jslink.com/item/{sku}", "weight": 2},
-    {"mall_key": "lxwlmall", "source_id": "24", "vendor_name": "领先未来新商城", "shop_name": "领先未来新商城",
-     "url": "https://www.lxwlmall.com/goods/{sku}", "weight": 1},
-    {"mall_key": "zdet", "source_id": "51", "vendor_name": "大江", "shop_name": "大江商城",
-     "url": "https://b.zdet.net/item/{sku}", "weight": 1},
-    {"mall_key": "smzdm", "source_id": "52", "vendor_name": "什么值得买", "shop_name": "什么值得买",
-     "url": "https://www.smzdm.com/p/{sku}", "weight": 1},
-    {"mall_key": "staples", "source_id": "53", "vendor_name": "史泰博", "shop_name": "史泰博",
-     "url": "https://www.staples.cn/item/{sku}", "weight": 1},
-    {"mall_key": "yxmall", "source_id": "54", "vendor_name": "优信商城", "shop_name": "优信商城",
-     "url": "https://www.yxmall.com/item/{sku}", "weight": 1},
-    {"mall_key": "gome", "source_id": "55", "vendor_name": "国美", "shop_name": "国美在线",
-     "url": "https://www.gome.com.cn/item/{sku}", "weight": 1},
-    {"mall_key": "suning", "source_id": "56", "vendor_name": "苏宁", "shop_name": "苏宁易购",
-     "url": "https://www.suning.com/item/{sku}", "weight": 1},
+    {"mall_key": "lxwl", "source_id": "34", "vendor_name": "领先未来", "shop_name": "领先未来",
+     "url": "https://www.66123123.com//Goods/GoodsDetail?id={sku}", "weight": 887},
+    {"mall_key": "nbdeli", "source_id": "19", "vendor_name": "得力商城", "shop_name": "得力商城",
+     "url": "https://b2b.nbdeli.com/item/{sku}", "weight": 886},
+    {"mall_key": "comix", "source_id": "29", "vendor_name": "齐心商城", "shop_name": "齐心商城",
+     "url": "https://www.comix.com.cn/goods/{sku}", "weight": 848},
+    {"mall_key": "zjmi", "source_id": "40", "vendor_name": "浙江物产", "shop_name": "浙江物产",
+     "url": "https://www.zkh.com/item/{sku}.html", "weight": 829},
+    {"mall_key": "xhgj", "source_id": "31", "vendor_name": "咸亨国际", "shop_name": "咸亨国际",
+     "url": "https://www.xhgj.com/goods/{sku}", "weight": 626},
+    {"mall_key": "lxwlmall", "source_id": "83", "vendor_name": "领先未来新商城", "shop_name": "领先未来新商城",
+     "url": "https://www.lxwlmall.com/goods/{sku}", "weight": 464},
+    {"mall_key": "qstbg", "source_id": "42", "vendor_name": "企事通", "shop_name": "企事通",
+     "url": "https://www.qstbg.invalid/item/{sku}", "weight": 382},
+    {"mall_key": "tima", "source_id": "39", "vendor_name": "浙江宏伟", "shop_name": "浙江宏伟",
+     "url": "https://www.tima.invalid/item/{sku}", "weight": 350},
+    {"mall_key": "xfs", "source_id": "20", "vendor_name": "鑫方盛商城", "shop_name": "鑫方盛商城",
+     "url": "https://www.xfs.invalid/item/{sku}", "weight": 340},
+    {"mall_key": "guangbo", "source_id": "45", "vendor_name": "广博", "shop_name": "广博",
+     "url": "https://www.guangbo.invalid/item/{sku}", "weight": 332},
+    {"mall_key": "zkh", "source_id": "18", "vendor_name": "震坤行商城", "shop_name": "震坤行商城",
+     "url": "https://www.zkh.invalid/item/{sku}", "weight": 294},
+    {"mall_key": "colipu", "source_id": "6", "vendor_name": "科力普商城", "shop_name": "科力普商城",
+     "url": "https://www.colipu.com/item/{sku}", "weight": 154},
+    {"mall_key": "haoxiny", "source_id": "35", "vendor_name": "云中鹤", "shop_name": "云中鹤",
+     "url": "https://www.haoxiny.com/item/{sku}", "weight": 136},
+    {"mall_key": "ehsy", "source_id": "7", "vendor_name": "西域商城", "shop_name": "西域商城",
+     "url": "https://www.ehsy.invalid/item/{sku}", "weight": 92},
+    {"mall_key": "mymro", "source_id": "9", "vendor_name": "固安捷商城", "shop_name": "固安捷商城",
+     "url": "https://www.mymro.cn/item/{sku}", "weight": 44},
+    {"mall_key": "ofs", "source_id": "1", "vendor_name": "欧菲斯办公用品", "shop_name": "欧菲斯办公用品",
+     "url": "https://www.ofs.com/item/{sku}", "weight": 7},
 )
 
 # (category id, name) pairs from the production family mix; document-stable.
@@ -76,15 +79,33 @@ CATEGORIES: tuple[tuple[str, str], ...] = (
 )
 
 
-def _weighted_mall(index: int) -> dict[str, Any]:
+def _build_mall_deck() -> tuple[int, ...]:
+    """Smooth weighted round-robin deck of ``sum(weights)`` mall indices.
+
+    A simple ``(index * 37) % total`` stride can miss small malls entirely in
+    a 1,000-row run (e.g. ``ofs`` has 7 of 6,671 rows), which would make the
+    generated task count look smaller than production for reasons that have
+    nothing to do with the workload.  The smooth WRR deck preserves the exact
+    measured proportions and guarantees every mall appears early enough to be
+    represented at 1,000+ rows.
+    """
     total = sum(int(m["weight"]) for m in MALLS)
-    slot = (index * 37) % total
-    running = 0
-    for mall in MALLS:
-        running += int(mall["weight"])
-        if slot < running:
-            return mall
-    return MALLS[0]
+    current = [0] * len(MALLS)
+    deck: list[int] = []
+    for _ in range(total):
+        for index, mall in enumerate(MALLS):
+            current[index] += int(mall["weight"])
+        chosen = max(range(len(MALLS)), key=lambda index: current[index])
+        current[chosen] -= total
+        deck.append(chosen)
+    return tuple(deck)
+
+
+_MALL_DECK = _build_mall_deck()
+
+
+def _weighted_mall(index: int) -> dict[str, Any]:
+    return MALLS[_MALL_DECK[index % len(_MALL_DECK)]]
 
 
 def _document_sizes(rows: int, documents: int) -> list[int]:
@@ -181,15 +202,18 @@ def _row_bytes(row: dict[str, Any]) -> int:
 
 
 def _pad_row(row: dict[str, Any]) -> None:
-    """Pad ``shopName`` with ASCII bytes so the average row is 889 B (measured).
+    """Pad ``vendorName`` with ASCII bytes so the average row is 889 B (measured).
 
-    ``shopName`` is display-only (never part of any fingerprint or identity),
-    so padding cannot change the engine's business decisions.
+    ``shopName`` is *not* safe to pad: production groups crawler tasks by
+    ``(mall_key, mall_source_id, mall_name)`` and ``mall_name`` is the
+    ``shopName`` value, so per-row padding would create one task per row.
+    ``vendorName`` is display-only and not part of the crawl identity or the
+    model prompt.
     """
     size = _row_bytes(row)
     pad = TARGET_ROW_BYTES - size
     if pad > 0:
-        row["shopName"] = str(row["shopName"]) + "x" * pad
+        row["vendorName"] = str(row["vendorName"]) + "x" * pad
 
 
 @dataclass

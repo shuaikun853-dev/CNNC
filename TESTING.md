@@ -80,12 +80,13 @@ python -m pytest tests\test_prewarm_dashboard_projection.py tests\test_prewarm_m
 python -m py_compile scripts\audit_saas_excel_file.py scripts\export_current_monitor_status.py scripts\process_monitor_no_push_zhaoshang.py scripts\reject_saas_audit_excel.py scripts\approve_saas_audit_excel.py scripts\push_saas_commodity_price.py scripts\auth_manager.py scripts\curl_utils.py
 ```
 只有修改外部招商局项目时才编译其脚本；不要为了查看帮助而创建真实任务。
-### 10,000 条容量实验室（离线，仅新增文件，不碰生产）
+### 10,000 条容量实验室（离线，不碰生产；本轮含策略边界/引擎 worker cap 加性改动）
 ```powershell
-python tools\capacity_lab\run_capacity.py --rows 1000 6000 10000 12000 --out E:\_zcode_tmp\cap-run
-python tools\capacity_lab\run_capacity.py --scenarios --out E:\_zcode_tmp\cap-scenarios
+python tools\capacity_lab\run_capacity.py --rows 1000 6000 10000 12000 --profile conservative --out E:\_zcode_tmp\cap-run
+python tools\capacity_lab\run_capacity.py --profile c256-sensitivity --rows 10000 --no-scenarios --out E:\_zcode_tmp\cap-c256
+python -m pytest tests\capacity -q
 ```
-六个外部边界（SaaS 快照/客户快照/DETAIL/建任务/远端回收/模型）+ 18 项故障注入；模拟模型只证明逻辑，不证明真实 Provider 吞吐。结果与判定见 `docs\runbooks\CAPACITY_10K.md`；`CNNC_10K_CAPACITY_VERDICT` 只能由实测/离线证据决定，禁止伪造 READY。
+正式候选配置固定 C=12（模型硬上限），模型耗时按 `N*L/12` 的聚合吞吐投影记账，执行 worker=1，不是真实并行测量；C=256 只能作为未验证历史敏感性，不得作为候选判定。六个外部边界（SaaS 快照/客户快照/DETAIL/建任务/远端回收/模型）+ 18 项故障注入；模拟模型只证明逻辑，不证明真实 Provider 吞吐。结果与判定见 `docs\runbooks\CAPACITY_10K.md`；`CNNC_10K_CAPACITY_VERDICT` 只能由实测/离线证据决定，禁止伪造 READY。
 ### 备份验证器
 ```powershell
 python -m pytest tests\test_backup_verifier.py -q

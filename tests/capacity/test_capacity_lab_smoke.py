@@ -30,7 +30,7 @@ def test_shape_generator_matches_production_distribution():
     assert stats["rows_per_joined_document"] == pytest.approx(14.7, abs=0.5)
     assert stats["duplicate_rows"] == 34
     assert stats["max_rows_in_one_document"] == 122
-    assert len(stats["malls"]) == 18
+    assert len(stats["malls"]) == 16
     top5 = set(list(stats["mall_counts"])[:5])
     assert {"lxwl", "nbdeli", "comix", "zjmi", "xhgj"} <= set(stats["malls"])
     assert len(shape.customer_documents) >= stats["documents_joined"]

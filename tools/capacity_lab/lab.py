@@ -45,7 +45,12 @@ from pathlib import Path
 from typing import Any
 
 from app.services.daily_audit_store import DailyAuditStore, ProcessLock
-from app.workflows.incremental_price_audit import TickConfig, run_incremental_tick
+from app.services.same_product_match_policy import MAX_CONCURRENCY as HARD_MODEL_MAX_CONCURRENCY
+from app.workflows.incremental_price_audit import (
+    TickConfig,
+    _config_for_policy,
+    run_incremental_tick,
+)
 
 from .clock import VirtualClock
 from .doubles import BoundaryHarness, FaultPlan, LatencyProfile, build_binary_policy
@@ -286,7 +291,15 @@ class CapacityRun:
         db_path = temp_root / "state.sqlite3"
         lock_path = temp_root / "incremental_price_audit.lock"
 
-        policy = build_binary_policy(max_concurrency=profile.model_concurrency) if self.binary else None
+        policy = (
+            build_binary_policy(
+                max_concurrency=min(
+                    int(profile.model_concurrency), HARD_MODEL_MAX_CONCURRENCY
+                )
+            )
+            if self.binary
+            else None
+        )
         if policy is None and self.binary:
             self.binary = False  # product shape drifted; legacy fallback is recorded
         harness = BoundaryHarness(
@@ -297,6 +310,10 @@ class CapacityRun:
         )
         deps = harness.dependencies()
         config = _tick_config(clock, policy, profile)
+        # Read the *effective* engine configuration through the same resolver the
+        # production tick uses, instead of re-deriving the minimum here.  This is
+        # the value the engine will actually run with (policy bound + worker cap).
+        effective_config = _config_for_policy(config, policy) if policy is not None else config
         store = CountingStore(db_path, metrics=metrics)
 
         result: dict[str, Any] = {
@@ -305,6 +322,27 @@ class CapacityRun:
             "business_date": BUSINESS_DATE,
             "binary_policy": self.binary,
             "latency_profile": profile.__dict__,
+            "capacity_model": {
+                "throughput_concurrency": int(profile.model_concurrency),
+                "policy_max_concurrency": (
+                    int(policy.max_concurrency) if policy is not None else None
+                ),
+                "engine_worker_limit": (
+                    int(effective_config.model_worker_limit)
+                    if effective_config.model_worker_limit is not None
+                    else None
+                ),
+                "effective_engine_workers": int(effective_config.model_max_concurrency),
+                "timing_mode": profile.model_timing_mode,
+                "configuration_class": (
+                    "unverified_sensitivity"
+                    if profile.unverified_sensitivity
+                    else "candidate"
+                ),
+                "hard_ceiling": int(HARD_MODEL_MAX_CONCURRENCY),
+                "formula": "N calls * model_seconds / throughput_concurrency",
+                "is_real_parallel_measurement": False,
+            },
             "shape": shape.stats,
             "envelope_seconds": self.envelope_seconds,
             "day_cap_seconds": self.day_cap_seconds,
@@ -674,13 +712,15 @@ def _tick_config(clock: VirtualClock, policy, profile: LatencyProfile) -> TickCo
         model_max_elapsed_seconds=300.0,
         model_batch_size=1 if policy is not None else 10,
         # The capacity plan models provider concurrency in the *latency
-        # accounting* (each callback charges L / profile.model_concurrency of
-        # virtual time, so N calls cost ceil(N/C)*L), not by fanning the engine
-        # out over threads. The engine's serial model path is the stable
-        # documented one; the parallel path is covered by the repo tests and by
-        # R6's production evidence. This keeps the lab deterministic and inside
-        # the runtime budget while preserving the capacity arithmetic.
+        # accounting*: each callback charges L / profile.model_concurrency of
+        # virtual time, so N calls cost N*L/C.  This is an aggregate throughput
+        # projection, not a real parallel-execution measurement.  Therefore the
+        # engine must run exactly one model worker (``model_worker_limit=1``);
+        # leaving 12 real workers in place would advance the same virtual clock
+        # concurrently and count the C=12 concurrency twice.  The policy still
+        # carries the production C=12 bound and is recorded in the result.
         model_max_concurrency=1,
+        model_worker_limit=1,
         model_timeout_seconds=180.0,
         external_timeout_seconds=60.0,
         snapshot_discovery_timeout_seconds=180.0,

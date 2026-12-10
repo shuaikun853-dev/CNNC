@@ -44,8 +44,12 @@ except Exception:  # pragma: no cover - import-shape fallback
 
 try:
     from app.services.same_product_match_policy import SameProductPolicy
+    from app.services.same_product_match_policy import (
+        MAX_CONCURRENCY as HARD_MODEL_MAX_CONCURRENCY,
+    )
 except Exception:  # pragma: no cover - import-shape fallback
     SameProductPolicy = None  # type: ignore
+    HARD_MODEL_MAX_CONCURRENCY = 12
 
 BINARY_POLICY_VERSION = "attributes_binary_v1"
 SAAS_HEADERS: tuple[str, ...] = (
@@ -116,29 +120,33 @@ def crawl_price_result(mall_key: str) -> dict:
 
 def build_binary_policy(
     *,
-    max_concurrency: int = 256,
+    max_concurrency: int = 12,
     batch_size: int = 1,
     request_timeout_seconds: float = 180.0,
 ) -> object | None:
-    """Return the pinned binary policy, or None when the product shape changed."""
+    """Return the pinned binary policy at or below the production hard ceiling.
+
+    The old implementation swallowed every constructor error and defaulted to
+    256, which let the lab run a policy the product loader would reject.  The
+    hard ceiling now lives on ``SameProductPolicy`` itself, so this helper
+    deliberately lets ``SameProductPolicyError`` propagate: a lab configuration
+    above the ceiling must fail before any measurement starts.
+    """
     if SameProductPolicy is None:
         return None
-    try:
-        return SameProductPolicy(
-            policy_version=BINARY_POLICY_VERSION,
-            enabled=True,
-            selected=True,
-            effective_business_date="2026-11-24",
-            request_timeout_seconds=float(request_timeout_seconds),
-            max_concurrency=int(max_concurrency),
-            batch_size=int(batch_size),
-            max_attempts=3,
-            max_elapsed_seconds=300.0,
-            model_name="injected-title-match",
-            config_sha256="offline-capacity-lab",
-        )
-    except Exception:  # pragma: no cover - policy constructor drift
-        return None
+    return SameProductPolicy(
+        policy_version=BINARY_POLICY_VERSION,
+        enabled=True,
+        selected=True,
+        effective_business_date="2026-11-24",
+        request_timeout_seconds=float(request_timeout_seconds),
+        max_concurrency=int(max_concurrency),
+        batch_size=int(batch_size),
+        max_attempts=3,
+        max_elapsed_seconds=300.0,
+        model_name="injected-title-match",
+        config_sha256="offline-capacity-lab",
+    )
 
 
 @dataclass
@@ -148,17 +156,51 @@ class LatencyProfile:
     Defaults are the conservative measured upper bounds from
     ``R6_capacity.md`` §2/§3 (2026-12-04 production evidence). They are
     *offline plan inputs*, not live provider measurements.
+
+    Model timing is an **aggregate throughput projection**: the engine runs one
+    worker, and every call charges ``model_seconds / model_concurrency`` of
+    virtual time, so N calls cost ``N * L / C``.  This is exactly the throughput
+    of C concurrent calls under the configured latency, but it is not a real
+    parallel-execution measurement and must never be labelled as one.  Keeping
+    ``model_concurrency`` at the product hard ceiling (12) is mandatory for the
+    candidate configuration; C=256 is only available with
+    ``unverified_sensitivity=True`` and is excluded from the candidate verdict.
     """
 
-    label: str = "measured-upper-bound"
+    label: str = "measured-upper-bound (C=12 aggregate throughput projection)"
     snapshot_seconds: float = 6.0
     detail_seconds: float = 5.22  # 4.72 s inferred latency + 0.5 s fixed interval
     submit_seconds: float = 11.35  # 47 submits / 533 s tick upper bound
     harvest_per_job_seconds: float = 2.14  # 15 jobs / 32.05 s harvest-only tick
     model_seconds: float = 4.965  # 4 x 573.475 s / 462 calls (R6 §3.3)
-    model_concurrency: int = 256
+    model_concurrency: int = 12
+    model_timing_mode: str = "aggregate_throughput_projection"
+    unverified_sensitivity: bool = False
     remote_round_trip_seconds: float = 900.0  # fastest observed remote batch <=15 min
     scheduler_slot_seconds: float = 180.0  # 3-minute trigger grid
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.model_concurrency, bool)
+            or not isinstance(self.model_concurrency, int)
+            or self.model_concurrency < 1
+        ):
+            raise ValueError("model_concurrency must be a positive integer")
+        if self.model_timing_mode != "aggregate_throughput_projection":
+            raise ValueError(
+                "only the aggregate throughput projection is implemented; "
+                "a real parallel-worker simulation would have to charge full "
+                "latency L per request and schedule wall clock separately"
+            )
+        if (
+            self.model_concurrency > HARD_MODEL_MAX_CONCURRENCY
+            and not self.unverified_sensitivity
+        ):
+            raise ValueError(
+                f"model_concurrency={self.model_concurrency} exceeds the product "
+                f"hard ceiling {HARD_MODEL_MAX_CONCURRENCY}; mark it as an "
+                "unverified sensitivity to use it, and never as the candidate profile"
+            )
 
 
 @dataclass
@@ -236,7 +278,7 @@ class BoundaryHarness:
         self.plan_calls = 0
         self.submit_attempts: list[str] = []
         self.submitted_task_names: list[str] = []
-        self.submitted_crawl_identities: set[tuple[str, str, str, str, str]] = set()
+        self.submitted_crawl_identities: set[tuple[str, str, str, str, str, str]] = set()
         self.submit_times: dict[str, float] = {}
         self.identity_by_task: dict[str, str] = {}
         self.duplicate_task_attempts = 0
@@ -338,9 +380,13 @@ class BoundaryHarness:
     # 4. crawler task creation
     # ------------------------------------------------------------------
     @staticmethod
-    def _member_identity(member: CrawlMember) -> tuple[str, str, str, str, str]:
+    def _member_identity(member: CrawlMember) -> tuple[str, str, str, str, str, str]:
+        # Production CrawlRequest.identity includes mall_source_id; omit it and
+        # two source identities sharing the same URL/SKU would be deduplicated
+        # against each other.
         return (
             str(member.mall_key),
+            str((member.row or {}).get("__crawl_mall_source_id") or ""),
             str(member.source_id),
             str(member.sku_id),
             str(member.exact_url).strip(),
@@ -349,19 +395,26 @@ class BoundaryHarness:
 
     def plan_crawl(self, items, timeout: float):
         self.plan_calls += 1
-        grouped: dict[str, list[dict]] = {}
+        # Production groups by (mall_key, mall_source_id, mall_name) before
+        # slicing at 100 URLs (app/services/batch_zhaoshang_adapter.py).  The
+        # old lab grouped by mall_key only, which merged distinct source
+        # identities and under-counted jobs whenever one mall had more than one
+        # source/name.  Keep the exact production key here.
+        grouped: dict[tuple[str, str, str], list[dict]] = {}
         for item in items:
             row = item.get("row") or {}
             mall = str(row.get("__crawl_mall_key") or "")
+            source_id = str(row.get("__crawl_mall_source_id") or "")
+            mall_name = str(row.get("shopName") or "")
             url = str(row.get("extLink") or "").strip()
             if not mall or not url:
                 continue
-            grouped.setdefault(mall, []).append(item)
+            grouped.setdefault((mall, source_id, mall_name), []).append(item)
         plans: list[CrawlPlan] = []
-        for mall in sorted(grouped):
+        for mall, mall_source_id, mall_name in sorted(grouped):
             members_all: list[CrawlMember] = []
-            seen: set[tuple[str, str, str, str, str]] = set()
-            for item in grouped[mall]:
+            seen: set[tuple[str, str, str, str, str, str]] = set()
+            for item in grouped[(mall, mall_source_id, mall_name)]:
                 row = item.get("row") or {}
                 member = CrawlMember(
                     mall_key=mall,
@@ -385,6 +438,8 @@ class BoundaryHarness:
                     continue
                 payload = {
                     "mall": mall,
+                    "mall_source_id": mall_source_id,
+                    "mall_name": mall_name,
                     "contract_version": "offline-capacity-lab-v1",
                     "slice_start": chunk_start,
                     "members": [list(self._member_identity(m)) for m in members],
@@ -413,15 +468,28 @@ class BoundaryHarness:
         self.clock.advance(self.profile.submit_seconds)
         self.submit_attempts.append(str(job.get("task_name") or ""))
         task_name = str(job.get("task_name") or "")
+        payload = job.get("payload_json")
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except json.JSONDecodeError:
+                payload = {}
+        source_by_member: dict[tuple[str, str, str, str, str], str] = {}
+        for member in (payload or {}).get("members") or []:
+            if isinstance(member, (list, tuple)) and len(member) >= 6:
+                source_by_member[
+                    (str(member[0]), str(member[2]), str(member[3]), str(member[4]).strip(), str(member[5]))
+                ] = str(member[1])
         for crawl in crawls:
+            key = (
+                str(crawl.get("mall_key") or ""),
+                str(crawl.get("source_id") or ""),
+                str(crawl.get("sku_id") or ""),
+                str(crawl.get("exact_url") or "").strip(),
+                str(crawl.get("backend_version") or ""),
+            )
             self.submitted_crawl_identities.add(
-                (
-                    str(crawl.get("mall_key") or ""),
-                    str(crawl.get("source_id") or ""),
-                    str(crawl.get("sku_id") or ""),
-                    str(crawl.get("exact_url") or "").strip(),
-                    str(crawl.get("backend_version") or ""),
-                )
+                (key[0], source_by_member.get(key, ""), *key[1:])
             )
         with self._lock:
             self.post_attempts[task_name] = self.post_attempts.get(task_name, 0) + 1
