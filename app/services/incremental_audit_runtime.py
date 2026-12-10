@@ -24,6 +24,7 @@ from threading import Lock
 from typing import Any, Callable, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
+from app.services.cnnc_auth_outage import auth_outage_type_name_from_error_text
 from app.services.cnnc_saas_snapshot_adapter import (
     MAX_CUSTOMER_PAGE_SIZE,
     MAX_SAAS_PAGE_SIZE,
@@ -1195,13 +1196,10 @@ def _is_auth_outage_error_text(error: object) -> bool:
     Issue #55 F2: a global credential outage is a *manual re-authentication*
     condition, never a generic technical blocker.  The durable error text is
     written by ``_safe_error`` as ``<TypeName>: <diagnostic>``; the provider-side
-    alias ``CnncAuthError`` is classified the same way (same rule as the
-    closeout's ``_closeout_failure_class``).
+    alias ``CnncAuthError`` is classified the same way.  Single source of truth:
+    :mod:`app.services.cnnc_auth_outage`.
     """
-    text = str(error or "").strip()
-    type_name = text.split("(", 1)[0].strip()
-    auth_key = type_name.split(":", 1)[0].strip()
-    return auth_key in {"CnncAuthUnavailable", "CnncAuthError"}
+    return auth_outage_type_name_from_error_text(error) is not None
 
 
 def _batch_result_metadata(
@@ -3423,7 +3421,14 @@ def batch_zhaoshang_bridge(
                     raise TimeoutError("batch harvest deadline is exhausted")
                 return max(0.001, available)
 
-            results[int(job["id"])] = harvest_job(job, serial_remaining_timeout)
+            evidence = harvest_job(job, serial_remaining_timeout)
+            # Mirror the fan-out contract: an empty evidence mapping means "this
+            # job has no publishable evidence" and must not be stored as a
+            # concrete result (a stored {} would be read as state=RUNNING by the
+            # orchestrator).  Unreachable with the built-in adapter, but the
+            # serial and concurrent paths must agree.
+            if evidence:
+                results[int(job["id"])] = evidence
 
         if not read_jobs:
             stats["lanes"] = 0
@@ -3453,21 +3458,26 @@ def batch_zhaoshang_bridge(
                     return
                 evidence = harvest_job(job, shared_remaining_timeout)
                 with merge_lock:
+                    if closed:
+                        # The pass already published its results/stats and the
+                        # bounded join returned: this late lane must not mutate
+                        # observability counters after they are final.
+                        return
                     read_started += 1
                     if isinstance(evidence, Mapping) and evidence.get(
                         "retryable_error"
                     ):
                         error_count += 1
                     if evidence:
-                        if not closed:
-                            results[job_id] = evidence
+                        results[job_id] = evidence
                     else:
                         no_evidence_ids.add(job_id)
             except Exception as exc:  # last-resort isolation: one lane can never kill the pass
                 with merge_lock:
+                    if closed:
+                        return
                     error_count += 1
-                    if not closed:
-                        results[job_id] = retryable_evidence(job, exc)
+                    results[job_id] = retryable_evidence(job, exc)
             finally:
                 with merge_lock:
                     in_flight -= 1

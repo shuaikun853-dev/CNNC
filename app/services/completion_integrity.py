@@ -983,6 +983,42 @@ def should_block_publication(decision: CompletenessDecision) -> bool:
 # state.
 
 
+def _safe_optional_int(value: Any) -> int | None:
+    """Best-effort int coercion for read-only durable evidence; never raises."""
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _safe_nonneg_int(value: Any, default: int = 0) -> int:
+    parsed = _safe_optional_int(value)
+    return default if parsed is None or parsed < 0 else parsed
+
+
+def _safe_thresholds(block: Mapping[str, Any]) -> dict[str, int]:
+    """Decode persisted thresholds; corrupted values fall back to defaults."""
+    raw = block.get("thresholds")
+    try:
+        return CompletenessThresholds.from_mapping(
+            raw if isinstance(raw, Mapping) else None
+        ).as_dict()
+    except (TypeError, ValueError):
+        return CompletenessThresholds().as_dict()
+
+
+def _safe_mapping(value: Any) -> dict[str, Any]:
+    return dict(value) if isinstance(value, Mapping) else {}
+
+
+def _safe_skip_manifest(value: Any) -> tuple[Mapping[str, Any], ...]:
+    if not isinstance(value, (list, tuple)):
+        return ()
+    return tuple(dict(item) for item in value if isinstance(item, Mapping))
+
+
 def _unproven_durable_decision(
     block: Mapping[str, Any], error: CountsUnprovenError
 ) -> CompletenessDecision:
@@ -992,9 +1028,7 @@ def _unproven_durable_decision(
         state=STATE_BLOCKED,
         reason_code=REASON_COMPLETENESS_COUNTS_UNPROVEN,
         counts={},
-        thresholds=CompletenessThresholds.from_mapping(
-            block.get("thresholds") if isinstance(block.get("thresholds"), Mapping) else None
-        ).as_dict(),
+        thresholds=_safe_thresholds(block),
         blocker_text=(
             f"durable completeness block recorded state={recorded_state or 'unknown'} "
             f"but its counts are unproven: {error}"
@@ -1003,22 +1037,20 @@ def _unproven_durable_decision(
             "treat this publication as unverified; re-finalize from a frozen "
             "snapshot with proven counts if a COMPLETE record is required"
         ),
-        input_scope=dict(block.get("input_scope") or {}),
-        business_skips=tuple(
-            dict(item) for item in (block.get("business_skips") or []) if isinstance(item, Mapping)
+        input_scope=_safe_mapping(block.get("input_scope")),
+        business_skips=_safe_skip_manifest(block.get("business_skips")),
+        unrecorded_business_skips=_safe_nonneg_int(
+            block.get("unrecorded_business_skip_rows")
         ),
-        unrecorded_business_skips=int(block.get("unrecorded_business_skip_rows", 0) or 0),
         # Unproven evidence is a contract violation, not a tolerable operational
         # gap: it blocks even if the decision is read while mode=observe.
         enforced=True,
         mode=str(block.get("mode") or MODE_ENFORCE),
-        schema_version=int(block.get("schema_version", SCHEMA_VERSION) or SCHEMA_VERSION),
-        basis=str(block.get("basis") or "frozen_publication"),
-        counts_snapshot_id=(
-            int(block["counts_snapshot_id"])
-            if block.get("counts_snapshot_id") is not None
-            else None
+        schema_version=(
+            _safe_optional_int(block.get("schema_version")) or SCHEMA_VERSION
         ),
+        basis=str(block.get("basis") or "frozen_publication"),
+        counts_snapshot_id=_safe_optional_int(block.get("counts_snapshot_id")),
         counts_observed_at=(
             str(block["counts_observed_at"]) if block.get("counts_observed_at") else None
         ),
@@ -1057,28 +1089,26 @@ def decision_from_metrics(metrics: Mapping[str, Any] | None) -> CompletenessDeci
             str(block.get("reason_code")) if block.get("reason_code") is not None else None
         ),
         counts=counts,
-        thresholds=CompletenessThresholds.from_mapping(
-            block.get("thresholds") if isinstance(block.get("thresholds"), Mapping) else None
-        ).as_dict(),
+        thresholds=_safe_thresholds(block),
         blocker_text=str(block.get("blocker") or ""),
         next_action=str(block.get("next_action") or ""),
         exception_digest=(
-            dict(block["exception"]) if isinstance(block.get("exception"), Mapping) else None
-        ),
-        input_scope=dict(block.get("input_scope") or {}),
-        business_skips=tuple(
-            dict(item) for item in (block.get("business_skips") or []) if isinstance(item, Mapping)
-        ),
-        unrecorded_business_skips=int(block.get("unrecorded_business_skip_rows", 0) or 0),
-        enforced=bool(block.get("enforced", True)),
-        mode=str(block.get("mode") or MODE_ENFORCE),
-        schema_version=int(block.get("schema_version", SCHEMA_VERSION) or SCHEMA_VERSION),
-        basis=str(block.get("basis") or "frozen_publication"),
-        counts_snapshot_id=(
-            int(block["counts_snapshot_id"])
-            if block.get("counts_snapshot_id") is not None
+            _safe_mapping(block.get("exception"))
+            if isinstance(block.get("exception"), Mapping)
             else None
         ),
+        input_scope=_safe_mapping(block.get("input_scope")),
+        business_skips=_safe_skip_manifest(block.get("business_skips")),
+        unrecorded_business_skips=_safe_nonneg_int(
+            block.get("unrecorded_business_skip_rows")
+        ),
+        enforced=bool(block.get("enforced", True)),
+        mode=str(block.get("mode") or MODE_ENFORCE),
+        schema_version=(
+            _safe_optional_int(block.get("schema_version")) or SCHEMA_VERSION
+        ),
+        basis=str(block.get("basis") or "frozen_publication"),
+        counts_snapshot_id=_safe_optional_int(block.get("counts_snapshot_id")),
         counts_observed_at=(
             str(block["counts_observed_at"]) if block.get("counts_observed_at") else None
         ),

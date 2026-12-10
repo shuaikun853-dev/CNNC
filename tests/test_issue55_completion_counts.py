@@ -286,3 +286,53 @@ def test_legal_decisions_still_serialize_proven_counts():
     )
     validate_durable_completeness(fragment)
     assert fragment["completeness"]["counts"] == ZERO_COUNTS
+
+# ---------------------------------------------------------------------------
+# Corrupted durable blocks: the read-only compatibility path must never crash
+# ---------------------------------------------------------------------------
+
+
+def test_durable_unproven_block_with_corrupt_siblings_never_raises():
+    """Read-only status/dashboard projections must survive corrupted blocks.
+
+    ``_unproven_durable_decision`` promises the unproven-count path never raises,
+    but its sibling-field coercions (thresholds / unrecorded rows / snapshot id /
+    schema version) used to raise ``ValueError``/``TypeError`` on corrupt durable
+    data — crashing a read-only projection instead of failing closed.
+    """
+    corrupt_blocks = [
+        {
+            "state": STATE_COMPLETE,
+            "counts": {"remote_incomplete": 0},
+            "thresholds": {"max_remote_incomplete": "N/A"},
+            "unrecorded_business_skip_rows": "N/A",
+            "counts_snapshot_id": "abc",
+            "schema_version": "not-an-int",
+            "business_skips": "not-a-list",
+        },
+        {
+            "state": STATE_COMPLETE,
+            "counts": None,
+            "thresholds": "not-a-mapping",
+            "unrecorded_business_skip_rows": None,
+            "counts_snapshot_id": object(),
+            "schema_version": None,
+            "business_skips": [object()],
+        },
+        {
+            "state": STATE_BLOCKED,
+            "counts": [],
+            "thresholds": {"max_missing_price_rows": -1},
+            "unrecorded_business_skip_rows": -2,
+            "counts_snapshot_id": 3.5,
+            "schema_version": 0,
+            "business_skips": ({"reason_code": "X"},),
+        },
+    ]
+    for block in corrupt_blocks:
+        decision = decision_from_metrics({"completeness": block})
+        assert decision is not None
+        assert decision.state == STATE_BLOCKED
+        assert decision.reason_code == UNPROVEN_REASON
+        # No fabricated COMPLETE and no exception leaking into the projection.
+        assert decision.publishes is False

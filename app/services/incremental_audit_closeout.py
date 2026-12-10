@@ -26,6 +26,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from app.services.cnnc_auth_outage import auth_outage_type_name_from_error_text
 from app.services.daily_audit_store import DailyAuditStore, FrozenSnapshotConflict, ProcessLock
 from app.services.incremental_audit_materializer import (
     ArtifactConflictError,
@@ -88,8 +89,8 @@ _PERMANENT_CLOSEOUT_FAILURE_NAMES = frozenset(
 # instead of (a) burning the whole budget retrying or (b) being permanently
 # failed after the generic "unknown" bounded stop.  The durable checkpoint is
 # untouched, so the next scheduled closeout resumes after the operator restores
-# credentials.  ``CnncAuthError`` is the provider-side alias.
-_AUTH_CLOSEOUT_FAILURE_NAMES = frozenset({"CnncAuthUnavailable", "CnncAuthError"})
+# credentials.  ``CnncAuthError`` is the provider-side alias; both names and the
+# persisted-text parsing live once in ``app.services.cnnc_auth_outage``.
 _FAILED_PASS_BACKOFF_CAP_SECONDS = 300.0
 
 
@@ -109,12 +110,7 @@ def _closeout_failure_class(summary: TickSummary) -> str:
     # _safe_error may append "(attempts=...,last_cause=...)" context; the
     # leading type name is the stable classification key.
     type_name = error.split("(", 1)[0].strip()
-    auth_key = re.split(r"[:(]", type_name, maxsplit=1)[0].strip()
-    if (
-        error in _AUTH_CLOSEOUT_FAILURE_NAMES
-        or type_name in _AUTH_CLOSEOUT_FAILURE_NAMES
-        or auth_key in _AUTH_CLOSEOUT_FAILURE_NAMES
-    ):
+    if auth_outage_type_name_from_error_text(error):
         return "auth"
     if error in _RETRYABLE_CLOSEOUT_FAILURE_NAMES or type_name in _RETRYABLE_CLOSEOUT_FAILURE_NAMES:
         return "retryable"

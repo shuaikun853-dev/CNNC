@@ -179,6 +179,58 @@ def test_repeated_auth_outage_ticks_retry_one_row_without_duplicate_identity(tmp
     assert works[0]["state"] == "RETRYABLE_FAILED"
 
 
+def test_provider_cnnc_auth_error_is_also_propagated_as_tick_outage(tmp_path):
+    """The provider-side alias is the same credential outage (audit finding).
+
+    ``_detail_worker``'s refresh/verify path can raise ``CnncAuthError``
+    directly (only the first token fetch is wrapped into
+    ``CnncAuthUnavailable``).  That is still a tick-level outage: it must stop
+    the DETAIL sweep, refund the attempt and reach the upper state machine, not
+    be recorded as an ordinary retryable row.
+    """
+    from scripts.cnnc_auth_core import CnncAuthError, CnncAuthStatus
+
+    rows = [_row("doc-1", "sku-1"), _row("doc-2", "sku-2"), _row("doc-3", "sku-3")]
+    calls: list[str] = []
+
+    def detail(row, _timeout):
+        calls.append(str(row["vCommodityId"]))
+        raise CnncAuthError(CnncAuthStatus.SSO_LOGIN_REQUIRED, "登录态已失效，请重新登录")
+
+    store = DailyAuditStore(tmp_path / "state.sqlite3")
+    lock = ProcessLock(tmp_path / "tick.lock")
+    summary = run_incremental_tick(store, lock, _config(), _deps(rows, detail))
+
+    assert len(calls) == 1  # no row-by-row futile retries
+    assert summary.outcome == "FAILED"
+    assert summary.error is not None and summary.error.startswith("CnncAuthError")
+    works = _detail_work(store)
+    assert len(works) == 1
+    assert works[0]["state"] == "RETRYABLE_FAILED"
+    assert works[0]["attempts"] == 0  # refunded: auth is not this row's failure
+    # Upper state machine broadcasts the provider alias as a manual re-auth wait.
+    state, detail_text, _artifact, _next = _batch_result_metadata(
+        RuntimeResult(summary), command="tick"
+    )
+    assert state == "WAITING_USER"
+    assert "CnncAuthError" in detail_text
+
+
+def test_auth_outage_classifier_accepts_runtime_and_provider_types():
+    from scripts.cnnc_auth_core import CnncAuthError, CnncAuthStatus
+    from app.services.incremental_audit_runtime import CnncAuthUnavailable
+    from app.workflows.incremental_price_audit import _is_auth_outage_failure
+
+    assert _is_auth_outage_failure(CnncAuthUnavailable("dead token")) is True
+    assert (
+        _is_auth_outage_failure(
+            CnncAuthError(CnncAuthStatus.SSO_LOGIN_REQUIRED, "dead session")
+        )
+        is True
+    )
+    assert _is_auth_outage_failure(TimeoutError("not auth")) is False
+
+
 def test_non_auth_detail_failures_keep_row_by_row_retry_behaviour(tmp_path):
     rows = [_row("doc-1", "sku-1"), _row("doc-2", "sku-2"), _row("doc-3", "sku-3")]
     calls: list[str] = []

@@ -22,6 +22,7 @@ from typing import Any, Callable, Mapping, Sequence
 from urllib import error
 
 from app.services import customer_price_semantics
+from app.services.cnnc_auth_outage import is_auth_outage_exception
 from app.services.customer_price_semantics import DetailBusinessRetryRequired
 from app.services.customer_match_attributes import (
     attribute_evidence_is_verified,
@@ -1232,10 +1233,14 @@ def _is_retryable_detail_failure(exc: BaseException) -> bool:
 
 
 def _is_auth_outage_failure(exc: BaseException) -> bool:
-    """``True`` for a tick-level CNNC auth outage (not a per-row data failure)."""
-    from app.services.incremental_audit_runtime import CnncAuthUnavailable
+    """``True`` for a tick-level CNNC auth outage (not a per-row data failure).
 
-    return isinstance(exc, CnncAuthUnavailable)
+    Both the runtime wrapper ``CnncAuthUnavailable`` and the provider-side alias
+    ``CnncAuthError`` (raised directly by DETAIL's refresh/verify path) are the
+    same credential condition; the single classification lives in
+    ``app.services.cnnc_auth_outage`` so workflow/closeout/status cannot drift.
+    """
+    return is_auth_outage_exception(exc)
 
 
 def _model_retry_backoff_seconds(attempts: int) -> float:
