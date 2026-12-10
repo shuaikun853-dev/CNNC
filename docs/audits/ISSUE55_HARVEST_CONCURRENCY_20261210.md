@@ -160,6 +160,7 @@ RED 原始输出保存在本机暂存 `E:\_zcode_tmp\issue55-harvest\red.txt`（
 | `pytest tests/test_incremental_audit_runtime.py tests/test_incremental_audit_operations.py tests/test_issue55_model_concurrency.py tests/test_auth_outage_attempts.py -q` | **204 passed** |
 | `pytest tests/test_harvest_only.py tests/test_harvest_result_recovery.py tests/test_incremental_tick_harvest_conflict.py tests/test_partial_exact_harvest.py tests/test_zhaoshang_identity_persistence.py tests/test_zhaoshang_resume_modes.py tests/test_zhaoshang_task_phases.py tests/test_zhaoshang_progress_probe.py tests/test_manual_zhaoshang_batch.py tests/test_batch_zhaoshang_adapter.py tests/test_batch_sql_result_adapter.py tests/test_zhaoshang_env_concurrency.py -q` | **303 passed, 1 xfailed** |
 | `pytest tests/test_closeout_before_1830.py tests/test_incremental_price_audit.py tests/test_incremental_audit_recovery.py tests/test_incremental_price_audit_finalize.py tests/test_customer_prewarm_batch_reuse.py tests/test_customer_prewarm_cross_day_reconcile.py -q` | **310 passed** |
+| `pytest tests/test_incremental_local_fallback.py tests/test_remote_running_recovery.py tests/test_crawl_model_decoupling.py tests/test_incremental_audit_resilience.py tests/test_closeout_daily_guard.py tests/test_closeout_transient_recovery.py tests/test_remote_stall_classification.py -q`（`TickDependencies`/deadline 其他消费者回归） | **355 passed** |
 | 最终合并复跑（新模块 + 上表前两组 + harvest 相关 10 文件） | **373 passed in 271.34s** |
 
 测试覆盖（与任务 10 项要求一一对应）：
