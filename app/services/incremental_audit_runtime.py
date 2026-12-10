@@ -1189,6 +1189,21 @@ def _completeness_status_text(completeness: Mapping[str, Any] | None) -> str:
     return "none"
 
 
+def _is_auth_outage_error_text(error: object) -> bool:
+    """True when a persisted tick error names a CNNC auth outage.
+
+    Issue #55 F2: a global credential outage is a *manual re-authentication*
+    condition, never a generic technical blocker.  The durable error text is
+    written by ``_safe_error`` as ``<TypeName>: <diagnostic>``; the provider-side
+    alias ``CnncAuthError`` is classified the same way (same rule as the
+    closeout's ``_closeout_failure_class``).
+    """
+    text = str(error or "").strip()
+    type_name = text.split("(", 1)[0].strip()
+    auth_key = type_name.split(":", 1)[0].strip()
+    return auth_key in {"CnncAuthUnavailable", "CnncAuthError"}
+
+
 def _batch_result_metadata(
     result: RuntimeResult,
     *,
@@ -1248,7 +1263,18 @@ def _batch_result_metadata(
     if outcome == "MANUAL_REVIEW_REQUIRED":
         return "WAITING_USER", result.tick.error or outcome, "none", "review durable manual items, then rerun the finite command"
     if outcome in {"FAILED", "DISCOVERY_INCOMPLETE", "INCOMPLETE"}:
-        return "BLOCKED", result.tick.error or outcome, "none", "resolve blocker and rerun the finite command"
+        error = str(result.tick.error or "")
+        if _is_auth_outage_error_text(error):
+            # A dead/revoked CNNC credential can never be fixed by rerunning the
+            # same finite command; present it as a manual re-authentication wait
+            # (the scheduled closeout already stops in WAITING_USER the same way).
+            return (
+                "WAITING_USER",
+                error or "CNNC authentication is unavailable",
+                "none",
+                "restore CNNC credentials (manual login / token refresh), then rerun the finite command",
+            )
+        return "BLOCKED", error or outcome, "none", "resolve blocker and rerun the finite command"
     if command in {"finalize", "drain-only"} and outcome in {
         "FINALIZE_NOT_READY",
         "FINALIZE_SNAPSHOT_NOT_READY",

@@ -1136,6 +1136,17 @@ def _stage(
             max_elapsed_seconds=max_elapsed_seconds,
             refund_attempt=auth_outage,
         )
+        if auth_outage:
+            # Issue #55 F2: the outage is a *tick-level* condition, not this
+            # row's failure.  Stop the DETAIL phase here (no further futile
+            # per-row requests) and propagate the original diagnostic so
+            # ``run_incremental_tick`` reports FAILED with
+            # ``CnncAuthUnavailable``; the scheduled closeout classifies it as
+            # ``auth`` and stops in WAITING_USER instead of retrying every row
+            # and publishing an unverifiable result.  The durable row is already
+            # persisted as RETRYABLE_FAILED with its attempt refunded above, so
+            # the next tick after a manual re-authentication resumes it.
+            raise
         return False
     elapsed = budget.monotonic() - started
     if stage == "MODEL" and elapsed > timeout + MODEL_DEADLINE_TOLERANCE_SECONDS:
@@ -3270,6 +3281,13 @@ def run_incremental_tick(
         final_run = store.get_run(config.business_date)
         return TickSummary(outcome, tuple(trace), counters, backlog, final_run["frozen_snapshot_id"] if final_run else None)
     except Exception as exc:
+        if type(exc).__name__ in {"CnncAuthUnavailable", "CnncAuthError"}:
+            # Issue #55 F2: a tick-level CNNC auth outage is now visible in the
+            # durable metrics even though the pass ends FAILED; status/closeout
+            # classify the persisted error as a manual re-authentication wait.
+            counters["detail_auth_unavailable"] = (
+                counters.get("detail_auth_unavailable", 0) + 1
+            )
         if token is not None:
             # WP2: a failed tick must still persist its model diagnostics
             # (rate-limited/abandoned/late counters), otherwise the failure is
