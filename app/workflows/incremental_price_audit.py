@@ -17,6 +17,7 @@ import threading
 import time
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 from urllib import error
 
@@ -40,6 +41,16 @@ from app.services.daily_audit_store import (
     LeaseUnavailable,
     ProcessLock,
     RemoteIntentConflict,
+)
+from app.services.model_execution_gate import (
+    HARD_MODEL_MAX_CONCURRENCY,
+    DuplicateModelBatch,
+    ModelBudgetExhausted,
+    ModelRateLimitedError,
+    ModelScope,
+    ModelSlotTimeout,
+    get_gate,
+    model_scope,
 )
 from app.services.incremental_local_fallback import (
     MAX_CHILD_TIMEOUT_SECONDS,
@@ -65,13 +76,26 @@ from app.services.title_match_model_adapter import (
 #: Slack above a granted model timeout before a returned result counts as late.
 MODEL_DEADLINE_TOLERANCE_SECONDS = 1.0
 
+#: Hard model-phase budget reservation.  Every tick that has MODEL-eligible
+#: work (binary batch or legacy single path) holds this much of the usable
+#: window for the model phase: submission/Detail may not consume it, and a
+#: single model request may never be granted the reserved tail (WP2).
+MODEL_PHASE_RESERVE_SECONDS = 120.0
+#: Minimum usable model window when a non-punctual pre-model callback ate the
+#: reservation anyway (never starve the model phase completely).
+MODEL_PHASE_MIN_GRANT_SECONDS = 30.0
+#: Grace kept between the model phase deadline and the tick's own deadline for
+#: settlement/checkpoint writes.
+MODEL_PHASE_JOIN_GRACE_SECONDS = 5.0
+
 
 class ModelSettleDeadlineExceeded(RuntimeError):
-    """A model worker was still running at the shared settlement deadline.
+    """A model worker was still running at its per-task/global settlement deadline.
 
-    Deliberately non-retryable: the request may already have reached the
-    provider, so the row becomes a durable *technical* terminal failure that
-    needs a human, never a fresh automatic attempt and never ``NOT_SAME``.
+    The request may already have reached the provider, so a late/abandoned
+    result is never accepted as SUCCESS.  It is classified as a *retryable*
+    technical failure (the provider answered, only our deadline was missed) and
+    becomes terminal only after the durable attempts/elapsed budget is spent.
     """
 
 
@@ -303,8 +327,17 @@ class TickBudget:
     def can_start_heavy(self) -> bool:
         return self.remaining() > self.reserve_seconds
 
-    def callback_timeout(self, configured_timeout: float, stage_remaining: float | None = None) -> float:
-        values = [configured_timeout, self.remaining()]
+    def callback_timeout(
+        self,
+        configured_timeout: float,
+        stage_remaining: float | None = None,
+        *,
+        reserve_seconds: float = 0.0,
+    ) -> float:
+        # Model calls pass the tick's heavy-work reserve: a single request may
+        # never consume the tail that later recovery/publication phases need.
+        usable_remaining = max(0.0, self.remaining() - max(0.0, reserve_seconds))
+        values = [configured_timeout, usable_remaining]
         if stage_remaining is not None:
             values.append(stage_remaining)
         return max(0.0, min(values))
@@ -340,6 +373,13 @@ def _empty_counters() -> dict[str, int]:
         "crawl_submitted": 0, "crawl_harvested": 0, "submit_unknown": 0, "crawl_running": 0,
         "harvest_batches": 0, "harvest_swept": 0, "submit_paused": 0, "submit_not_attempted": 0,
         "detail_business_requeued": 0,
+        # WP3 crawl-result recovery: an uncovered linked row is either
+        # backfilled from the exact same-job sibling result or parked in
+        # manual review.  Terminal-job leftovers are reconciled by the bounded
+        # sweep; nothing here can be a silent COMPLETED + NULL.
+        "crawl_backfilled": 0, "crawl_unresolved_manual": 0,
+        "terminal_crawl_reconciled": 0, "terminal_crawl_manual": 0,
+        "terminal_crawl_conflicts": 0,
         "customer_count": 0, "saas_count": 0, "source_count_gap": 0,
     }
 
@@ -358,6 +398,19 @@ def _safe_error(exc: BaseException) -> str:
         # into stage_work.error_text so terminal classification and finalize
         # gates can tell NOT_FOUND apart from transport failures.
         return str(exc)
+    diagnostic = getattr(exc, "diagnostic", None)
+    if callable(diagnostic):
+        # Typed snapshot failures (SnapshotConsistencyDrift/FetchExhausted)
+        # build their own bounded, credential-free diagnostic.  Persisting only
+        # the class name made the 2026-12-04 drift un-auditable; their reasons
+        # are a fixed internal vocabulary (side/page/cause) and never raw
+        # upstream payloads.
+        try:
+            text = diagnostic()
+        except Exception:  # noqa: BLE001 - a broken diagnostic must not mask the tick
+            text = None
+        if isinstance(text, str) and text:
+            return text[:400]
     code = getattr(exc, "code", None)
     if isinstance(code, int):
         return f"{type(exc).__name__}(status={code})"
@@ -398,11 +451,37 @@ def source_stability_seconds(
     )
     if position is None:
         return 0.0
-    identity = (int(snapshot["row_count"]), str(snapshot["ordered_hash"]))
+
+    def _content_hash(observed: Mapping[str, Any]) -> str | None:
+        try:
+            value = observed.get("content_hash")
+        except AttributeError:  # sqlite3.Row-like mapping without .get
+            try:
+                value = observed["content_hash"]
+            except (KeyError, IndexError, TypeError):
+                value = None
+        return None if value is None else str(value)
+
+    # Freeze equality must compare raw content, not only the
+    # fingerprint-normalised membership: a field outside the normalisation (or
+    # a normalisation blind spot) changes content_hash while leaving
+    # ordered_hash equal, and a freeze on that content would be wrong.  Legacy
+    # observations without a content_hash (migrated databases, hand-built
+    # snapshot mappings) keep the historical (row_count, ordered_hash)
+    # identity so old evidence stays readable.
+    use_content_hash = _content_hash(snapshot) is not None
+
+    def _identity(observed: Mapping[str, Any]) -> tuple[Any, ...]:
+        base = (int(observed["row_count"]), str(observed["ordered_hash"]))
+        if not use_content_hash:
+            return base
+        return (*base, str(_content_hash(observed)))
+
+    identity = _identity(snapshot)
     started_at: datetime | None = None
     latest_at: datetime | None = None
     for observed in reversed(observations[: position + 1]):
-        if (int(observed["row_count"]), str(observed["ordered_hash"])) != identity:
+        if _identity(observed) != identity:
             break
         moment = datetime.fromisoformat(str(observed["observed_at"]))
         if latest_at is None:
@@ -548,6 +627,145 @@ def _is_successful_remote_price_check(evidence: Any) -> bool:
     return str(evidence.get("state") or "") in {"RUNNING", "EXPORTED", "COMPLETED"}
 
 
+def _identity_evidence_for_crawl(
+    evidence: Mapping[str, Any], crawl_id: int
+) -> Mapping[str, Any] | None:
+    """Look up one crawl's WP4 identity evidence in a harvest payload.
+
+    The batch SQL bridge emits ``identity_evidence: {crawl_work_id: document}``
+    next to ``crawl_results``.  Accept both int and str keys because the
+    durable id may round-trip through JSON.
+    """
+    mapping = evidence.get("identity_evidence")
+    if not isinstance(mapping, Mapping):
+        return None
+    for key in (crawl_id, str(crawl_id)):
+        value = mapping.get(key)
+        if isinstance(value, Mapping):
+            return value
+    return None
+
+
+def _resolve_uncovered_crawl_rows_after_completed_harvest(
+    store: DailyAuditStore,
+    token: LeaseToken,
+    job_id: int,
+    crawl_results: Any,
+    counters: dict[str, int],
+) -> None:
+    """WP3 fail-closed coverage invariant for one COMPLETED remote job.
+
+    A remote job may only be treated as complete when every linked crawl row
+    has a durable result.  Rows missing from the harvest fan-out are:
+      1. backfilled from the exact same-job sibling success (same mall / sku /
+         exact URL / backend version) — the same evidence the adapter already
+         fans out for legacy requests; or
+      2. parked in ``MANUAL_REQUIRED`` with a durable diagnostic.
+    A row is never left in ``COMPLETED`` with ``result_json IS NULL`` and the
+    following bulk advance can never overwrite the manual marker.
+    """
+    persisted: set[int] = set()
+    if isinstance(crawl_results, Mapping):
+        for raw_crawl_id in crawl_results:
+            try:
+                persisted.add(int(raw_crawl_id))
+            except (TypeError, ValueError):
+                continue
+    for row in store.crawl_work_for_job(int(job_id)):
+        crawl_work_id = int(row["id"])
+        if crawl_work_id in persisted:
+            continue
+        if str(row["state"]) in {"SUCCESS", "NO_RESULT", "TERMINAL_FAILED", "MANUAL_REQUIRED"}:
+            continue
+        try:
+            backfilled = store.complete_crawl_work_from_job_sibling(
+                token, crawl_work_id, remote_job_id=int(job_id)
+            )
+        except RemoteIntentConflict:
+            backfilled = None
+        if backfilled is not None:
+            counters["crawl_backfilled"] = counters.get("crawl_backfilled", 0) + 1
+            continue
+        store.mark_crawl_work_unresolved_manual(
+            token,
+            crawl_work_id,
+            remote_job_id=int(job_id),
+            reason=(
+                "remote job completed without a per-crawl result for this row; "
+                "manual review required"
+            ),
+        )
+        counters["crawl_unresolved_manual"] = counters.get("crawl_unresolved_manual", 0) + 1
+
+
+def _reconcile_terminal_job_crawl_rows(
+    store: DailyAuditStore,
+    token: LeaseToken,
+    counters: dict[str, int],
+    *,
+    limit: int = 100,
+) -> int:
+    """Bounded WP3 recovery sweep for terminal-job leftover crawl rows.
+
+    Covers the crash window between the job-level terminal reconciliation and
+    the bulk crawl advance (and any historical store already carrying it).
+    Exactly one same-job sibling result may resolve a row; everything else is
+    parked in manual review.  Never dispatches a remote call and is idempotent:
+    terminal/manual rows are excluded from the candidate query.
+    """
+    rows = store.list_terminal_job_unresolved_crawl_rows(token, limit=limit)
+    changed = 0
+    for row in rows:
+        crawl_work_id = int(row["id"])
+        job_id = int(row["remote_job_id"])
+        resolved = None
+        if str(row["remote_state"]) == "COMPLETED":
+            try:
+                resolved = store.complete_crawl_work_from_job_sibling(
+                    token, crawl_work_id, remote_job_id=job_id
+                )
+            except RemoteIntentConflict:
+                resolved = None
+        if resolved is not None:
+            counters["terminal_crawl_reconciled"] = (
+                counters.get("terminal_crawl_reconciled", 0) + 1
+            )
+            changed += 1
+            continue
+        try:
+            store.mark_crawl_work_unresolved_manual(
+                token,
+                crawl_work_id,
+                remote_job_id=job_id,
+                reason=(
+                    "terminal remote job left an unresolved crawl row; "
+                    "manual review required"
+                ),
+            )
+        except RemoteIntentConflict:
+            continue
+        counters["terminal_crawl_manual"] = counters.get("terminal_crawl_manual", 0) + 1
+        changed += 1
+    return changed
+
+
+def _reconcile_terminal_job_crawl_rows_or_record(
+    store: DailyAuditStore,
+    token: LeaseToken,
+    counters: dict[str, int],
+    *,
+    limit: int = 100,
+) -> int:
+    """Sweep wrapper: a durable conflict must never abort the whole tick."""
+    try:
+        return _reconcile_terminal_job_crawl_rows(store, token, counters, limit=limit)
+    except RemoteIntentConflict:
+        counters["terminal_crawl_conflicts"] = (
+            counters.get("terminal_crawl_conflicts", 0) + 1
+        )
+        return 0
+
+
 def _harvest_batch(
     store: DailyAuditStore,
     token: LeaseToken,
@@ -671,7 +889,14 @@ def _harvest_batch(
                     store.fail_crawl_work(token, int(raw_crawl_id), str(crawl_result.get("error", "terminal crawler result")), retryable=False)
                 else:
                     try:
-                        store.complete_crawl_work(token, int(raw_crawl_id), crawl_result)
+                        store.complete_crawl_work(
+                            token,
+                            int(raw_crawl_id),
+                            crawl_result,
+                            identity_evidence=_identity_evidence_for_crawl(
+                                evidence, int(raw_crawl_id)
+                            ),
+                        )
                     except RemoteIntentConflict:
                         # 成功采集证据不可变:同一 crawl 行再次收割时,批量 SQL 的
                         # 价格/评论数等易变字段可能已变化。首个权威结果必须保留,
@@ -748,8 +973,15 @@ def _harvest_batch(
                     remote_job_id=job_id,
                     remote_identity=remote_identity,
                     error=error,
+                    identity_evidence=_identity_evidence_for_crawl(evidence, crawl_id),
                 )
         elif state != "PRIORITY_PENDING" and not atomic_crawl_transition:
+            if state == "COMPLETED":
+                # WP3 fail-closed coverage invariant: never bulk-advance a
+                # linked crawl row into COMPLETED with a NULL result.
+                _resolve_uncovered_crawl_rows_after_completed_harvest(
+                    store, token, job_id, crawl_results, counters
+                )
             store.advance_crawl_work_for_job(token, job_id, state)
         retryable_error = (
             str(evidence["retryable_error"])
@@ -825,12 +1057,19 @@ def _stage(
     timeout = budget.callback_timeout(
         external_timeout_seconds,
         max_elapsed_seconds - float(claimed["elapsed_seconds"]),
+        # Model calls must never be granted the heavy-work reserve tail; Detail
+        # keeps its historic semantics (its own claim budget bounds it).
+        reserve_seconds=budget.reserve_seconds if stage == "MODEL" else 0.0,
     )
     store.renew_lease(token, max(1, budget.remaining() + budget.reserve_seconds))
     try:
         result = callback(item["row"], timeout)
     except Exception as exc:
         elapsed = budget.monotonic() - started
+        # A global CNNC auth outage is not this row's failure: refund the claim's
+        # attempt/elapsed consumption so a long outage cannot terminalise a
+        # healthy DETAIL backlog.  The diagnostic is still persisted.
+        auth_outage = stage == "DETAIL" and _is_auth_outage_failure(exc)
         store.fail_stage_work(
             token, int(work["id"]), elapsed_seconds=elapsed, error=_safe_error(exc),
             retryable=(
@@ -838,17 +1077,22 @@ def _stage(
             ),
             max_attempts=max_attempts,
             max_elapsed_seconds=max_elapsed_seconds,
+            refund_attempt=auth_outage,
         )
         return False
     elapsed = budget.monotonic() - started
     if stage == "MODEL" and elapsed > timeout + MODEL_DEADLINE_TOLERANCE_SECONDS:
         # A response that arrives after the granted deadline is a technical
-        # failure, never a SUCCESS (audit fix 3).
+        # failure, never a SUCCESS (audit fix 3).  It is classified *retryable*
+        # (the provider did answer; only our deadline was missed) so a later
+        # tick can recover it idempotently instead of permanently manualizing.
         store.fail_stage_work(
             token, int(work["id"]), elapsed_seconds=elapsed,
-            error="model callback returned after its granted deadline", retryable=False,
+            error="MODEL_LATE_RESPONSE: model callback returned after its granted deadline",
+            retryable=True,
             max_attempts=max_attempts, max_elapsed_seconds=max_elapsed_seconds,
         )
+        counters["model_late_results"] = counters.get("model_late_results", 0) + 1
         return False
     if float(claimed["elapsed_seconds"]) + elapsed > max_elapsed_seconds:
         store.fail_stage_work(
@@ -875,6 +1119,10 @@ def _is_retryable_model_failure(exc: BaseException) -> bool:
         cause = exc.last_cause
     if isinstance(cause, ModelResponseContractError):
         return True
+    # WP2: gate refusals are transient by construction (a slot will free up /
+    # the deadline is the durable budget's own bound), never business failures.
+    if isinstance(cause, (ModelSlotTimeout, ModelBudgetExhausted, ModelRateLimitedError)):
+        return True
     if isinstance(cause, error.HTTPError):
         return cause.code in {408, 429} or 500 <= cause.code <= 599
     if isinstance(cause, error.URLError):
@@ -886,6 +1134,10 @@ def _is_retryable_model_failure(exc: BaseException) -> bool:
 def _is_retryable_detail_failure(exc: BaseException) -> bool:
     """Detail retries follow typed HTTP semantics plus business retries.
 
+    - ``CnncAuthUnavailable`` (and the provider's ``CnncAuthError``): a
+      **tick-level auth outage**, explicitly retryable and auth-paused.  It must
+      never be classified as a deterministic per-row failure: a global 401 must
+      not convert every touched DETAIL row into a terminal failure.
     - ``DetailRequestError``: decided by its HTTP status via
       ``is_retryable_detail_http_status`` (None/408/429/5xx/403/412 retryable;
       other 4xx deterministic and terminal).
@@ -893,12 +1145,15 @@ def _is_retryable_detail_failure(exc: BaseException) -> bool:
       DETAIL_PARSE_FAILED): retryable business failure.
     - ``RuntimeConfigurationError``: deterministic misconfiguration, straight
       to terminal.
-    - Everything else (auth rejection after refresh, TimeoutError, URLError,
-      ...) stays retryable.  No backoff: ticks are paced by the scheduler and
-      ``detail_max_attempts`` bounds the durable replay budget.
+    - Everything else (TimeoutError, URLError, ...) stays retryable.
     """
-    from app.services.incremental_audit_runtime import RuntimeConfigurationError
+    from app.services.incremental_audit_runtime import (
+        CnncAuthUnavailable,
+        RuntimeConfigurationError,
+    )
 
+    if isinstance(exc, CnncAuthUnavailable):
+        return True
     if isinstance(exc, customer_price_semantics.DetailRequestError):
         return bool(exc.retryable)
     if isinstance(exc, DetailBusinessRetryRequired):
@@ -906,6 +1161,13 @@ def _is_retryable_detail_failure(exc: BaseException) -> bool:
     if isinstance(exc, RuntimeConfigurationError):
         return False
     return True
+
+
+def _is_auth_outage_failure(exc: BaseException) -> bool:
+    """``True`` for a tick-level CNNC auth outage (not a per-row data failure)."""
+    from app.services.incremental_audit_runtime import CnncAuthUnavailable
+
+    return isinstance(exc, CnncAuthUnavailable)
 
 
 def _model_retry_backoff_seconds(attempts: int) -> float:
@@ -955,7 +1217,12 @@ def _config_for_policy(config: "TickConfig", policy: SameProductPolicy) -> "Tick
         model_prompt_version=BINARY_PROMPT_VERSION,
         model_schema_version=BINARY_SCHEMA_VERSION,
         model_batch_size=bound.batch_size,
-        model_max_concurrency=bound.max_concurrency,
+        # WP2: the policy may only pick a value at or below the code hard
+        # ceiling.  A policy object cannot raise the runtime bound; the loader
+        # already rejects file values above the ceiling at startup.
+        model_max_concurrency=min(
+            int(bound.max_concurrency), HARD_MODEL_MAX_CONCURRENCY
+        ),
         model_max_attempts=bound.max_attempts,
         model_max_elapsed_seconds=bound.max_elapsed_seconds,
         model_timeout_seconds=bound.request_timeout_seconds,
@@ -1012,12 +1279,19 @@ def _model_markers_are_valid(config: "TickConfig", row: Mapping[str, Any], resul
 
 
 def _is_rate_limited(exc: BaseException) -> bool:
-    """A 429 stops new dispatches in this tick instead of an immediate retry."""
+    """A 429 (or a durable-breaker refusal) stops new dispatch in this tick.
+
+    The durable breaker itself is written by the model execution gate at the
+    HTTP boundary, so it is already in effect for every entry point; this
+    helper only decides whether the current tick stops claiming new batches.
+    """
     cause: BaseException = exc
     if isinstance(cause, ModelCallRetryExhaustedError) and isinstance(
         cause.last_cause, BaseException
     ):
         cause = cause.last_cause
+    if isinstance(cause, ModelRateLimitedError):
+        return True
     return isinstance(cause, error.HTTPError) and cause.code == 429
 
 
@@ -1094,14 +1368,86 @@ def _stage_model_batches(
 ) -> None:
     """Claim/reuse durable MODEL work and make at most one HTTP call per batch.
 
+    WP2 deadlines (all three are enforced in the monitor loop, never only in a
+    ``finally`` that a hung worker can make unreachable):
+
+    * per-task: a batch that outlives ``granted + tolerance`` is abandoned,
+      settled as a retryable ``ModelSettleDeadlineExceeded`` and its late result
+      is never published (sequence tombstone);
+    * global: new dispatches stop at ``model_phase_deadline`` (usable tick
+      window minus the heavy-work reserve and a small join grace);
+    * join: threads are joined with a real-clock bound only; Python threads
+      cannot be force-killed, so a still-running worker keeps its gate slot
+      until its socket timeout expires while the tick returns.
+
     Durable claims, lease renewals and completion/failure writes always happen
     on the calling thread.  When ``config.model_max_concurrency`` exceeds one,
-    the per-batch HTTP callbacks fan out over a bounded thread pool; each batch
-    is claimed before dispatch and checkpointed by the caller as its future
-    settles, so SQLite stays single-writer and no worker ever touches the
-    store.  A budget stop only prevents new dispatches — already inflight
-    batches run to their bounded timeout and are still checkpointed.
+    the per-batch HTTP callbacks fan out over explicit worker threads; each
+    batch is claimed before dispatch and checkpointed by the caller as it
+    settles, so SQLite stays single-writer and no worker ever touches the store.
     """
+    fixed_wall_clock = wall_clock or (lambda: datetime.now(UTC))
+    # Usable model window: never grant the heavy-work reserve tail, and keep a
+    # small grace for settlement/checkpoint writes inside the tick budget.
+    usable_seconds = max(0.0, budget.remaining() - budget.reserve_seconds)
+    if usable_seconds <= 0.0:
+        return
+    join_grace = min(MODEL_PHASE_JOIN_GRACE_SECONDS, usable_seconds * 0.1)
+    model_phase_deadline = budget.monotonic() + max(0.0, usable_seconds - join_grace)
+    # Real-clock hard bound: an injected/frozen monotonic clock must never turn
+    # a hung provider call into an unbounded tick.
+    real_started = time.monotonic()
+    real_hard_deadline = real_started + usable_seconds + join_grace + 5.0
+    run_dir = Path(str(getattr(store, "path", "state.sqlite3"))).parent
+    gate = get_gate()
+    # Single in-process concurrency authority: the tick's effective value can
+    # only lower the code hard ceiling configured elsewhere.
+    gate.configure(limit=config.model_max_concurrency)
+
+    def _batch_key(claimed_groups: list[list[tuple[Mapping[str, Any], Mapping[str, Any]]]]) -> str:
+        work_ids = sorted(
+            int(work["id"]) for group in claimed_groups for _item, work in group
+        )
+        payload = "|".join(
+            [
+                config.business_date,
+                config.model_name,
+                config.model_prompt_version,
+                config.model_schema_version,
+                *[str(work_id) for work_id in work_ids],
+            ]
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def _batch_row_count(
+        claimed_groups: list[list[tuple[Mapping[str, Any], Mapping[str, Any]]]],
+    ) -> int:
+        return sum(len(group) for group in claimed_groups)
+
+    def _write_batch_audit(
+        batch_key: str,
+        row_count: int,
+        started_at: float,
+        outcome: str,
+        counts: Mapping[str, int],
+    ) -> None:
+        try:
+            gate.write_batch_audit(
+                ModelScope(
+                    source="tick",
+                    business_date=config.business_date,
+                    batch_key=batch_key,
+                    row_count=row_count,
+                    run_dir=run_dir,
+                    model_name=config.model_name,
+                ),
+                outcome=outcome,
+                duration_ms=max(0.0, (time.monotonic() - started_at) * 1000.0),
+                counts=counts,
+            )
+        except Exception:  # noqa: BLE001 - audit is observability, never control flow
+            pass
+
     grouped: dict[str, list[tuple[Mapping[str, Any], Mapping[str, Any]]]] = {}
     entries: list[tuple[int, str, str]] = []
     fingerprints: dict[int, str] = {}
@@ -1148,17 +1494,34 @@ def _stage_model_batches(
         if work["state"] != "SUCCESS":
             grouped.setdefault(fingerprints[item_id], []).append((item, work))
 
-    def claim_groups(group: list[tuple[Mapping[str, Any], Mapping[str, Any]]]) -> list[tuple[Mapping[str, Any], Mapping[str, Any]]]:
-        item_by_work_id = {int(work["id"]): item for item, work in group}
-        # RETRYABLE_FAILED rows still inside their durable backoff window must
-        # not be reclaimed; the batched claim keeps that spacing.
-        eligible_ids = [
-            int(work["id"])
-            for _item, work in group
-            if not _durable_retry_backoff_blocks_claim(
-                work, wall_clock or (lambda: datetime.now(UTC))
-            )
-        ]
+    def claim_batch_groups(
+        batch: list[list[tuple[Mapping[str, Any], Mapping[str, Any]]]],
+    ) -> list[list[tuple[Mapping[str, Any], Mapping[str, Any]]]]:
+        """Claim one whole model batch in a single transaction.
+
+        Claiming group-by-group made dispatch pacing dominate a 1,000-row model
+        phase (one fsync transaction per candidate).  The durable checks are
+        unchanged: every candidate is backoff-filtered first, then claimed with
+        one ``claim_stage_work_batch`` transaction, and groups that did not win
+        a claim are dropped.
+        """
+        pair_by_work_id: dict[int, tuple[Mapping[str, Any], Mapping[str, Any]]] = {}
+        eligible_ids: list[int] = []
+        seen_ids: set[int] = set()
+        for group in batch:
+            for item, work in group:
+                work_id = int(work["id"])
+                if work_id in seen_ids:
+                    # Exact duplicate snapshot members share one durable audit
+                    # item: claim/complete it exactly once, never twice.
+                    continue
+                seen_ids.add(work_id)
+                if _durable_retry_backoff_blocks_claim(
+                    work, wall_clock or (lambda: datetime.now(UTC))
+                ):
+                    continue
+                pair_by_work_id[work_id] = (item, work)
+                eligible_ids.append(work_id)
         if not eligible_ids:
             return []
         claimed_rows = store.claim_stage_work_batch(
@@ -1167,49 +1530,91 @@ def _stage_model_batches(
             max_attempts=config.model_max_attempts,
             max_elapsed_seconds=config.model_max_elapsed_seconds,
         )
-        return [(item_by_work_id[int(row["id"])], row) for row in claimed_rows]
+        claimed_by_id = {int(row["id"]): row for row in claimed_rows}
+        claimed_groups: list[list[tuple[Mapping[str, Any], Mapping[str, Any]]]] = []
+        emitted: set[int] = set()
+        for group in batch:
+            claimed_group: list[tuple[Mapping[str, Any], Mapping[str, Any]]] = []
+            for _item, work in group:
+                work_id = int(work["id"])
+                if work_id in claimed_by_id and work_id not in emitted:
+                    emitted.add(work_id)
+                    claimed_group.append((pair_by_work_id[work_id][0], claimed_by_id[work_id]))
+            if claimed_group:
+                claimed_groups.append(claimed_group)
+        return claimed_groups
 
     def settle_batch(
         claimed_groups: list[list[tuple[Mapping[str, Any], Mapping[str, Any]]]],
         elapsed: float,
         outcome: tuple[str, Any],
         granted_timeout: float,
-    ) -> None:
+    ) -> dict[str, int]:
         kind, payload = outcome
+        counts = {"success": 0, "retryable": 0, "terminal": 0, "late": 0}
+        late_retryable = False
         if kind == "error":
             exc = payload
-            retryable = _is_retryable_model_failure(exc)
-            store.fail_stage_work_batch(
-                token,
-                [
-                    (int(work["id"]), elapsed, _safe_error(exc), retryable)
-                    for group in claimed_groups
-                    for _item, work in group
-                ],
-                max_attempts=config.model_max_attempts,
-                max_elapsed_seconds=config.model_max_elapsed_seconds,
-            )
+            # A worker abandoned at its per-task/global deadline is a
+            # *retryable* technical failure: the provider may have answered,
+            # only our deadline was missed.  It becomes terminal only when the
+            # durable attempts/elapsed budget is spent.
+            if isinstance(exc, ModelSettleDeadlineExceeded):
+                retryable = True
+                error_text = f"MODEL_SETTLE_DEADLINE: {_safe_error(exc)}"
+            else:
+                retryable = _is_retryable_model_failure(exc)
+                error_text = _safe_error(exc)
+            failures: list[tuple[int, float, str, bool]] = []
+            for group in claimed_groups:
+                for _item, work in group:
+                    failures.append((int(work["id"]), elapsed, error_text, retryable))
+                    counts["retryable" if retryable else "terminal"] += 1
+            if failures:
+                store.fail_stage_work_batch(
+                    token,
+                    failures,
+                    max_attempts=config.model_max_attempts,
+                    max_elapsed_seconds=config.model_max_elapsed_seconds,
+                )
         else:
             results = payload
             completions: list[tuple[int, Any]] = []
             overruns: list[tuple[int, float, str, bool]] = []
+            completed_ids: set[int] = set()
+            overrun_ids: set[int] = set()
             for index, group in enumerate(claimed_groups):
                 for _item, work in group:
+                    work_id = int(work["id"])
+                    if work_id in completed_ids or work_id in overrun_ids:
+                        # Exact duplicate snapshot members share one durable
+                        # audit item: settle it exactly once.
+                        continue
                     if elapsed > granted_timeout + MODEL_DEADLINE_TOLERANCE_SECONDS:
-                        # Late result: never accepted as SUCCESS (audit fix 3).
+                        # Late result: never accepted as SUCCESS (audit fix 3),
+                        # but classified retryable so a later tick recovers it.
                         overruns.append((
-                            int(work["id"]), elapsed,
-                            "model callback returned after its granted deadline", False,
+                            work_id, elapsed,
+                            "MODEL_LATE_RESPONSE: model callback returned after its granted deadline",
+                            True,
                         ))
+                        overrun_ids.add(work_id)
+                        counts["late"] += 1
+                        counts["retryable"] += 1
+                        late_retryable = True
                     elif float(work["elapsed_seconds"]) + elapsed > config.model_max_elapsed_seconds:
-                        overruns.append((int(work["id"]), elapsed, "stage callback exceeded elapsed limit", False))
+                        overruns.append((work_id, elapsed, "stage callback exceeded elapsed limit", False))
+                        overrun_ids.add(work_id)
+                        counts["terminal"] += 1
                     else:
                         result = {
                             **results[index],
                             "_customer_attributes_key": customer_attribute_cache_key(collect_customer_attributes(_item["row"])),
                             **_model_result_markers(config, _item["row"]),
                         }
-                        completions.append((int(work["id"]), result))
+                        completions.append((work_id, result))
+                        completed_ids.add(work_id)
+                        counts["success"] += 1
             if completions:
                 store.complete_stage_work_batch(token, completions)
             if overruns:
@@ -1218,8 +1623,13 @@ def _stage_model_batches(
                     max_attempts=config.model_max_attempts,
                     max_elapsed_seconds=config.model_max_elapsed_seconds,
                 )
+        if late_retryable:
+            counters["model_late_results"] = counters.get("model_late_results", 0) + 1
         counters["model_attempts"] = counters.get("model_attempts", 0) + 1
         counters["model_batches"] = counters.get("model_batches", 0) + 1
+        if counts["success"]:
+            counters["model_success_batches"] = counters.get("model_success_batches", 0) + 1
+        return counts
 
     def dispatch_callback(claimed_groups: list[list[tuple[Mapping[str, Any], Mapping[str, Any]]]], timeout: float) -> tuple[str, Any]:
         try:
@@ -1239,41 +1649,110 @@ def _stage_model_batches(
     if not batches:
         return
     concurrency = max(1, min(int(config.model_max_concurrency), len(batches)))
+    concurrency = min(concurrency, HARD_MODEL_MAX_CONCURRENCY)
+
+    def _dispatch_with_scope(
+        claimed_groups: list[list[tuple[Mapping[str, Any], Mapping[str, Any]]]],
+        timeout: float,
+    ) -> tuple[str, Any]:
+        batch_key = _batch_key(claimed_groups)
+        with model_scope(
+            source="tick",
+            business_date=config.business_date,
+            batch_key=batch_key,
+            row_count=_batch_row_count(claimed_groups),
+            run_dir=run_dir,
+            deadline_monotonic=model_phase_deadline,
+            model_name=config.model_name,
+        ):
+            return dispatch_callback(claimed_groups, timeout)
+
     if concurrency == 1:
         for batch in batches:
-            if not budget.can_start_heavy():
-                return
-            claimed_groups = [claim_groups(group) for group in batch]
-            claimed_groups = [claimed for claimed in claimed_groups if claimed]
+            if time.monotonic() >= real_hard_deadline:
+                break
+            if budget.monotonic() >= model_phase_deadline or not budget.can_start_heavy():
+                break
+            claimed_groups = claim_batch_groups(batch)
             if not claimed_groups:
                 continue
             stage_remaining = min(
                 config.model_max_elapsed_seconds - float(work["elapsed_seconds"])
                 for group in claimed_groups for _item, work in group
             )
-            timeout = budget.callback_timeout(config.effective_model_timeout_seconds, stage_remaining)
-            started = budget.monotonic()
+            timeout = budget.callback_timeout(
+                config.effective_model_timeout_seconds,
+                stage_remaining,
+                reserve_seconds=budget.reserve_seconds,
+            )
+            if timeout <= 0.0:
+                # No HTTP request may be made; return the durable claim to a
+                # retryable state instead of leaving it CLAIMED forever.
+                settle_batch(
+                    claimed_groups,
+                    0.0,
+                    (
+                        "error",
+                        ModelBudgetExhausted(
+                            "model phase budget exhausted before dispatch"
+                        ),
+                    ),
+                    0.0,
+                )
+                break
+            started_monotonic = budget.monotonic()
+            started_real = time.monotonic()
+            batch_key = _batch_key(claimed_groups)
+            row_count = _batch_row_count(claimed_groups)
             store.renew_lease(token, max(1, budget.remaining() + budget.reserve_seconds))
-            outcome = dispatch_callback(claimed_groups, timeout)
-            elapsed = budget.monotonic() - started
-            settle_batch(claimed_groups, elapsed, outcome, timeout)
+            outcome = _dispatch_with_scope(claimed_groups, timeout)
+            elapsed = budget.monotonic() - started_monotonic
+            counts = settle_batch(claimed_groups, elapsed, outcome, timeout)
+            _write_batch_audit(
+                batch_key,
+                row_count,
+                started_real,
+                "ok" if outcome[0] == "ok" else "error",
+                counts,
+            )
             if outcome[0] == "error" and _is_rate_limited(outcome[1]):
-                # 429: stop dispatching new batches in this tick; the durable
-                # stage decides the retry on a later tick (no immediate retry).
+                # 429 (or a durable-breaker refusal): stop dispatching new
+                # batches in this tick; the durable breaker decides when the
+                # next tick may probe.  Inflight requests settle normally.
                 counters["model_rate_limited"] = counters.get("model_rate_limited", 0) + 1
                 return
         return
 
     max_inflight = 0
-    inflight: dict[int, tuple[list[list[tuple[Mapping[str, Any], Mapping[str, Any]]]], float, float]] = {}
+    inflight: dict[
+        int,
+        tuple[
+            list[list[tuple[Mapping[str, Any], Mapping[str, Any]]]],
+            float,
+            float,
+            float,
+            str,
+            int,
+        ],
+    ] = {}
     completed: dict[int, tuple[str, Any]] = {}
+    abandoned: set[int] = set()
     completed_lock = threading.Lock()
     completed_event = threading.Event()
     # ThreadPoolExecutor's idle-semaphore heuristic under-spawns workers when
     # dispatches are paced by main-thread claim transactions, silently halving
     # real concurrency against a slow provider.  Explicit worker threads keep
     # the concurrency bound exact.
-    work_queue: queue.SimpleQueue[tuple[int, list[list[tuple[Mapping[str, Any], Mapping[str, Any]]]], float] | None] = queue.SimpleQueue()
+    work_queue: queue.SimpleQueue[
+        tuple[
+            int,
+            list[list[tuple[Mapping[str, Any], Mapping[str, Any]]]],
+            float,
+            str,
+            int,
+        ]
+        | None
+    ] = queue.SimpleQueue()
     fatal_error: list[BaseException] = []
 
     def batch_worker() -> None:
@@ -1281,9 +1760,18 @@ def _stage_model_batches(
             entry = work_queue.get()
             if entry is None:
                 return
-            sequence, claimed_groups, timeout = entry
+            sequence, claimed_groups, timeout, batch_key, row_count = entry
             try:
-                outcome = dispatch_callback(claimed_groups, timeout)
+                with model_scope(
+                    source="tick",
+                    business_date=config.business_date,
+                    batch_key=batch_key,
+                    row_count=row_count,
+                    run_dir=run_dir,
+                    deadline_monotonic=model_phase_deadline,
+                    model_name=config.model_name,
+                ):
+                    outcome = dispatch_callback(claimed_groups, timeout)
             except BaseException as exc:  # re-raised on the lease-owning thread
                 with completed_lock:
                     fatal_error.append(exc)
@@ -1302,76 +1790,198 @@ def _stage_model_batches(
         for worker in workers:
             worker.start()
         sequence = 0
-        while inflight or batch_index < len(batches):
+        while True:
+            now_monotonic = budget.monotonic()
+            now_real = time.monotonic()
             while (
                 batch_index < len(batches)
                 and len(inflight) < concurrency
+                and now_monotonic < model_phase_deadline
+                and now_real < real_hard_deadline
                 and budget.can_start_heavy()
             ):
                 batch = batches[batch_index]
                 batch_index += 1
-                claimed_groups = [claimed for claimed in (claim_groups(group) for group in batch) if claimed]
+                claimed_groups = claim_batch_groups(batch)
                 if not claimed_groups:
                     continue
                 stage_remaining = min(
                     config.model_max_elapsed_seconds - float(work["elapsed_seconds"])
                     for group in claimed_groups for _item, work in group
                 )
-                timeout = budget.callback_timeout(config.effective_model_timeout_seconds, stage_remaining)
-                started = budget.monotonic()
+                timeout = budget.callback_timeout(
+                    config.effective_model_timeout_seconds,
+                    stage_remaining,
+                    reserve_seconds=budget.reserve_seconds,
+                )
+                if timeout <= 0.0:
+                    # Never leave a claimed batch undispatched: settle it as a
+                    # retryable budget technical failure (no HTTP was sent).
+                    settle_batch(
+                        claimed_groups,
+                        0.0,
+                        (
+                            "error",
+                            ModelBudgetExhausted(
+                                "model phase budget exhausted before dispatch"
+                            ),
+                        ),
+                        0.0,
+                    )
+                    batch_index = len(batches)
+                    break
+                started_monotonic = budget.monotonic()
+                started_real = time.monotonic()
+                batch_key = _batch_key(claimed_groups)
+                row_count = _batch_row_count(claimed_groups)
                 store.renew_lease(token, max(1, budget.remaining() + budget.reserve_seconds))
-                work_queue.put((sequence, claimed_groups, timeout))
-                inflight[sequence] = (claimed_groups, started, timeout)
+                work_queue.put((sequence, claimed_groups, timeout, batch_key, row_count))
+                inflight[sequence] = (
+                    claimed_groups,
+                    started_monotonic,
+                    started_real,
+                    timeout,
+                    batch_key,
+                    row_count,
+                )
                 sequence += 1
                 max_inflight = max(max_inflight, len(inflight))
-            if not inflight:
-                break
-            completed_event.wait(timeout=0.05)
-            completed_event.clear()
+                now_monotonic = budget.monotonic()
+                now_real = time.monotonic()
+
+            if inflight:
+                completed_event.wait(timeout=0.05)
+                completed_event.clear()
             with completed_lock:
                 if fatal_error:
                     raise fatal_error[0]
                 ready = sorted(completed)
                 outcomes = [(item, completed.pop(item)) for item in ready]
             for item, outcome in outcomes:
-                claimed_groups, started, granted_timeout = inflight.pop(item)
-                elapsed = budget.monotonic() - started
-                settle_batch(claimed_groups, elapsed, outcome, granted_timeout)
+                entry_state = inflight.pop(item, None)
+                if entry_state is None:
+                    # Tombstone: this sequence was already abandoned at its
+                    # deadline; its late result must never be published.
+                    continue
+                (
+                    claimed_groups,
+                    started_monotonic,
+                    started_real,
+                    granted_timeout,
+                    batch_key,
+                    row_count,
+                ) = entry_state
+                elapsed = budget.monotonic() - started_monotonic
+                counts = settle_batch(claimed_groups, elapsed, outcome, granted_timeout)
+                _write_batch_audit(
+                    batch_key,
+                    row_count,
+                    started_real,
+                    "ok" if outcome[0] == "ok" else "error",
+                    counts,
+                )
                 if outcome[0] == "error" and _is_rate_limited(outcome[1]):
                     # 429: stop dispatching new batches; inflight ones settle.
                     counters["model_rate_limited"] = counters.get("model_rate_limited", 0) + 1
                     batch_index = len(batches)
+
+            # Per-task deadline sweep.  Checked in the monitor loop (not only in
+            # a ``finally``), so a worker that ignores its granted timeout can
+            # never make the tick wait forever.  Both the injected budget clock
+            # and the real clock bound the wait.
+            now_monotonic = budget.monotonic()
+            now_real = time.monotonic()
+            for item in list(inflight):
+                (
+                    claimed_groups,
+                    started_monotonic,
+                    started_real,
+                    granted_timeout,
+                    batch_key,
+                    row_count,
+                ) = inflight[item]
+                elapsed_budget = now_monotonic - started_monotonic
+                elapsed_real = now_real - started_real
+                if (
+                    elapsed_budget
+                    > granted_timeout + MODEL_DEADLINE_TOLERANCE_SECONDS
+                    or elapsed_real
+                    > granted_timeout + MODEL_DEADLINE_TOLERANCE_SECONDS
+                ):
+                    del inflight[item]
+                    abandoned.add(item)
+                    deadline_elapsed = max(0.0, min(elapsed_budget, elapsed_real))
+                    counts = settle_batch(
+                        claimed_groups,
+                        deadline_elapsed,
+                        (
+                            "error",
+                            ModelSettleDeadlineExceeded(
+                                "model worker exceeded its per-task deadline"
+                            ),
+                        ),
+                        granted_timeout,
+                    )
+                    counters["model_abandoned"] = counters.get("model_abandoned", 0) + 1
+                    counters["model_settle_timeouts"] = (
+                        counters.get("model_settle_timeouts", 0) + 1
+                    )
+                    _write_batch_audit(
+                        batch_key, row_count, started_real, "abandoned", counts
+                    )
+
+            now_monotonic = budget.monotonic()
+            now_real = time.monotonic()
+            if now_monotonic >= model_phase_deadline or now_real >= real_hard_deadline:
+                # Global deadline: no new dispatch; already-inflight batches are
+                # still settled (or abandoned by the per-task sweep above).
+                batch_index = len(batches)
+            if batch_index >= len(batches) and not inflight:
+                break
     finally:
         for _worker in workers:
             work_queue.put(None)
-        # One shared settlement deadline, not one per worker: a per-thread
-        # ``external_timeout_seconds + 5`` multiplied the wait by the worker
-        # count once the model timeout moved to 180s.
-        join_deadline_at = budget.monotonic() + config.effective_model_timeout_seconds + 5.0
+        # Real-clock join only: never let an injected/frozen budget clock turn
+        # this into an unbounded wait.  Python threads cannot be force-killed;
+        # a still-running worker keeps its provider connection and gate slot
+        # until its socket timeout expires, but it can never write durable
+        # state (only this thread does) nor publish its late result.
+        join_deadline_real = time.monotonic() + 0.5
         for worker in workers:
-            worker.join(timeout=max(0.0, join_deadline_at - budget.monotonic()))
-        # A worker still alive past the shared deadline never writes state (only
-        # this thread does), so its claimed batch stays unsettled here.  Record it
-        # as a non-retryable technical failure instead of silently handing the same
-        # request to the next tick, and never accept a late success.
+            worker.join(
+                timeout=max(0.0, min(0.5, join_deadline_real - time.monotonic()))
+            )
         with completed_lock:
-            for sequence in sorted(completed):
-                completed.pop(sequence, None)
-        for sequence, (claimed_groups, started, granted_timeout) in list(inflight.items()):
-            elapsed = budget.monotonic() - started
-            settle_batch(
+            # Late completions for abandoned sequences are dropped here; they
+            # are never handed to settle_batch.
+            for stale_sequence in list(completed):
+                if stale_sequence in abandoned or stale_sequence not in inflight:
+                    completed.pop(stale_sequence, None)
+        for item, entry_state in list(inflight.items()):
+            (
+                claimed_groups,
+                started_monotonic,
+                started_real,
+                granted_timeout,
+                batch_key,
+                row_count,
+            ) = entry_state
+            elapsed = max(0.0, budget.monotonic() - started_monotonic)
+            counts = settle_batch(
                 claimed_groups,
                 elapsed,
                 (
                     "error",
                     ModelSettleDeadlineExceeded(
-                        "model worker did not settle before the shared join deadline"
+                        "model worker did not settle before the join deadline"
                     ),
                 ),
                 max(0.0, granted_timeout),
             )
-            inflight.pop(sequence, None)
+            inflight.pop(item, None)
+            counters["model_abandoned"] = counters.get("model_abandoned", 0) + 1
             counters["model_settle_timeouts"] = counters.get("model_settle_timeouts", 0) + 1
+            _write_batch_audit(batch_key, row_count, started_real, "abandoned", counts)
     counters["model_max_inflight"] = max(counters.get("model_max_inflight", 0), max_inflight)
 
 
@@ -1870,6 +2480,10 @@ def run_existing_remote_drain(
         counters["recovered_submit_unknown"] = store.recover_ambiguous_remote_submissions(
             token
         )
+        # WP3: reconcile rows stranded by a job-level terminal write whose
+        # per-crawl completion never landed.  Runs before the drain loop so a
+        # terminal job that is no longer harvestable cannot hide them.
+        _reconcile_terminal_job_crawl_rows_or_record(store, token, counters)
         before_signature, before_backlog = _remote_drain_progress(store, token)
         completed_before = sum(
             job["state"] == "COMPLETED" for job in store.list_remote_jobs(token)
@@ -2000,6 +2614,8 @@ def run_harvest_only(
         counters["recovered_submit_unknown"] = store.recover_ambiguous_remote_submissions(
             token
         )
+        # WP3 bounded recovery sweep: terminal remote job + leftover crawl row.
+        _reconcile_terminal_job_crawl_rows_or_record(store, token, counters)
         eligible = store.list_remote_jobs(token, states=_HARVESTABLE_REMOTE_STATES)
         if not eligible and deps.local_fallback is None:
             trace.append("noop:nothing_eligible")
@@ -2092,6 +2708,7 @@ def run_incremental_tick(
     """
     counters = _empty_counters()
     trace: list[str] = []
+    model_phase_cm = None
     cutoff = config.cutoff_utc
     now = deps.wall_clock()
     if now.tzinfo is None or now.utcoffset() is None:
@@ -2151,6 +2768,9 @@ def run_incremental_tick(
         trace.append("recover")
         counters["recovered_stage_claims"] = store.recover_claimed_stage_work(token)
         counters["recovered_submit_unknown"] = store.recover_ambiguous_remote_submissions(token)
+        # WP3: reconcile terminal-job leftover crawl rows before scheduling more
+        # work, so a crash-window row is resolved on the very next tick.
+        _reconcile_terminal_job_crawl_rows_or_record(store, token, counters)
         if config.runtime_budget_seconds == 0:
             trace.append("checkpoint")
             backlog = _backlog(store, token)
@@ -2234,19 +2854,31 @@ def run_incremental_tick(
         # the whole run.  ``items`` stays a plain sequence for the stage loops.
         snapshot_items = items if snapshot_id is not None else None
 
-        # Crawl planning/submission precedes DETAIL and MODEL on purpose: the
-        # crawl request is derived only from the discovered row (extLink /
-        # vendor mapping / frozen __crawl_* policy), never from stage results,
-        # so the remote Zhaoshang task should start crawling while the local
-        # MODEL pass still runs in parallel wall-clock.  MODEL state is not an
-        # eligibility gate for crawl-required rows.
+        # WP2 hard pre-model reservation: every path that has MODEL-eligible
+        # work (binary batch AND legacy single) holds a model window.  Submission
+        # and Detail may never consume it; the model phase then starts with at
+        # least the reserved tail (unless a non-punctual pre-model callback
+        # overran it, in which case a minimum window is still guaranteed).
         pre_model_budget = budget
-        if items and config.matching_policy.is_binary and deps.model_batch is not None:
-            # Verified rows can reach MODEL before the rest of Detail completes.
-            # Keep submission and Detail from consuming the whole usable window.
+        model_work_present = bool(items) and (
+            deps.model_batch is not None or deps.model is not None
+        )
+        if model_work_present:
             available = max(0.0, budget.remaining() - budget.reserve_seconds)
-            reserved_for_model = min(180.0, available / 2)
-            pre_model_budget = replace(budget, total_seconds=budget.total_seconds - reserved_for_model)
+            # Reserve half of the usable window for the model phase as soon as
+            # that window can fund at least the minimum model grant.  Earlier
+            # this required 2x the minimum, which silently disabled the hard
+            # reservation on normal 60s ticks and let a slow DETAIL backlog eat
+            # the whole tick (models-ready rows then never ran).  Only truly
+            # unusable windows keep the historical "Detail gets the remainder".
+            if available >= MODEL_PHASE_MIN_GRANT_SECONDS:
+                reserved_for_model = min(MODEL_PHASE_RESERVE_SECONDS, available / 2)
+                pre_model_budget = replace(
+                    budget, total_seconds=budget.total_seconds - reserved_for_model
+                )
+                counters["model_reserved_seconds"] = int(reserved_for_model)
+                if available < MODEL_PHASE_RESERVE_SECONDS:
+                    counters["model_reservation_short"] = 1
         trace.append("submit")
         if pre_model_budget.can_start_heavy() and _submit(
             store, token, items, config, deps, pre_model_budget, counters
@@ -2277,6 +2909,26 @@ def run_incremental_tick(
             ):
                 continue
         trace.append("model")
+        # WP2 unified gate scope: every model call in this phase (binary batch
+        # worker threads set their own per-batch scope; the legacy single path
+        # inherits this one) is attributed to the tick, shares the process-wide
+        # concurrency hard ceiling and the durable 429 breaker, and carries the
+        # model-phase deadline so the gate itself refuses over-budget calls.
+        model_run_dir = Path(str(getattr(store, "path", "state.sqlite3"))).parent
+        model_deadline_monotonic = (
+            budget.started_at
+            + budget.total_seconds
+            - budget.reserve_seconds
+            - MODEL_PHASE_JOIN_GRACE_SECONDS
+        )
+        model_phase_cm = model_scope(
+            source="tick",
+            business_date=config.business_date,
+            run_dir=model_run_dir,
+            deadline_monotonic=model_deadline_monotonic,
+            model_name=config.model_name,
+        )
+        model_phase_cm.__enter__()
         model_items = _model_items_with_retry_backlog(store, token, items)
         # Consume successful DETAIL evidence on a copy: never overwrite the
         # persisted discovery snapshot or attach another document's values.
@@ -2435,8 +3087,16 @@ def run_incremental_tick(
                     counters["customer_count"] = customer_count
                 if valid_saas_count and valid_customer_count:
                     counters["source_count_gap"] = customer_count - saas_count
+                # An observation whose two sides could not be proven coherent
+                # (cross-side offset outside the declared bound) may advance
+                # work, but it must never be frozen as the authoritative
+                # snapshot: freeze is fail-closed on the evidence marker.
+                observation_provable = (
+                    evidence.get("snapshot_observation_provable", True) is not False
+                )
                 if (
                     valid_saas_count
+                    and observation_provable
                     and int(snapshot["row_count"]) == saas_count
                     and source_stability_seconds(store, config.business_date, snapshot)
                     + 1e-9
@@ -2506,11 +3166,72 @@ def run_incremental_tick(
         )
         store.update_daily_metrics(
             token,
-            {**counters, "final_pending": final_pending, "local_fallback": local_fallback_metrics},
+            {
+                **counters,
+                "final_pending": final_pending,
+                "local_fallback": local_fallback_metrics,
+                # WP2: durable, measurable model execution evidence.  These
+                # counters are what make the day's completion boundary auditable
+                # (attempts, durable diagnostics, effective config and source).
+                "model_diagnostics": {
+                    key: int(counters.get(key, 0))
+                    for key in (
+                        "model_attempts",
+                        "model_batches",
+                        "model_success_batches",
+                        "model_max_inflight",
+                        "model_rate_limited",
+                        "model_abandoned",
+                        "model_settle_timeouts",
+                        "model_late_results",
+                        "model_reserved_seconds",
+                        "model_reservation_short",
+                    )
+                },
+                "model_effective_config": {
+                    "effective_concurrency": int(config.model_max_concurrency),
+                    "hard_ceiling": int(HARD_MODEL_MAX_CONCURRENCY),
+                    "batch_size": int(config.model_batch_size),
+                    "request_timeout_seconds": float(config.effective_model_timeout_seconds),
+                    "max_attempts": int(config.model_max_attempts),
+                    "max_elapsed_seconds": float(config.model_max_elapsed_seconds),
+                    "reserve_seconds": float(budget.reserve_seconds),
+                    "policy": config.matching_policy.policy_version,
+                    "model": config.model_name,
+                    "batch_path": deps.model_batch is not None,
+                },
+            },
         )
         final_run = store.get_run(config.business_date)
         return TickSummary(outcome, tuple(trace), counters, backlog, final_run["frozen_snapshot_id"] if final_run else None)
     except Exception as exc:
+        if token is not None:
+            # WP2: a failed tick must still persist its model diagnostics
+            # (rate-limited/abandoned/late counters), otherwise the failure is
+            # invisible in the durable metrics that operators and status read.
+            try:
+                store.update_daily_metrics(
+                    token,
+                    {
+                        **counters,
+                        "model_diagnostics": {
+                            key: int(counters.get(key, 0))
+                            for key in (
+                                "model_attempts",
+                                "model_batches",
+                                "model_success_batches",
+                                "model_max_inflight",
+                                "model_rate_limited",
+                                "model_abandoned",
+                                "model_settle_timeouts",
+                                "model_late_results",
+                            )
+                        },
+                        "model_tick_failed": type(exc).__name__,
+                    },
+                )
+            except BaseException:  # noqa: BLE001 - never mask the tick failure
+                pass
         if token is None:
             return TickSummary("FAILED", tuple(trace), counters, {}, None, _safe_error(exc))
         try:
@@ -2522,6 +3243,11 @@ def run_incremental_tick(
         except BaseException:
             return TickSummary("FAILED", tuple(trace), counters, {}, None, _safe_error(exc))
     finally:
+        if model_phase_cm is not None:
+            try:
+                model_phase_cm.__exit__(None, None, None)
+            except BaseException:  # noqa: BLE001 - scope cleanup is best effort
+                pass
         if token is not None:
             store.release_lease(token)
         process_lock.release()

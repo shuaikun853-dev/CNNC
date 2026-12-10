@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -50,6 +51,8 @@ from tempfile import TemporaryDirectory
 from urllib.parse import urlparse
 from uuid import uuid4
 from zoneinfo import ZoneInfo
+
+logger = logging.getLogger(__name__)
 
 try:
     from scripts import cnnc_auth_core as core
@@ -98,8 +101,8 @@ def _force_utf8_stdio():
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:
-            pass
+        except Exception:  # noqa: BLE001 - non-console streams keep their encoding
+            logger.debug("cnnc auth refresh stdio reconfigure failed")
 
 
 def _handle_auth_error(exc: core.CnncAuthError) -> int:
@@ -386,8 +389,15 @@ def run_login_and_recover(login_runner=None, provider=None, result_path=None,
             return 1
         try:
             if token:
-                # 新门户：登录捕获到 token，只读验证后发布并同步 cURL。
-                at = provider.publish_manual_token(token, source="manual-portal")
+                # New portal: login captured a token; verify, publish and sync.
+                # A cURL sync failure is a PARTIAL SUCCESS (token live) and must
+                # not be reported as a login/verification failure.
+                try:
+                    at = provider.publish_manual_token(token, source="manual-portal")
+                except core.CnncAuthError as exc:
+                    if exc.status != core.CnncAuthStatus.CURL_SYNC_FAILED:
+                        raise
+                    at = token
             else:
                 # 兼容注入的旧 login_runner（测试/历史 seam）。
                 at = provider.refresh(force=True)
@@ -407,6 +417,9 @@ def run_login_and_recover(login_runner=None, provider=None, result_path=None,
                                curl_expected=expected, curl_synced=len(synced),
                                curl_failed_files=failed)
         if failed:
+            # Token recovered and published; cURL is stale.  rc=4 is a partial
+            # success: the latch must be cleared (resume-capable outcome).
+            _resume_prewarm_after_manual_success(prewarm_pause_path)
             print(
                 "AUTH_REFRESH_OK_CURL_SYNC_FAILED curl_synced=%d/%d failed=%s"
                 % (len(synced), expected, ",".join(failed))
@@ -540,13 +553,15 @@ def run_curl_refresh(provider=None, result_path=None, lock_path=None,
                 curl_expected=expected, curl_synced=len(synced),
                 curl_failed_files=failed, trigger=trigger,
                 business_date=effective_business_date)
+            # Token is live: clear the prewarm latch on every trigger, not only
+            # trigger="manual" (a scheduled/daily recovery must resume too).
+            _resume_prewarm_after_manual_success(prewarm_pause_path)
             print(
                 "AUTH_REFRESH_OK_CURL_SYNC_FAILED curl_synced=%d/%d failed=%s"
                 % (len(synced), expected, ",".join(failed))
             )
             return 4
-        if trigger == "manual":
-            _resume_prewarm_after_manual_success(prewarm_pause_path)
+        _resume_prewarm_after_manual_success(prewarm_pause_path)
         _write_curl_refresh_result(
             result_path, "CURL_REFRESH_OK", at=at, curl_expected=expected,
             curl_synced=len(synced), trigger=trigger,

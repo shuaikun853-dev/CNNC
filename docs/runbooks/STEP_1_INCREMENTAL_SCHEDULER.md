@@ -88,12 +88,20 @@ IgnoreNew 丢弃重叠 trigger）。不再保留 17:55 harvest-only 特例。18:
 
 closeout 在一个进程内持续推进，不为下一个 5 分钟唤醒等待：SaaS 稳定观察最快每 300 秒一次，
 招商局 full sweep 最快每 600 秒一次（单批最多 6 个，一轮覆盖全部 eligible remote jobs）。18:00 后只要
-最近 authoritative 观测的 `row_count` 与 `ordered_hash` 连续 600 秒一致且本次分页完整，即可 freeze
+最近 authoritative 观测的 `(row_count, ordered_hash, content_hash)` 连续 600 秒一致、双侧观测时间偏移在
+`max_cross_side_offset_seconds`（默认 120s）内且 `snapshot_observation_provable=true`，即可 freeze
 最新 snapshot（17:45 与 18:00 相同则 18:00 直接 freeze，无需等到 18:10；期间变化则窗口重新计时）。
+分页完整性现在同时校验 count 漂移、整页/非相邻重放（digest set）、跨页边界重叠和每页 payload digest；
+34 条 `duplicate_ordinal>0` 的合法重复原样保留，禁止唯一键去重。检测到漂移时 closeout 有界重试
+（同一签名最多 3 pass，retryable 总预算 8 pass），重试耗尽以 `FAILED`（exit 2）与
+`retry_exhausted=true` 明确报告；不得静默 `CLOSEOUT_DEADLINE` 成功。无法证明完整性
+（coherent truncation 等上游不提供 total/cursor 的形态）必须在 evidence 标 `unverifiable_total=true`
+并禁止 freeze/发布。
 `customer_count` 只作为独立观测指标，不参与 freeze equality gate。已 frozen 后不再 discover，
 只继续 Detail/Model/Submit/Priority/Harvest/backfill/readiness/materialize；blocker 清零后同一进程立即
 materialize final.xlsx。`state=FINALIZED` 后任何 Scheduler 或手工 tick/closeout/finalize 都在发出
-SaaS/招商局/remote submit 请求前直接 `ALREADY_FINALIZED` NOOP。
+SaaS/招商局/remote submit 请求前直接 `ALREADY_FINALIZED` NOOP，并从 durable metrics 复用原始
+completeness 状态（不得按实时 readiness 重算成 COMPLETE）。
 
 高频窗口只提高空闲后的响应速度，不改变并发语义：任务级 `IgnoreNew` 保证任意时刻至多一个生产
 writer。例如 17:30 的 tick 运行 9 分钟时，17:35 的 trigger 被自动丢弃，17:40 正常启动；18:00 的
@@ -109,12 +117,16 @@ Scheduler 默认仅周一至周五运行。周六、周日中核不产生业务�
 按 `runtime_root + business_date` 建立的非阻塞 OS file lock 是手工 CLI 与 Scheduler 共用的第一层
 生产互斥；它在 SQLite、priority、export、download、harvest、backfill、readiness/freeze 和正式物化前取得，
 并覆盖整个命令生命周期。`tick`、`closeout`、`finalize`、`drain-only`、`harvest-only` 竞争同一把锁；拿不到时立即输出
-`SKIPPED_ALREADY_RUNNING` 并以 0 正常退出，不等待也不进入 lifecycle。Windows Task Scheduler 的
+`SKIPPED_ALREADY_RUNNING` 并以 0 正常退出，不等待也不进入 lifecycle。**整轮跳过不再是无痕的**：
+runtime root 下持久化 `skip_state.json`（连续跳过次数、最近原因、最近 skipped_at、next_action），
+`status` 暴露 `scheduler_overlap` 与自上次成功以来的跳过次数；被跳过的工作由下一次调度唤醒继续，
+运维可据此判断是否需要人工补跑。Windows Task Scheduler 的
 `IgnoreNew` 是额外的 no-overlap 防护，内部 fenced DB lease 继续保留。预算接近末尾
 reserve 时不会领取新重工作，下一次调度唤醒继续 backlog（白天最多 15 分钟、17 点高峰与
-closeout 窗口最多 5 分钟）。Python wall-clock budget 无法强行中断卡在
-操作系统或第三方库里的单次调用，所以 Scheduler 在 32 分钟作硬兜底。若硬停止恰逢 POST，
-已落库的 immutable intent 会在下一 tick 进入精确对账，而不是重发。调度日志按业务日写入
+closeout 窗口最多 5 分钟）。每个 worker 有单任务 deadline、全局 tick deadline 和 join deadline；
+超时 worker 的结果被隔离为不可发布（abandoned tombstone），并持久化诊断，绝不静默发布。
+Python wall-clock budget 无法强行中断卡在操作系统或第三方库里的单次调用，所以 Scheduler 在 32 分钟作硬兜底。
+若硬停止恰逢 POST，已落库的 immutable intent 会在下一 tick 进入精确对账，而不是重发。调度日志按业务日写入
 `runtime\incremental_price_audit\scheduler_logs\YYYY-MM-DD.log`。
 
 注册脚本默认只打印计划，下面第一条命令不会修改系统。本阶段验证通过且获得启用确认后，才执行
@@ -146,9 +158,20 @@ powershell -NoProfile -File scripts\register_incremental_price_audit_tasks.ps1 `
 
 * 这两个键是 **optional runtime tuning**,不属于"API_KEY/BASE_URL/MODEL_NAME 三键必须齐"的 required 配置门;缺省完全合法。
 * 无效值(非数字、0、负数)一律 **fail closed**:tick 构建 `TickConfig` 时直接抛 `RuntimeConfigurationError`,不会静默回退。
+* **并发硬上限 12**:策略层与部署配置都不得绕过。`config/same_product_match.json` 的 `max_concurrency` 必须 ≤12；
+  进程环境/`data/model.env` 的并发解析统一经过同一个 gate loader，超过硬上限、非整数或 ≤0 时**启动即失败**
+  （在创建 run_dir/BATCH_STATE 之前），不得静默降级或 clamp 后继续。所有模型入口（tick、`recover-model`、
+  文件/人工入口、任何导入 adapter 的 CLI）共用同一并发门禁、429 熔断、幂等批次 claim 和审计 JSONL。
+  每轮启动在 stderr 打印一行 `model_config_effective {...}`（stdout 仍只输出单个 JSON 结果），供审计实际生效值。
+* **HTTP 429 持久熔断**:收到 429 后立即停止新增派发，记录 Retry-After，按指数退避（上限 300s）写入
+  runtime root 下按 business_date+model 键控的持久熔断文件；已提交请求正常结算，不得重复消费；
+  熔断期满先单探针，成功后再渐进放量；下一 tick 不得以旧并发全速重来。
+* **预算硬预留**:所有模型路径（含 legacy/恢复路径）在派发前扣除 `pre_model_budget`，单请求授予超时不得吃掉全部剩余预算。
+* **迟到成功可恢复**:响应晚于授予 deadline 的结果不发布，记 `TERMINAL_FAILED` 前必须落为可重试
+  （`MODEL_LATE_RESPONSE`/`retryable=1`），下一次 punctual 重试可幂等转 SUCCESS，不得永久人工失败。
 * **批大小键名两世界隔离(Round 3)**:work_01 旧路径的批大小键是 `TITLE_MATCH_MODEL_BATCH_SIZE`(仅进程环境变量,默认 30),增量流水线**不读该键**——历史 `data/model.env` 里为 work_01 写入的旧值不会在增量代码升级后被静默激活(增量批大小不会从 10 意外变成 30)。增量只认 `TITLE_MATCH_MODEL_INCREMENTAL_BATCH_SIZE`。
 * work_01 旧批量路径不读 `data/model.env`,其并发变量为 `TITLE_MATCH_MODEL_CONCURRENCY` / `TITLE_MATCH_MODEL_BATCH_CONCURRENCY`(仅进程环境变量),与增量的 `MAX_CONCURRENCY` 是不同键,互不影响。
-* scheduler 生产可操作路径:修改 `data/model.env`(或注册任务的 runner 环境)后,下一轮 tick 自动以新值构建 `TickConfig`;无需重新注册任务。默认 6 经离线饱和基准验证(observed max_inflight=6,500 行 12s/批延迟设计投影 ≤120s),调大前先确认模型侧限流能力。
+* scheduler 生产可操作路径:修改 `data/model.env`(或注册任务的 runner 环境)后,下一轮 tick 自动以新值构建 `TickConfig`;无需重新注册任务。任何调参都必须与代码硬上限一致并在启动日志核对；优先修正确性/恢复性，不得只靠提高并发宣称扩容（10,000 条容量结论见 `docs/runbooks/CAPACITY_10K.md`）。
 
 ### Deployment gate:注册脚本修改后必须重新 Apply（2026-08-28 Review Round 1）
 
@@ -232,6 +255,30 @@ mandatory crawl 的 remote job 通常必须全部为 `COMPLETED`；唯一例外�
 导出结果证据完整但找不到该 crawl identity 返回行的 `TERMINAL_FAILED`，才可受控转为
 `NO_RESULT`。该状态保留原错误和导出证据，正式表显示“无采集结果”且价格留空，绝不能写成 0；
 没有建立 crawl work 的 frozen 记录仍是 finalize blocker，不能借此批量放行。
+
+## COMPLETE 完整性状态机（普通 finalize 与 force-finalize 共用）
+
+业务例外清单的生成/校验/普通收口环境变量/强制收口命令与回滚细节见
+[MISSING_PRICE_EXCEPTION.md](MISSING_PRICE_EXCEPTION.md)。
+
+两个最终路径必须共用 `app/services/completion_integrity.py::assess_completeness`，禁止一边改门禁另一边绕过：
+
+| 计数（冻结快照） | 默认阈值 | 说明 |
+|---|---:|---|
+| `remote_incomplete` | 0 | 与冻结行相关、仍 INFLIGHT（SUBMITTED/RUNNING/EXPORTED）的远端任务 |
+| `unresolved_remote_tasks` | 0 | intent/SUBMIT_UNKNOWN/priority_pending/manual/invalid 的未决任务 |
+| `unaccounted_input_rows` | 0 | 源行→快照→发布对不上的行（含 `input_scope_proven=false`） |
+| `missing_price_rows` | 0 | 投影后应爬行无有效页面价（含追加失败链接行） |
+
+- `COMPLETE` 硬条件：四计数全 0。阈值不是“把 COMPLETE 放宽”的工具。
+- `COMPLETE_WITH_EXCEPTIONS`：**仅缺价**且逐条例外完整覆盖（`record_id`、`reason`、`approved_by`、`approved_at`、`frozen_snapshot_id`、清单 SHA-256）；代码不得自动批准；remote/unaccounted 永不可例外。
+- `BLOCKED`：无合法例外的缺价、远端未完成/未决、输入未入账、证据冲突、`FORCE_FINALIZE_RECOVERY_EVIDENCE_DRIFT`。
+- `WAITING_USER` / `ACTIVE`：沿用既有 MANUAL/可重试语义；`COMPLETE_LEGACY_UNVERIFIED`：部署前已 FINALIZED、metrics 无 completeness 的历史批次，仅显示“已出表但完整性未验证”，**不得计入 COMPLETE**。
+- `ALREADY_FINALIZED` 与 `recovering_published` 只复用 durable 原始判定：前者不得重算成 COMPLETE；后者发布前校验本次计数与 intent 一致，不一致即 BLOCKED。
+- 持久化：metrics `completeness`（绑定 `frozen_snapshot_id`/`counts_snapshot_id`）、manifest schema v2 additive、BATCH_STATE 托管块 `integrity:`/`exception:`、daily_status/dashboard 分色；`FINALIZED` 后 completeness 不可变，旧 manifest v1 仍可读/复用。
+- `CNNC_COMPLETE_INTEGRITY_MODE=enforce`（默认）；紧急回退可设 `observe`，但必须大声告警并在报告中标注，不得把 observe 结果当作已完成修复。
+- force-finalize CLI/API 的 `--max-*` 默认全 0；缺价 >0 且无 `--missing-price-exception` 时 API 返回 409 `EXCEPTION_REQUIRED`，不允许旧 `--max-incomplete/--accept-unresolved-crawl` 放宽远端检查。
+- Dashboard：COMPLETE 绿、CWX amber、BLOCKED 红、legacy 灰+attention；禁止 finalized 一律绿色。历史 2026-12-04/07/08/09 批次不改 DB/workbook，只按 metrics 重算显示为 legacy/CWX 语义。
 
 ## 20 点以后的人工 closeout
 
@@ -502,11 +549,12 @@ python -m pytest tests\test_incremental_audit_runtime.py tests\test_incremental_
   任何异常只计数,绝不改变 tick 结果、trace、审批或收口。
 - 中核认证收割超时在认证 provider 记录失败时就写入
   `runtime\incremental_price_audit\customer_prewarm_auth_pause.json` 持久暂停标记；认证状态缺失或损坏时
-  扫描器也持久暂停。普通 401/`rspCode=3333` 只停止本轮预爬网络查询，不持久锁死正常的外部续期。
+  扫描器也持久暂停。**普通 401/`rspCode=3333` 同样武装持久暂停闩锁**（含 `.armed` 墓碑），不再只是
+  “停止本轮网络查询”；暂停按事件时间/凭证版本/业务日 fenced，旧事件或同瞬刻 `Z`/`+00:00` 不得重新暂停。
   预爬自身始终不自动刷新认证、不从旧 cURL 初始化认证状态，也不打开浏览器；本地 intake 和缓存刷新继续。
-  认证状态的 `last_status` 后续变化不能自动解除暂停。仅 Dashboard 人工重新登录并完成认证恢复，
-  或人工 cURL 刷新且核验成功后，清除暂停标记；下一次自然扫描恢复网络查询。失败或定时预检不清除。
-  不修改中核认证状态文件，也不清理已有浏览器 Profile。
+  认证状态的 `last_status` 后续变化不能自动解除暂停；删除 pause JSON 也不会静默解除（墓碑 fail-closed）。
+  仅 Dashboard 人工重新登录并完成认证恢复，或人工 cURL 刷新且核验成功后，清除暂停标记；下一次自然扫描恢复网络查询。
+  失败或定时预检不清除。不修改中核认证状态文件，也不清理已有浏览器 Profile。
 - dry-run 一行用法:`python scripts\customer_prewarm_scan.py --dry-run`(prewarm 状态与缓存写入全部落在
   `--sandbox-root`,默认 `<runtime_root>\prewarm_dry_run`)。dry-run 会先把生产共享缓存以只读快照
   (SQLite `mode=ro` + backup API,零写入生产)复制进 sandbox,当日 daily internet 成功行真实写入 sandbox

@@ -6,7 +6,9 @@ import copy
 import hashlib
 import json
 import os
+import sys
 import uuid
+from collections import Counter
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -47,8 +49,31 @@ from app.services.page_price_semantics import (
     crawl_identity,
     remote_job_is_closed_by_local_fallback,
     valid_page_price_result,
+    valid_projected_page_price,
 )
 from app.services.customer_match_attributes import collect_customer_attributes, customer_attribute_cache_key
+from app.services.completion_integrity import (
+    CompletenessDecision,
+    CompletenessThresholds,
+    MissingPriceException,
+    MissingPriceExceptionError,
+    REASON_FORCE_FINALIZE_RECOVERY_EVIDENCE_DRIFT,
+    REASON_NON_TOLERABLE_BLOCKERS,
+    STATE_COMPLETE,
+    STATE_COMPLETE_LEGACY_UNVERIFIED,
+    STATE_COMPLETE_WITH_EXCEPTIONS,
+    assess_already_finalized,
+    assess_completeness,
+    business_skip_reason_code,
+    completeness_metrics,
+    decision_from_metrics,
+    integrity_enforced,
+    integrity_mode,
+    legacy_decision,
+    record_id_for,
+    should_block_publication,
+    validate_exception_coverage,
+)
 from app.services.saas_audit_core import build_records, normalize_cell_str, parse_decimal
 from app.services.same_product_match_policy import (
     LEGACY_POLICY_VERSION,
@@ -112,6 +137,14 @@ class FinalizeReadiness:
     customer_price_failed: int = 0
     customer_price_invalid: int = 0
     customer_absent_skipped: int = 0
+    # WP6 additive completeness fields (frozen-snapshot counts).  Defaults keep
+    # every legacy call/metrics payload readable; build_frozen_audit_artifact is
+    # the only producer.
+    remote_incomplete_jobs: int = 0
+    remote_unresolved_tasks: int = 0
+    unaccounted_input_rows: int = 0
+    input_scope_proven: bool = True
+    business_skip_rows: int = 0
 
     @property
     def ready(self) -> bool:
@@ -138,6 +171,14 @@ class FinalizeReadiness:
 class FrozenArtifactBuild:
     readiness: FinalizeReadiness
     artifact: FrozenAuditArtifact | None
+    # WP6: per-row business skips (reason_code+record_id) and the proven input
+    # scope; the missing-price record identity set is required for exception
+    # coverage validation.
+    business_skips: tuple[Mapping[str, Any], ...] = ()
+    input_scope: Mapping[str, Any] | None = None
+    missing_record_ids: tuple[str, ...] = ()
+    unrecorded_business_skips: int = 0
+    frozen_snapshot_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -240,22 +281,280 @@ NON_TOLERABLE_BLOCKERS = (
     "customer_price_invalid",
 )
 
-# Explicit dashboard force-closeout may accept unresolved crawl execution
-# states. Detail/model/customer-price evidence and malformed crawl prices stay
-# blocking. The existing force-finalize command remains strict by default.
-OPERATOR_FORCE_TOLERABLE_BLOCKERS = frozenset({
-    "crawl_terminal",
-    "crawl_unplanned",
-    "crawl_submit_unknown",
-    "crawl_pending_waiting_submit",
-    "crawl_pending_awaiting_priority",
-    "crawl_pending_blocked",
+# WP6: these readiness buckets are the raw material of the four frozen counts,
+# so they surface through the dedicated count reason codes instead of the
+# generic NON_TOLERABLE_BLOCKERS bucket.  They are still never excusable.
+COUNT_MAPPED_BLOCKERS = frozenset({
     "remote_invalid",
     "remote_manual",
     "remote_intent",
     "remote_submit_unknown",
     "remote_priority_pending",
 })
+
+
+def _counts_from_readiness(readiness: FinalizeReadiness) -> dict[str, int]:
+    """The four frozen-snapshot counts, derived only from readiness fields."""
+    return {
+        "remote_incomplete": int(readiness.remote_incomplete_jobs),
+        "unresolved_remote_tasks": int(readiness.remote_unresolved_tasks),
+        "unaccounted_input_rows": int(readiness.unaccounted_input_rows),
+        "missing_price_rows": int(readiness.missing_page_price_rows),
+    }
+
+
+def _hard_blockers_from_readiness(
+    readiness: FinalizeReadiness,
+    *,
+    excluded: frozenset[str] = frozenset(),
+) -> dict[str, int]:
+    return {
+        name: int(getattr(readiness, name))
+        for name in NON_TOLERABLE_BLOCKERS
+        if name not in excluded and int(getattr(readiness, name))
+    }
+
+
+def _input_scope(
+    *,
+    source_rows: int | None,
+    frozen_rows: int,
+    appended_input_rows: int,
+    output_rows: int,
+    matched_output_rows: int,
+) -> dict[str, Any]:
+    """Proven input scope for unaccounted_input_rows (spec §3.2)."""
+    proven = (
+        isinstance(source_rows, int)
+        and not isinstance(source_rows, bool)
+        and int(source_rows) == int(frozen_rows)
+    )
+    expected_output_rows = int(frozen_rows) + int(appended_input_rows)
+    source_rows_value = int(source_rows) if isinstance(source_rows, int) and not isinstance(source_rows, bool) else -1
+    lost_from_source = max(0, source_rows_value - int(frozen_rows)) if source_rows_value >= 0 else 0
+    lost_after_snapshot = max(0, expected_output_rows - int(matched_output_rows))
+    # Extra produced rows are equally a mismatch (e.g. a duplicated row that
+    # hides a dropped one); count them into the same fail-closed tripwire.
+    unexpected_output_rows = max(0, int(output_rows) - expected_output_rows)
+    return {
+        "source_rows": source_rows_value if source_rows_value >= 0 else None,
+        "frozen_rows": int(frozen_rows),
+        "appended_input_rows": int(appended_input_rows),
+        "expected_output_rows": expected_output_rows,
+        "output_rows": int(output_rows),
+        "matched_output_rows": int(matched_output_rows),
+        "lost_from_source": lost_from_source,
+        "lost_after_snapshot": lost_after_snapshot,
+        "unexpected_output_rows": unexpected_output_rows,
+        "proven": proven,
+        "unaccounted_input_rows": lost_from_source + lost_after_snapshot + unexpected_output_rows,
+    }
+
+
+def _snapshot_saas_count(evidence: Mapping[str, Any]) -> int | None:
+    value = evidence.get("saas_count") if isinstance(evidence, Mapping) else None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _projection_missing_record_ids(
+    rows: Sequence[Mapping[str, Any]],
+    projection: FinalPagePriceProjection,
+) -> tuple[str, ...]:
+    """The authoritative missing-price identity list after failure projection.
+
+    Frozen rows overlaid by a failed customer link and appended failed-link
+    rows are both counted missing by the projection; derive the same list from
+    the projected row list so an exception covers exactly these rows.
+
+    The list is intentionally **not deduplicated**: the 34 legitimate
+    ``duplicate_ordinal`` rows mean two missing rows can share one
+    ``(document, sku, url)`` record identity.  The exception schema requires
+    unique record ids, so such a duplicate identity can never be covered
+    exactly and fails closed (``EXCEPTION_COVERAGE_MISMATCH``) instead of being
+    silently collapsed into one approval.
+    """
+    identifiers: list[str] = []
+
+    def _add(row: Mapping[str, Any]) -> None:
+        record_id = record_id_for(
+            row.get("vCommodityId") or row.get("documentId") or row.get("document_id"),
+            row.get("skuId") or row.get("sku_id"),
+            row.get("extLink") or row.get("ext_url") or row.get("original_url"),
+        )
+        if record_id:
+            identifiers.append(record_id)
+
+    frozen_length = len(rows) - len(projection.appended_failures)
+    overlaid = {index for index, _failure in projection.failed_by_frozen_index}
+    for index in range(max(0, frozen_length)):
+        row = rows[index]
+        if index in overlaid:
+            _add(row)
+            continue
+        if not bool(row.get("__crawl_required", bool(normalize_cell_str(row.get("extLink"))))):
+            continue
+        if not valid_projected_page_price(row):
+            _add(row)
+    for failure in projection.appended_failures:
+        _add(failure)
+    return tuple(identifiers)
+
+
+def _row_occurrence_identity(row: Mapping[str, Any]) -> tuple[str, str, str]:
+    """Business identity of one input/output row for the input-scope tripwire.
+
+    Accepts both shapes used in this module: a frozen snapshot item
+    (``v_commodity_id``/``sku_id`` plus the nested canonical ``row``) and a
+    built output row (``vCommodityId``/``skuId``/``extLink``).  Legitimate
+    duplicate occurrences share one identity on purpose: the tripwire counts
+    occurrences via the multiset, so dropping one of two identical rows is
+    still detected.
+    """
+    nested = row.get("row")
+    nested = nested if isinstance(nested, Mapping) else {}
+    return (
+        normalize_cell_str(
+            row.get("vCommodityId")
+            or row.get("v_commodity_id")
+            or nested.get("vCommodityId")
+            or row.get("documentId")
+            or row.get("document_id")
+        ),
+        normalize_cell_str(
+            row.get("skuId") or row.get("sku_id") or nested.get("skuId")
+        ),
+        normalize_cell_str(
+            row.get("extLink")
+            or row.get("ext_url")
+            or nested.get("extLink")
+            or row.get("original_url")
+        ),
+    )
+
+
+def _matched_output_rows(
+    items: Sequence[Mapping[str, Any]],
+    appended_failures: Sequence[Mapping[str, Any]],
+    rows: Sequence[Mapping[str, Any]],
+) -> int:
+    """Independently count expected input rows that actually reached the output.
+
+    The expected multiset comes from the frozen snapshot items plus the appended
+    failed-link rows; the produced multiset comes from the built artifact rows.
+    A future code change that drops or duplicates a row makes
+    ``matched < expected`` and therefore blocks publication, instead of a
+    tautological ``len(rows) == len(rows)`` tripwire.
+    """
+    expected: Counter[tuple[str, str, str]] = Counter(
+        _row_occurrence_identity(item) for item in items
+    )
+    expected.update(_row_occurrence_identity(failure) for failure in appended_failures)
+    produced: Counter[tuple[str, str, str]] = Counter(
+        _row_occurrence_identity(row) for row in rows
+    )
+    return sum(
+        min(count, produced.get(identity, 0)) for identity, count in expected.items()
+    )
+
+
+def _business_skip(
+    row: Mapping[str, Any],
+    *,
+    reason_code: str,
+) -> tuple[dict[str, Any], bool]:
+    """Build one business-skip record; the bool is False when unrecordable."""
+    record_id = record_id_for(
+        row.get("vCommodityId") or row.get("documentId"),
+        row.get("skuId"),
+        row.get("extLink"),
+    )
+    if not record_id:
+        return ({
+            "reason_code": reason_code,
+            "record_id": "",
+        }, False)
+    return (
+        {
+            "record_id": record_id,
+            "document_id": normalize_cell_str(row.get("vCommodityId") or row.get("documentId")),
+            "sku_id": normalize_cell_str(row.get("skuId")),
+            "ext_url": normalize_cell_str(row.get("extLink")),
+            "reason_code": reason_code,
+        },
+        True,
+    )
+
+
+def _assess_frozen_publication(
+    build: FrozenArtifactBuild,
+    *,
+    thresholds: CompletenessThresholds | None = None,
+    exception: MissingPriceException | None = None,
+    publication: bool = True,
+    excluded_blockers: frozenset[str] = frozenset(),
+    expected_exception_sha256: str | None = None,
+    expected_exception_count: int | None = None,
+) -> CompletenessDecision:
+    """The one evaluator entry point shared by normal and force finalize."""
+    readiness = build.readiness
+    exception_error: str | None = None
+    if exception is not None:
+        try:
+            validate_exception_coverage(
+                exception,
+                missing_record_ids=build.missing_record_ids,
+                frozen_snapshot_id=build.frozen_snapshot_id,
+                expected_sha256=expected_exception_sha256,
+                expected_count=expected_exception_count,
+            )
+        except MissingPriceExceptionError as exc:
+            exception_error = exc.reason_code
+    return assess_completeness(
+        counts=_counts_from_readiness(readiness),
+        thresholds=thresholds,
+        blockers=_hard_blockers_from_readiness(readiness, excluded=excluded_blockers),
+        exception=exception,
+        exception_error=exception_error,
+        publication=publication,
+        input_scope=build.input_scope,
+        business_skips=build.business_skips,
+        unrecorded_business_skips=build.unrecorded_business_skips,
+    )
+
+
+def _force_reject_reason(decision: CompletenessDecision) -> str:
+    return decision.reason_code or "FORCE_FINALIZE_BLOCKED"
+
+
+def _force_legacy_error_type(
+    decision: CompletenessDecision,
+    *,
+    max_incomplete: int,
+    accept_unresolved_crawl: bool,
+) -> str:
+    """Backward-compatible exception codes while the message carries the WP6 reason.
+
+    Existing operators/tests keyed on the historical ``ForceFinalizeRejected``
+    error types; the explicit WP6 reason code is always preserved in the message
+    and in the BATCH_STATE blocker text, and new tests assert it there.
+    """
+    reason = decision.reason_code or ""
+    if reason == "MISSING_PRICE_THRESHOLD_EXCEEDED":
+        return (
+            "MISSING_PRICE_LIMIT_EXCEEDED"
+            if accept_unresolved_crawl or max_incomplete != 10
+            else "FORCE_FINALIZE_INCOMPLETE_LIMIT_EXCEEDED"
+        )
+    if reason in {
+        "NON_TOLERABLE_BLOCKERS",
+        "REMOTE_INCOMPLETE_LIMIT_EXCEEDED",
+        "UNRESOLVED_REMOTE_TASKS_LIMIT_EXCEEDED",
+        "UNACCOUNTED_INPUT_ROWS_LIMIT_EXCEEDED",
+    }:
+        return "FORCE_FINALIZE_BLOCKED"
+    return reason or "FORCE_FINALIZE_BLOCKED"
 
 
 def _crawl_awaiting_remote(
@@ -846,10 +1145,19 @@ def build_frozen_audit_artifact(
         "customer_price_failed": 0,
         "customer_price_invalid": 0,
         "customer_absent_skipped": 0,
+        # WP6 frozen-snapshot completeness counters (populated below).
+        "remote_incomplete_jobs": 0,
+        "remote_unresolved_tasks": 0,
+        "unaccounted_input_rows": 0,
+        "input_scope_proven": True,
+        "business_skip_rows": 0,
     }
     relevant_remote_job_ids: set[int] = set()
     rows: list[dict[str, Any]] = []
     enriched: list[dict[str, Any]] = []
+    business_skips: list[dict[str, Any]] = []
+    unrecorded_business_skips = 0
+    missing_record_ids: list[str] = []
     # Frozen-row order classification of each row's customer-price evidence;
     # kept index-aligned with rows/enriched so the final audit-response
     # projection can rewrite exactly the customer-absent rows.
@@ -951,6 +1259,22 @@ def build_frozen_audit_artifact(
         successful = [crawl for crawl in crawl_candidates if crawl["state"] == "SUCCESS"]
         no_results = [crawl for crawl in crawl_candidates if crawl["state"] == "NO_RESULT"]
         required = bool(row.get("__crawl_required", bool(normalize_cell_str(row.get("extLink")))))
+        if required and price_state.key == CUSTOMER_ABSENT_SKIPPED:
+            # WP6: the authoritative customer snapshot proves the document is
+            # absent this round; nothing is required from the mall side.  It is
+            # a recorded business skip (kept in the workbook as NO_ACTION), not
+            # a missing page price.
+            required = False
+        if not required:
+            reason_code = (
+                CUSTOMER_ABSENT_SKIPPED
+                if price_state.key == CUSTOMER_ABSENT_SKIPPED
+                else business_skip_reason_code(row)
+            )
+            skip, recorded = _business_skip(row, reason_code=reason_code)
+            business_skips.append(skip)
+            if not recorded:
+                unrecorded_business_skips += 1
         if required:
             relevant_remote_job_ids.update(
                 int(crawl["remote_job_id"])
@@ -1042,6 +1366,13 @@ def build_frozen_audit_artifact(
             counts["page_price_required_rows"] += 1
             if review_status != "SUCCESS":
                 counts["missing_page_price_rows"] += 1
+                missing_id = record_id_for(
+                    row.get("vCommodityId") or row.get("documentId"),
+                    row.get("skuId"),
+                    row.get("extLink"),
+                )
+                if missing_id:
+                    missing_record_ids.append(missing_id)
         if review_mode:
             if review_status == "MANUAL_REVIEW":
                 row["__page_price_value"] = None
@@ -1059,6 +1390,9 @@ def build_frozen_audit_artifact(
                 int(review_selected["id"]) if review_selected is not None else None
             )
             row["__review_needs_human"] = review_status == "MANUAL_REVIEW"
+        # The price-required decision (customer-absent rows excluded) is the
+        # authoritative input for the final failed-link projection.
+        row["__crawl_required"] = required
         rows.append(row)
 
     pending_remote_states = {
@@ -1112,6 +1446,19 @@ def build_frozen_audit_artifact(
             counts["remote_manual"] += 1
         else:
             counts["remote_invalid"] += 1
+
+    # WP6 frozen-snapshot counts: in-flight tasks are "remote_incomplete";
+    # every not-yet-settled intent/unknown/priority/manual/invalid task is
+    # "unresolved_remote_tasks" (SUPERSEDED and proven RECOVERY_EXHAUSTED were
+    # already skipped above and never counted).
+    counts["remote_incomplete_jobs"] = counts["remote_awaiting_remote"]
+    counts["remote_unresolved_tasks"] = (
+        counts["remote_intent"]
+        + counts["remote_submit_unknown"]
+        + counts["remote_priority_pending"]
+        + counts["remote_manual"]
+        + counts["remote_invalid"]
+    )
 
     readiness = FinalizeReadiness(
         **counts,
@@ -1168,6 +1515,34 @@ def build_frozen_audit_artifact(
                 projection.overlaid_failed_customer_link_rows
             ),
         )
+        missing_ids = _projection_missing_record_ids(rows, projection)
+    else:
+        missing_ids = tuple(missing_record_ids)
+
+    # WP6 input-scope proof: the authoritative source count must equal the
+    # frozen snapshot count; the local pipeline then publishes exactly
+    # frozen+appended rows.  ``matched_output_rows`` is recomputed independently
+    # by occurrence-aware identity multiset (not len(rows) == len(rows)), so a
+    # future row-dropping change is actually caught.
+    appended_failures = (
+        tuple(projection.appended_failures) if include_failed_customer_links else ()
+    )
+    matched_output_rows = _matched_output_rows(items, appended_failures, rows)
+    input_scope = _input_scope(
+        source_rows=_snapshot_saas_count(evidence),
+        frozen_rows=int(counts["frozen_rows"]),
+        appended_input_rows=int(readiness.appended_failed_customer_link_rows),
+        output_rows=len(rows),
+        matched_output_rows=matched_output_rows,
+    )
+    readiness = replace(
+        readiness,
+        remote_incomplete_jobs=int(counts["remote_incomplete_jobs"]),
+        remote_unresolved_tasks=int(counts["remote_unresolved_tasks"]),
+        unaccounted_input_rows=int(input_scope["unaccounted_input_rows"]),
+        input_scope_proven=bool(input_scope["proven"]),
+        business_skip_rows=len(business_skips),
+    )
     artifact = FrozenAuditArtifact(
         business_date=token.business_date,
         tenant_id=str(run["tenant_id"]),
@@ -1189,7 +1564,15 @@ def build_frozen_audit_artifact(
         audit_response=audit_response,
         not_same_highlight=matching_policy.not_same_highlight,
     )
-    return FrozenArtifactBuild(readiness, artifact)
+    return FrozenArtifactBuild(
+        readiness,
+        artifact,
+        business_skips=tuple(business_skips),
+        input_scope=input_scope,
+        missing_record_ids=tuple(missing_ids),
+        unrecorded_business_skips=unrecorded_business_skips,
+        frozen_snapshot_id=int(snapshot["id"]),
+    )
 
 
 REVIEW_COLUMNS = (
@@ -1382,6 +1765,8 @@ def materialize_frozen_daily_run(
     output_path: Path | str,
     *,
     materializer: LegacyWorkbookMaterializer | None = None,
+    missing_price_exception: MissingPriceException | None = None,
+    thresholds: CompletenessThresholds | None = None,
 ) -> FinalizePublication:
     try:
         process_lock.acquire()
@@ -1399,6 +1784,31 @@ def materialize_frozen_daily_run(
             allow_unexpired_takeover=True,
             process_lock=process_lock,
         )
+        resolved_output = Path(output_path).resolve()
+        if run["state"] == "FINALIZED":
+            # WP6 I-8/§4.5: an already-finalized run is a pure durable reuse.
+            # Live evidence (late crawls / late failed links) must never rewrite
+            # or re-evaluate the frozen publication.
+            durable_metrics = _run_metrics(run)
+            prepared_path = str(run["final_output_path"] or "")
+            if prepared_path and prepared_path != str(resolved_output):
+                raise FrozenSnapshotConflict("daily run was already finalized for another output path")
+            if not resolved_output.is_file() or not run["final_manifest_hash"]:
+                raise FinalizeBlocked(
+                    "daily run is already finalized but its output/manifest evidence is missing"
+                )
+            reuse = MaterializationResult(
+                output_path=resolved_output,
+                manifest_path=resolved_output.with_name(resolved_output.name + ".manifest.json"),
+                input_manifest_sha256="",
+                manifest_sha256=str(run["final_manifest_hash"]),
+                workbook_sha256=_file_sha256(resolved_output),
+                row_count=int(durable_metrics.get("finalized_rows", 0) or 0),
+                reused=True,
+            )
+            return FinalizePublication(
+                _published_final_readiness(FinalizeReadiness(), durable_metrics), reuse
+            )
         built = build_frozen_audit_artifact(
             store,
             token,
@@ -1407,6 +1817,26 @@ def materialize_frozen_daily_run(
         )
         if not built.readiness.ready or built.artifact is None:
             raise FinalizeBlocked("frozen snapshot still has mandatory pending or invalid work", built.readiness)
+        # WP6: the one COMPLETE evaluator, shared with force-finalize.  A
+        # completeness-only BLOCKED is overridable only in the emergency
+        # observe mode (which logs loudly and records enforced=false).
+        decision = _assess_frozen_publication(
+            built,
+            thresholds=thresholds,
+            exception=missing_price_exception,
+            publication=True,
+        )
+        if should_block_publication(decision):
+            raise FinalizeBlocked(
+                f"{decision.reason_code or 'COMPLETE_INTEGRITY_BLOCKED'}: {decision.blocker_text}",
+                built.readiness,
+            )
+        if decision.blocked:
+            print(
+                "[completeness] WARNING: publishing under observe mode with "
+                f"state={decision.state} reason={decision.reason_code} counts={dict(decision.counts)}",
+                file=sys.stderr,
+            )
         publisher = materializer or LegacyWorkbookMaterializer()
         resolved_output = Path(output_path).resolve()
         current_run = store.get_run(business_date)
@@ -1419,6 +1849,16 @@ def materialize_frozen_daily_run(
             "final_failed_customer_link_rows": built.readiness.failed_customer_link_rows,
             "final_appended_failed_customer_link_rows": built.readiness.appended_failed_customer_link_rows,
             "final_page_price_required_rows": built.readiness.page_price_required_rows,
+            "final_remote_incomplete_jobs": built.readiness.remote_incomplete_jobs,
+            "final_unresolved_remote_tasks": built.readiness.remote_unresolved_tasks,
+            "final_unaccounted_input_rows": built.readiness.unaccounted_input_rows,
+            "frozen_snapshot_id": built.frozen_snapshot_id,
+            "completeness_mode": integrity_mode(),
+            **completeness_metrics(
+                decision,
+                frozen_snapshot_id=built.frozen_snapshot_id,
+                observed_at=datetime.now(UTC).isoformat(timespec="seconds"),
+            ),
         }
         prepared = store.prepare_finalization(
             token, str(resolved_output),
@@ -1426,7 +1866,13 @@ def materialize_frozen_daily_run(
             metrics=final_metrics, refresh_intent=not resolved_output.exists(),
         )
         intent = json.loads(prepared["metrics_json"] or "{}").get(FINALIZATION_INTENT_KEY)
-        result = publisher.materialize(built.artifact, resolved_output)
+        result = publisher.materialize(
+            built.artifact,
+            resolved_output,
+            completeness=completeness_metrics(
+                decision, frozen_snapshot_id=built.frozen_snapshot_id
+            )["completeness"],
+        )
         if prepared["state"] == "FINALIZED":
             if prepared["final_manifest_hash"] != result.manifest_sha256:
                 raise FrozenSnapshotConflict("daily run was already finalized with different output evidence")
@@ -1461,9 +1907,12 @@ class ForceFinalizeRejected(RuntimeError):
         error_type: str,
         message: str,
         readiness: FinalizeReadiness | None = None,
+        *,
+        reason_code: str | None = None,
     ) -> None:
         self.error_type = error_type
         self.readiness = readiness
+        self.reason_code = reason_code
         super().__init__(f"{error_type}: {message}")
 
 
@@ -1479,6 +1928,13 @@ class ForceFinalizePublication:
     frozen_snapshot_id: int | None
     output_path: Path | None
     forced: bool
+    # WP6 durable completeness state (additive; never a live recomputation).
+    state: str = STATE_COMPLETE
+    counts: Mapping[str, int] | None = None
+    thresholds: Mapping[str, int] | None = None
+    completeness: Mapping[str, Any] | None = None
+    exception_sha256: str | None = None
+    legacy_unverified: bool = False
 
 
 def _run_metrics(run: Mapping[str, Any]) -> dict[str, Any]:
@@ -1502,6 +1958,11 @@ def _published_final_readiness(
     if not all(key in metrics for key in fields.values()):
         return readiness
     return replace(readiness, **{field: metrics[key] for field, key in fields.items()})
+
+
+def _published_completeness(metrics: Mapping[str, Any]) -> CompletenessDecision:
+    """Reuse the durable publication state; legacy metrics are never COMPLETE."""
+    return assess_already_finalized(metrics)
 
 
 def _require_intent_mode(run: Mapping[str, Any] | None, *, forced: bool) -> None:
@@ -1530,14 +1991,16 @@ def _parse_remote_identity(identity: object) -> tuple[str | None, str | None]:
 
 
 def _collect_incomplete_tasks(store: DailyAuditStore, token: LeaseToken) -> tuple[dict[str, Any], ...]:
-    """Describe the in-flight Zhaoshang tasks force-finalize gives up waiting on.
+    """Describe the Zhaoshang tasks force-finalize gives up waiting on.
 
     Only durable evidence is recorded; nothing here mutates remote or crawl
-    state, cancels remote work, or fabricates results.
+    state, cancels remote work, or fabricates results.  WP3 additive: besides
+    in-flight remote jobs, every non-in-flight (terminal) job that still owns a
+    non-terminal crawl row is listed too, so the force-finalize blocker count
+    always has a matching per-item manifest and a stranded row can never be
+    accepted without an explicit entry.
     """
-    inflight_jobs = store.list_remote_jobs(token, states=set(INFLIGHT_REMOTE_STATES))
-    if not inflight_jobs:
-        return ()
+    inflight_states = set(INFLIGHT_REMOTE_STATES)
     unfinished_crawls: dict[int, list[Mapping[str, Any]]] = {}
     for crawl in store.list_crawl_work(token):
         if crawl.get("remote_job_id") is None:
@@ -1545,58 +2008,103 @@ def _collect_incomplete_tasks(store: DailyAuditStore, token: LeaseToken) -> tupl
         if normalize_cell_str(crawl.get("state")) in {"SUCCESS", "NO_RESULT", "TERMINAL_FAILED"}:
             continue
         unfinished_crawls.setdefault(int(crawl["remote_job_id"]), []).append(crawl)
-    tasks: list[dict[str, Any]] = []
-    for job in inflight_jobs:
-        items = unfinished_crawls.get(int(job["id"]), [])
-        if not items:
-            continue
+
+    def build_task(job: Mapping[str, Any], items: list[Mapping[str, Any]], task_kind: str) -> dict[str, Any]:
         try:
             payload = json.loads(str(job.get("payload_json") or ""))
         except (TypeError, ValueError):
             payload = None
         task_id, task_number = _parse_remote_identity(job.get("remote_identity"))
-        tasks.append(
-            {
-                "remote_job_id": int(job["id"]),
-                "logical_key": job.get("logical_key"),
-                "task_name": job.get("task_name"),
-                "mall_code": job.get("mall_key"),
-                "task_id": task_id,
-                "task_number": task_number,
-                "remote_identity": job.get("remote_identity"),
-                "remote_state": job.get("state"),
-                "error_text": job.get("error_text"),
-                "expected_subtask_count": len(payload) if isinstance(payload, list) else None,
-                "crawl_item_count": len(items),
-                "crawl_items": [
-                    {
-                        "crawl_work_id": int(crawl["id"]),
-                        "source_id": crawl.get("source_id"),
-                        "sku_id": crawl.get("sku_id"),
-                        "exact_url": crawl.get("exact_url"),
-                        "mall_code": crawl.get("mall_key"),
-                        "crawl_state": crawl.get("state"),
-                    }
-                    for crawl in items
-                ],
-            }
-        )
+        return {
+            "task_kind": task_kind,
+            "remote_job_id": int(job["id"]),
+            "logical_key": job.get("logical_key"),
+            "task_name": job.get("task_name"),
+            "mall_code": job.get("mall_key"),
+            "task_id": task_id,
+            "task_number": task_number,
+            "remote_identity": job.get("remote_identity"),
+            "remote_state": job.get("state"),
+            "error_text": job.get("error_text"),
+            "expected_subtask_count": len(payload) if isinstance(payload, list) else None,
+            "crawl_item_count": len(items),
+            "crawl_items": [
+                {
+                    "crawl_work_id": int(crawl["id"]),
+                    "source_id": crawl.get("source_id"),
+                    "sku_id": crawl.get("sku_id"),
+                    "exact_url": crawl.get("exact_url"),
+                    "mall_code": crawl.get("mall_key"),
+                    "crawl_state": crawl.get("state"),
+                }
+                for crawl in items
+            ],
+        }
+
+    tasks: list[dict[str, Any]] = []
+    seen_job_ids: set[int] = set()
+    for job in store.list_remote_jobs(token, states=inflight_states):
+        items = unfinished_crawls.get(int(job["id"]), [])
+        if not items:
+            continue
+        tasks.append(build_task(job, items, "inflight_remote"))
+        seen_job_ids.add(int(job["id"]))
+    # Terminal (non-harvestable) jobs with leftover crawl rows: the strand can
+    # never be resolved by a later harvest, so it must be visible here.
+    if unfinished_crawls:
+        all_jobs = {int(job["id"]): job for job in store.list_remote_jobs(token)}
+        for job_id in sorted(unfinished_crawls):
+            if job_id in seen_job_ids:
+                continue
+            job = all_jobs.get(job_id)
+            if job is None:
+                continue
+            if normalize_cell_str(job.get("state")) in inflight_states:
+                continue
+            tasks.append(
+                build_task(job, unfinished_crawls[job_id], "terminal_job_unresolved_crawl")
+            )
     return tuple(tasks)
 
 
 def _already_finalized_publication(run: Mapping[str, Any]) -> ForceFinalizePublication:
+    """Idempotent publication result built from durable metrics only.
+
+    WP6: never recompute a COMPLETE from live state — reuse the durable
+    completeness state, and treat a legacy metrics payload as
+    COMPLETE_LEGACY_UNVERIFIED (never silently COMPLETE).
+    """
     metrics = _run_metrics(run)
+    decision = _published_completeness(metrics)
+    counts = dict(decision.counts)
+    readiness = FinalizeReadiness(
+        missing_page_price_rows=int(counts.get("missing_price_rows", 0)),
+        frozen_missing_page_price_rows=int(counts.get("missing_price_rows", 0)),
+        remote_incomplete_jobs=int(counts.get("remote_incomplete", 0)),
+        remote_unresolved_tasks=int(counts.get("unresolved_remote_tasks", 0)),
+        unaccounted_input_rows=int(counts.get("unaccounted_input_rows", 0)),
+        input_scope_proven=bool(decision.input_scope.get("proven", True)),
+    )
+    exception_sha = None
+    if decision.exception_digest is not None:
+        exception_sha = decision.exception_digest.get("id")
     return ForceFinalizePublication(
-        readiness=FinalizeReadiness(),
+        readiness=readiness,
         materialization=None,
-        forced_incomplete_count=int(metrics.get("forced_incomplete_item_count", metrics.get("forced_incomplete_count", 0)) or 0),
-        remote_incomplete_job_count=int(metrics.get("remote_incomplete_job_count", 0) or 0),
-        blocker_count=int(metrics.get("blocker_count", 0) or 0),
+        forced_incomplete_count=int(counts.get("missing_price_rows", 0)),
+        remote_incomplete_job_count=int(counts.get("remote_incomplete", 0)),
+        blocker_count=sum(int(value) for value in counts.values()),
         incomplete_tasks=(),
         already_finalized=True,
         frozen_snapshot_id=int(run["frozen_snapshot_id"]) if run.get("frozen_snapshot_id") is not None else None,
         output_path=Path(str(run["final_output_path"])) if run.get("final_output_path") else None,
         forced=bool(metrics.get("force_finalize", False)),
+        state=decision.state,
+        counts=counts,
+        thresholds=dict(decision.thresholds),
+        completeness=decision.as_completeness_block(),
+        exception_sha256=str(exception_sha) if exception_sha else None,
+        legacy_unverified=decision.state == STATE_COMPLETE_LEGACY_UNVERIFIED,
     )
 
 
@@ -1610,19 +2118,38 @@ def materialize_forced_frozen_daily_run(
     accept_unresolved_crawl: bool = False,
     expected_missing_page_price_rows: int | None = None,
     materializer: LegacyWorkbookMaterializer | None = None,
+    # WP6 frozen-count thresholds and the operator missing-price exception.
+    max_remote_incomplete: int = 0,
+    max_unresolved_remote_tasks: int = 0,
+    max_unaccounted_input_rows: int = 0,
+    max_missing_price_rows: int = 0,
+    missing_price_exception: MissingPriceException | None = None,
+    expected_exception_sha256: str | None = None,
+    expected_exception_count: int | None = None,
 ) -> ForceFinalizePublication:
-    """Publish the formal final workbook while tolerating bounded remote long tail.
+    """Publish the formal final workbook through the one COMPLETE evaluator.
 
-    Preconditions: the day must already be frozen, no production writer may be
-    active, and every remaining blocker must be an already-submitted Zhaoshang
-    crawl/remote item.  ``max_incomplete`` bounds the number of business rows
-    without a crawl result; in-flight remote jobs are counted separately.
-    Rows without crawl results keep the existing writer "no result" semantics;
-    nothing is fabricated, and the durable remote state survives untouched as
-    history.
+    The historical ``max_incomplete`` / ``accept_unresolved_crawl`` knobs are
+    deprecated and can never relax the WP6 gates: a missing-price gap needs a
+    validated operator exception (COMPLETE_WITH_EXCEPTIONS) and remote /
+    unaccounted gaps are never excusable.  Legacy arguments only size the
+    recorded evidence.
     """
     if max_incomplete < 0:
         raise ValueError("max_incomplete must be zero or positive")
+    thresholds = CompletenessThresholds(
+        max_remote_incomplete=max_remote_incomplete,
+        max_unresolved_remote_tasks=max_unresolved_remote_tasks,
+        max_unaccounted_input_rows=max_unaccounted_input_rows,
+        max_missing_price_rows=max_missing_price_rows,
+    )
+    if max_incomplete != 10 or accept_unresolved_crawl:
+        print(
+            "[completeness] WARNING: deprecated force-finalize arguments "
+            f"(max_incomplete={max_incomplete}, accept_unresolved_crawl={accept_unresolved_crawl}) "
+            "no longer relax the COMPLETE gates; a missing-price exception is required.",
+            file=sys.stderr,
+        )
     resolved_output = Path(output_path).resolve()
     run = store.get_run(business_date)
     if run is None or run.get("frozen_snapshot_id") is None:
@@ -1678,15 +2205,6 @@ def materialize_forced_frozen_daily_run(
                 "frozen artifact could not be built",
                 readiness,
             )
-        blockers = {
-            name: getattr(readiness, name)
-            for name in NON_TOLERABLE_BLOCKERS
-            if getattr(readiness, name)
-            and not (
-                accept_unresolved_crawl
-                and name in OPERATOR_FORCE_TOLERABLE_BLOCKERS
-            )
-        }
         if not recovering_published and expected_missing_page_price_rows is not None and (
             readiness.missing_page_price_rows != expected_missing_page_price_rows
         ):
@@ -1695,38 +2213,75 @@ def materialize_forced_frozen_daily_run(
                 "missing page-price row count changed after operator confirmation",
                 readiness,
             )
-        if blockers and not recovering_published:
-            rendered = ", ".join(f"{name}={value}" for name, value in sorted(blockers.items()))
-            raise ForceFinalizeRejected(
-                "FORCE_FINALIZE_BLOCKED",
-                f"non-tolerable blockers remain: {rendered}",
-                readiness,
+        if recovering_published:
+            # Idempotent retry of an already-materialized publication: reuse the
+            # durable intent state and PROVE the rebuilt evidence is identical.
+            intent_metrics = _run_metrics(run).get(FINALIZATION_INTENT_KEY, {}).get("metrics", {})
+            intent_decision = decision_from_metrics(intent_metrics)
+            current_counts = _counts_from_readiness(readiness)
+            if intent_decision is None:
+                # Legacy intent without completeness evidence (deploy window):
+                # publish as legacy unverified exactly as recorded, never as
+                # COMPLETE and never with invented completeness.
+                decision = replace(
+                    legacy_decision(),
+                    counts=current_counts,
+                    input_scope=dict(built.input_scope or {}),
+                    business_skips=tuple(built.business_skips),
+                    unrecorded_business_skips=int(built.unrecorded_business_skips),
+                )
+            else:
+                if dict(intent_decision.counts) != current_counts:
+                    raise ForceFinalizeRejected(
+                        REASON_FORCE_FINALIZE_RECOVERY_EVIDENCE_DRIFT,
+                        "rebuilt completeness counts differ from the published "
+                        f"finalization intent: rebuilt={current_counts} "
+                        f"intent={dict(intent_decision.counts)}",
+                        readiness,
+                        reason_code=REASON_FORCE_FINALIZE_RECOVERY_EVIDENCE_DRIFT,
+                    )
+                if missing_price_exception is not None:
+                    intent_exception = (intent_decision.exception_digest or {}).get("id")
+                    rebuilt_exception = f"sha256:{missing_price_exception.manifest_sha256}"
+                    if intent_exception != rebuilt_exception:
+                        raise ForceFinalizeRejected(
+                            REASON_FORCE_FINALIZE_RECOVERY_EVIDENCE_DRIFT,
+                            "rebuilt missing-price exception differs from the published intent",
+                            readiness,
+                            reason_code=REASON_FORCE_FINALIZE_RECOVERY_EVIDENCE_DRIFT,
+                        )
+                decision = intent_decision
+        else:
+            decision = _assess_frozen_publication(
+                built,
+                thresholds=thresholds,
+                exception=missing_price_exception,
+                publication=True,
+                excluded_blockers=COUNT_MAPPED_BLOCKERS,
+                expected_exception_sha256=expected_exception_sha256,
+                expected_exception_count=expected_exception_count,
             )
-        # Business threshold: at most N data rows may lack a crawl result.
-        # In-flight remote jobs are recorded separately and never consume the
-        # item budget.
-        item_count = (
-            readiness.missing_page_price_rows
-            if accept_unresolved_crawl
-            else readiness.crawl_awaiting_remote
-        )
-        remote_job_count = (
-            readiness.remote_pending + readiness.remote_manual + readiness.remote_invalid
-            if accept_unresolved_crawl
-            else readiness.remote_awaiting_remote
-        )
+            if should_block_publication(decision):
+                raise ForceFinalizeRejected(
+                    _force_legacy_error_type(
+                        decision,
+                        max_incomplete=max_incomplete,
+                        accept_unresolved_crawl=accept_unresolved_crawl,
+                    ),
+                    f"{decision.reason_code}: {decision.blocker_text}",
+                    readiness,
+                    reason_code=decision.reason_code,
+                )
+            if decision.blocked:
+                print(
+                    "[completeness] WARNING: force-finalize publishing under observe mode "
+                    f"state={decision.state} reason={decision.reason_code} counts={dict(decision.counts)}",
+                    file=sys.stderr,
+                )
+        counts = dict(decision.counts)
+        item_count = int(counts.get("missing_price_rows", 0))
+        remote_job_count = int(counts.get("remote_incomplete", 0))
         blocker_count = item_count + remote_job_count
-        if item_count > max_incomplete and not recovering_published:
-            raise ForceFinalizeRejected(
-                (
-                    "MISSING_PRICE_LIMIT_EXCEEDED"
-                    if accept_unresolved_crawl
-                    else "FORCE_FINALIZE_INCOMPLETE_LIMIT_EXCEEDED"
-                ),
-                f"tolerable incomplete items {item_count} (plus {remote_job_count} in-flight remote jobs)"
-                f" exceed max_incomplete {max_incomplete}",
-                readiness,
-            )
         incomplete_tasks = _collect_incomplete_tasks(store, token)
         publisher = materializer or LegacyWorkbookMaterializer()
         final_metrics = {
@@ -1741,6 +2296,7 @@ def materialize_forced_frozen_daily_run(
             "force_finalize_max_incomplete": max_incomplete,
             "force_finalize_actual_incomplete": item_count,
             "force_finalize_accept_unresolved_crawl": accept_unresolved_crawl,
+            "force_finalize_thresholds": thresholds.as_dict(),
             "missing_page_price_rows": readiness.missing_page_price_rows,
             "page_price_required_rows": readiness.page_price_required_rows,
             "final_missing_page_price_rows": readiness.missing_page_price_rows,
@@ -1748,11 +2304,21 @@ def materialize_forced_frozen_daily_run(
             "final_failed_customer_link_rows": readiness.failed_customer_link_rows,
             "final_appended_failed_customer_link_rows": readiness.appended_failed_customer_link_rows,
             "final_page_price_required_rows": readiness.page_price_required_rows,
+            "final_remote_incomplete_jobs": readiness.remote_incomplete_jobs,
+            "final_unresolved_remote_tasks": readiness.remote_unresolved_tasks,
+            "final_unaccounted_input_rows": readiness.unaccounted_input_rows,
             "force_finalize_reason": FORCE_FINALIZE_REASON,
             "frozen_snapshot_id": int(run["frozen_snapshot_id"]),
             "frozen_row_count": readiness.frozen_rows,
             "blocker_summary_at_force_finalize": asdict(readiness),
+            "completeness_mode": integrity_mode(),
+            "forced_recovering_published": bool(recovering_published),
             FORCE_FINALIZE_INCOMPLETE_TASKS_KEY: [dict(task) for task in incomplete_tasks],
+            **completeness_metrics(
+                decision,
+                frozen_snapshot_id=int(run["frozen_snapshot_id"]),
+                observed_at=datetime.now(UTC).isoformat(timespec="seconds"),
+            ),
         }
         prepared = store.prepare_finalization(
             token, str(resolved_output),
@@ -1760,7 +2326,13 @@ def materialize_forced_frozen_daily_run(
             metrics=final_metrics, refresh_intent=not resolved_output.exists(),
         )
         intent = json.loads(prepared["metrics_json"] or "{}").get(FINALIZATION_INTENT_KEY)
-        result = publisher.materialize(built.artifact, resolved_output)
+        result = publisher.materialize(
+            built.artifact,
+            resolved_output,
+            completeness=completeness_metrics(
+                decision, frozen_snapshot_id=built.frozen_snapshot_id
+            )["completeness"],
+        )
         if intent is None or result.input_manifest_sha256 != intent["input_manifest_hash"]:
             raise FrozenSnapshotConflict("published workbook differs from prepared finalization intent")
         published_metrics = intent["metrics"]
@@ -1769,6 +2341,9 @@ def materialize_forced_frozen_daily_run(
         store.commit_finalization(
             token, str(resolved_output), result.manifest_sha256, published_metrics,
         )
+        exception_sha = None
+        if decision.exception_digest is not None:
+            exception_sha = decision.exception_digest.get("id")
         return ForceFinalizePublication(
             readiness=FinalizeReadiness(**published_metrics["blocker_summary_at_force_finalize"]),
             materialization=result,
@@ -1780,6 +2355,12 @@ def materialize_forced_frozen_daily_run(
             frozen_snapshot_id=int(run["frozen_snapshot_id"]),
             output_path=result.output_path,
             forced=True,
+            state=decision.state,
+            counts=dict(decision.counts),
+            thresholds=dict(decision.thresholds),
+            completeness=published_metrics.get("completeness"),
+            exception_sha256=str(exception_sha) if exception_sha else None,
+            legacy_unverified=decision.state == STATE_COMPLETE_LEGACY_UNVERIFIED,
         )
     finally:
         if token is not None:

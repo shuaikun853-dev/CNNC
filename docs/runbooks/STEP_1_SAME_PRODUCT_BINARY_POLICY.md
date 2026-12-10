@@ -1,4 +1,4 @@
-﻿# 第一步同款二分类策略（attributes_binary_v1）
+# 第一步同款二分类策略（attributes_binary_v1）
 
 > 本文件是 `attributes_binary_v1` 短提示词二分类策略的运维手册。它不授权任何生产写入；驳回/通过/补推仍按 `AGENTS.md` 的窄例外单独授权。策略开关与生效日只决定**新创建**的第一步批次是否使用新策略。
 
@@ -21,7 +21,7 @@
 | `policy_version` | 只接受 `attributes_binary_v1` | 其他值=配置错误 |
 | `effective_business_date` | 生效业务日（`YYYY-MM-DD`） | 启用时必须填；缺失/非法=配置错误 |
 | `request_timeout_seconds` | 单请求上限 | ≤180 |
-| `max_concurrency` | 模型并发 | ≤4 |
+| `max_concurrency` | 模型并发 | **≤12（代码硬上限，唯一权威）**；策略/部署配置超过 12 或非法值 → 启动即失败；canary/首批上线仍建议 ≤4 |
 | `batch_size` | 必须 1（一条候选一请求） | 非 1=配置错误 |
 | `max_attempts` | 每唯一输入总 HTTP 次数 | ≤3 |
 | `max_elapsed_seconds` | 每唯一输入累计主动等待 | ≤300 |
@@ -38,10 +38,10 @@
 
 ## 3. 等待与重试
 
-- 新策略模型阶段：`model_timeout_seconds=180`，实际等待 = `min(180s, tick 剩余, 本输入剩余)`。\n- **每次调度尝试只发 1 次 HTTP**；同一输入总次数（≤3）与累计等待（≤300s）由持久化调度统一限制，适配器内不再嵌套重试。一次性文件入口同样只有一层重试。\n- 模型返回后按单调时钟重新核对截止时间；超时返回记技术失败，不能记 SUCCESS。\n- 遇到 429 停止本轮继续派发新批次（在途批次照常结算），不在本轮立即重试。
+- 新策略模型阶段：`model_timeout_seconds=180`，实际等待 = `min(180s, tick 剩余, 本输入剩余)`。\n- **每次调度尝试只发 1 次 HTTP**；同一输入总次数（≤3）与累计等待（≤300s）由持久化调度统一限制，适配器内不再嵌套重试。一次性文件入口同样只有一层重试。\n- 模型返回后按单调时钟重新核对截止时间；超时返回记技术失败，不能记 SUCCESS。\n- 遇到 429 立即停止本 tick 继续派发新批次（在途批次照常结算），并写入**跨 tick 持久熔断**（记录 Retry-After、按 60→300s 退避、期满单探针、成功后渐进放量）；下一 tick 不得以旧并发全速重来。所有模型入口（tick / recover-model / 文件入口 / CLI）共用同一门禁与熔断。
 - Detail / 招商局仍用各自既有超时（`external_timeout_seconds` 默认 60s），不被放大。
 - 每唯一输入最多 3 次 HTTP、累计主动等待 ≤300s，跨 tick 持久化；HTTP worker 内不再嵌套 3 次重试。
-- 并发收尾使用**一个共享 deadline**（`effective_model_timeout_seconds + 5`）；仍存活 worker 的批次按**不可重试技术失败**结算（`ModelSettleDeadlineExceeded`），不接纳迟到成功、不越过租约写状态。
+- 并发收尾使用**一个共享 deadline**（`effective_model_timeout_seconds + 5`）；仍存活 worker 的批次不接纳迟到成功、不越过租约写状态，并以**可重试技术失败**（`MODEL_LATE_RESPONSE` / settle deadline exceeded，`retryable=1`）落库，由下一次 punctual 重试幂等恢复，不永久人工失败。
 - 403/405/验证码/429/登录限制：停止新请求并保留状态；不换代理、不绕限制。
 
 ## 4. 缓存与证据

@@ -25,6 +25,7 @@ from app.services.cnnc_saas_snapshot_adapter import (
     MAX_CUSTOMER_PAGE_SIZE,
     MAX_SAAS_PAGE_SIZE,
     CnncSaasSnapshotAdapter,
+    SnapshotConsistencyDrift,
     SnapshotFetchPolicy,
 )
 from app.services.customer_price_semantics import (
@@ -116,7 +117,13 @@ from app.services.saas_audit_core import (
 from app.services.same_product_match_policy import (
     BINARY_POLICY_VERSION,
     LEGACY_POLICY,
+    SameProductPolicy,
     load_same_product_policy,
+)
+from app.services.model_execution_gate import (
+    HARD_MODEL_MAX_CONCURRENCY,
+    get_gate,
+    model_scope,
 )
 from app.workflows.incremental_price_audit import (
     CrawlMember,
@@ -143,10 +150,25 @@ from app.workflows.incremental_price_audit_finalize import (
     materialize_frozen_review,
     materialize_forced_frozen_daily_run,
 )
+from app.services.completion_integrity import (
+    CompletenessThresholds,
+    MissingPriceException,
+    MissingPriceExceptionError,
+    STATE_COMPLETE,
+    STATE_COMPLETE_WITH_EXCEPTIONS,
+    STATE_BLOCKED,
+    STATE_ACTIVE,
+    STATE_WAITING_USER,
+    assess_already_finalized,
+    completeness_metrics,
+    decision_from_metrics,
+    integrity_mode,
+    load_missing_price_exception,
+)
 from scripts import cnnc_auth_refresh
 from scripts.audit_saas_excel_file import call_detail_api
 from scripts.auth_manager import AuthManager, _payload_is_auth_failure
-from scripts.cnnc_auth_core import AT_COOKIE_RE, CnncAuthProvider
+from scripts.cnnc_auth_core import AT_COOKIE_RE, CnncAuthError, CnncAuthProvider
 from scripts.curl_utils import load_curl_command
 from app.services.title_match_model_adapter import (
     ModelConfigurationError,
@@ -220,6 +242,19 @@ class RuntimeConfigurationError(RuntimeError):
     pass
 
 
+class CnncAuthUnavailable(RuntimeError):
+    """Tick-level CNNC auth outage (retryable, auth-paused, never terminal).
+
+    Raised by the detail worker when a 401/3333 survives a bounded re-verify.
+    The durable stage classifier must treat this as an auth-paused condition,
+    not as a deterministic per-row failure: one global outage must not convert
+    every touched DETAIL row into TERMINAL_FAILED.
+    """
+
+
+
+
+
 @dataclass(frozen=True)
 class RuntimePaths:
     business_date: str
@@ -237,6 +272,10 @@ class RuntimeResult:
     publication_blocked: str | None = None
     publication_error_type: str | None = None
     lock_conflict: Mapping[str, Any] | None = None
+    #: WP6 durable completeness state from the frozen publication (None when the
+    #: command did not publish/observe a finalized run).  Additive default keeps
+    #: every legacy caller/mock working.
+    final_completeness: Mapping[str, Any] | None = None
 
 
 def business_date_in_shanghai(now: datetime | None = None) -> str:
@@ -322,6 +361,22 @@ def _record_recovery_event(paths: RuntimePaths, result: Mapping[str, Any]) -> No
         "recovered",
         "skipped",
         "failed",
+        # WP6 completeness evidence on recovery/force events (counts only; no
+        # record ids / PII).  These keys were previously dropped, which lost the
+        # accepted-gap audit trail from BATCH_STATE.
+        "state",
+        "final_state",
+        "remote_incomplete_jobs",
+        "unresolved_remote_tasks",
+        "unaccounted_input_rows",
+        "missing_page_price_rows",
+        "max_remote_incomplete",
+        "max_unresolved_remote_tasks",
+        "max_unaccounted_input_rows",
+        "max_missing_price_rows",
+        "exception_sha256",
+        "exception_rows",
+        "enforced",
     ):
         if key in result:
             safe_event[key] = result[key]
@@ -400,16 +455,45 @@ def run_model_recovery_command(
     timeout_seconds: float = 300.0,
 ) -> dict[str, Any]:
     paths = runtime_paths(business_date, runtime_root)
-    result = run_model_recovery(
-        state_path=paths.state_path,
-        lock_path=paths.lock_path,
+    # WP2: recover-model is a model entry point and must obey the same gate,
+    # the same durable 429 breaker, the same hard concurrency ceiling and a
+    # hard budget reservation.  Never grant the whole remaining window: hold a
+    # tail so the call can checkpoint/release its lease after the HTTP attempt.
+    timeout_seconds = float(timeout_seconds)
+    reserve_seconds = min(120.0, max(0.0, timeout_seconds) / 2.0)
+    effective_timeout = max(1.0, timeout_seconds - reserve_seconds)
+    gate = get_gate()
+    gate.configure(limit=HARD_MODEL_MAX_CONCURRENCY)
+    batch_key = "recover-model:" + ",".join(
+        str(int(value)) for value in sorted(int(v) for v in stage_work_ids)
+    )
+    with model_scope(
+        source="recover-model",
         business_date=business_date,
-        stage_work_ids=stage_work_ids,
-        model_batch=_model_batch_worker,
+        batch_key=batch_key,
+        row_count=len(stage_work_ids),
+        run_dir=paths.run_dir,
+        deadline_monotonic=monotonic_time.monotonic() + timeout_seconds,
         model_name=_configured_model_name(),
-        model_prompt_version=TITLE_MATCH_PROMPT_VERSION,
-        model_schema_version=TITLE_MATCH_SCHEMA_VERSION,
-        timeout_seconds=timeout_seconds,
+    ):
+        result = run_model_recovery(
+            state_path=paths.state_path,
+            lock_path=paths.lock_path,
+            business_date=business_date,
+            stage_work_ids=stage_work_ids,
+            model_batch=_model_batch_worker,
+            model_name=_configured_model_name(),
+            model_prompt_version=TITLE_MATCH_PROMPT_VERSION,
+            model_schema_version=TITLE_MATCH_SCHEMA_VERSION,
+            timeout_seconds=effective_timeout,
+        )
+    result.setdefault(
+        "model_budget",
+        {
+            "requested_timeout_seconds": timeout_seconds,
+            "effective_timeout_seconds": effective_timeout,
+            "reserved_tail_seconds": reserve_seconds,
+        },
     )
     _record_recovery_event(paths, result)
     return _attach_recovery_closeout(paths, result)
@@ -707,6 +791,38 @@ def run_review_export_command(
     return result
 
 
+def _record_finalization_state(
+    paths: RuntimePaths,
+    *,
+    outcome: str,
+    snapshot_id: int | None,
+    completeness: Mapping[str, Any] | None = None,
+    blocked: str | None = None,
+    command: str = "force-finalize",
+    output_path: Path | None = None,
+) -> None:
+    """Write the managed BATCH_STATE block immediately after a force command.
+
+    WP6: the force-finalize command must not wait for the next tick/closeout to
+    publish its state (the next tick is an idempotent ALREADY_FINALIZED no-op
+    that previously rewrote the accepted gaps to COMPLETE).
+    """
+    summary = TickSummary(outcome, (), {}, {}, snapshot_id)
+    result = RuntimeResult(
+        summary,
+        publication_blocked=blocked,
+        publication_error_type=blocked,
+        final_completeness=completeness,
+    )
+    _record_batch_result(
+        paths,
+        result,
+        command=command,
+        enable_zhaoshang=False,
+        output_path=output_path or paths.final_output_path,
+    )
+
+
 def run_force_finalize_command(
     *,
     business_date: str,
@@ -715,12 +831,21 @@ def run_force_finalize_command(
     output_path: Path | str | None = None,
     accept_unresolved_crawl: bool = False,
     expected_missing_page_price_rows: int | None = None,
+    max_remote_incomplete: int = 0,
+    max_unresolved_remote_tasks: int = 0,
+    max_unaccounted_input_rows: int = 0,
+    max_missing_price_rows: int = 0,
+    missing_price_exception: MissingPriceException | None = None,
+    missing_price_exception_path: Path | str | None = None,
+    expected_exception_sha256: str | None = None,
+    expected_exception_count: int | None = None,
 ) -> dict[str, Any]:
-    """Guarded force-finalize: publish the formal final despite remote long tail.
+    """Guarded force-finalize through the shared COMPLETE evaluator.
 
     The command never creates or cancels remote tasks and makes no network
-    calls; it only reads durable state, reuses the formal final writer, and
-    records the force audit metadata on the daily run.
+    calls; it only reads durable state, publishes through the formal writer, and
+    records the durable completeness evidence.  A missing-price gap needs a
+    validated operator exception; remote/unaccounted gaps are never excusable.
     """
     paths = runtime_paths(business_date, runtime_root)
     resolved_output = (
@@ -733,7 +858,26 @@ def run_force_finalize_command(
             "business_date": business_date,
             "output_path": str(resolved_output.resolve()),
             "finalized": False,
+            "state": "BLOCKED",
         }
+    if missing_price_exception is None and missing_price_exception_path is not None:
+        try:
+            missing_price_exception = load_missing_price_exception(
+                missing_price_exception_path,
+                expected_sha256=expected_exception_sha256,
+                expected_count=expected_exception_count,
+            )
+        except MissingPriceExceptionError as exc:
+            return {
+                "outcome": exc.reason_code,
+                "error_type": exc.reason_code,
+                "business_date": business_date,
+                "output_path": str(resolved_output.resolve()),
+                "error": str(exc),
+                "blockers": {},
+                "finalized": False,
+                "state": "BLOCKED",
+            }
     store = DailyAuditStore(paths.state_path)
     try:
         publication = materialize_forced_frozen_daily_run(
@@ -744,6 +888,13 @@ def run_force_finalize_command(
             max_incomplete=max_incomplete,
             accept_unresolved_crawl=accept_unresolved_crawl,
             expected_missing_page_price_rows=expected_missing_page_price_rows,
+            max_remote_incomplete=max_remote_incomplete,
+            max_unresolved_remote_tasks=max_unresolved_remote_tasks,
+            max_unaccounted_input_rows=max_unaccounted_input_rows,
+            max_missing_price_rows=max_missing_price_rows,
+            missing_price_exception=missing_price_exception,
+            expected_exception_sha256=expected_exception_sha256,
+            expected_exception_count=expected_exception_count,
         )
     except ForceFinalizeRejected as exc:
         blockers: dict[str, int] = {}
@@ -752,18 +903,37 @@ def run_force_finalize_command(
                 value = int(getattr(exc.readiness, name))
                 if value:
                     blockers[name] = value
+        _record_finalization_state(
+            paths,
+            outcome="FORCE_FINALIZE_REJECTED",
+            snapshot_id=None,
+            blocked=(
+                f"{getattr(exc, 'reason_code', None)}: {exc.error_type}"
+                if getattr(exc, "reason_code", None)
+                else exc.error_type
+            ),
+            output_path=resolved_output,
+        )
         return {
             "outcome": exc.error_type,
             "error_type": exc.error_type,
+            "reason_code": getattr(exc, "reason_code", None),
             "business_date": business_date,
             "output_path": str(resolved_output.resolve()),
             "max_incomplete": max_incomplete,
             "accept_unresolved_crawl": accept_unresolved_crawl,
             "blockers": blockers,
             "finalized": False,
+            "state": "BLOCKED",
+            "thresholds": {
+                "max_remote_incomplete": max_remote_incomplete,
+                "max_unresolved_remote_tasks": max_unresolved_remote_tasks,
+                "max_unaccounted_input_rows": max_unaccounted_input_rows,
+                "max_missing_price_rows": max_missing_price_rows,
+            },
         }
     if publication.already_finalized:
-        return {
+        result = {
             "outcome": "ALREADY_FINALIZED",
             "business_date": business_date,
             "frozen_snapshot_id": publication.frozen_snapshot_id,
@@ -776,7 +946,22 @@ def run_force_finalize_command(
             "forced": publication.forced,
             "manifest_recorded": True,
             "finalized": True,
+            "state": publication.state,
+            "counts": dict(publication.counts or {}),
+            "thresholds": dict(publication.thresholds or {}),
+            "exception_sha256": publication.exception_sha256,
+            "already_finalized": True,
+            "legacy_unverified": publication.legacy_unverified,
+            "enforced": not publication.legacy_unverified,
         }
+        _record_finalization_state(
+            paths,
+            outcome="ALREADY_FINALIZED",
+            snapshot_id=publication.frozen_snapshot_id,
+            completeness=publication.completeness,
+            output_path=Path(result["output_path"]),
+        )
+        return result
     materialization = publication.materialization
     assert materialization is not None
     result = {
@@ -794,7 +979,18 @@ def run_force_finalize_command(
         "finalized": True,
         "remote_calls": 0,
         "add_calls": 0,
+        "state": publication.state,
+        "counts": dict(publication.counts or {}),
+        "thresholds": dict(publication.thresholds or {}),
+        "exception_sha256": publication.exception_sha256,
     }
+    _record_finalization_state(
+        paths,
+        outcome="FORCE_FINALIZED",
+        snapshot_id=publication.frozen_snapshot_id,
+        completeness=publication.completeness,
+        output_path=materialization.output_path,
+    )
     _record_recovery_event(paths, result)
     return result
 
@@ -809,8 +1005,9 @@ def _batch_state_block(
     blocker: str,
     completed_actions: str,
     next_action: str,
+    completeness: Mapping[str, Any] | None = None,
 ) -> str:
-    return "\n".join((
+    lines = [
         _BATCH_STATE_START,
         f"status: {status}",
         "step: STEP_1_PRICE_AUDIT",
@@ -821,10 +1018,45 @@ def _batch_state_block(
         f"output: {output_path.resolve()}",
         f"blocker: {blocker}",
         f"next_action: {next_action}",
+    ]
+    if completeness is not None:
+        # WP6: the managed block self-describes the publication integrity.  Only
+        # counts/thresholds/exception digest go here (record ids live in
+        # metrics/manifest), so a heartbeat does not churn the snapshot history.
+        counts = completeness.get("counts") if isinstance(completeness, Mapping) else {}
+        thresholds = completeness.get("thresholds") if isinstance(completeness, Mapping) else {}
+        counts = counts if isinstance(counts, Mapping) else {}
+        thresholds = thresholds if isinstance(thresholds, Mapping) else {}
+        basis = str(completeness.get("basis") or "frozen_publication")
+        snapshot_id = completeness.get("counts_snapshot_id")
+        lines.append(
+            "integrity: "
+            f"missing_price_rows={int(counts.get('missing_price_rows', 0) or 0)}/{int(thresholds.get('max_missing_price_rows', 0) or 0)}; "
+            f"remote_incomplete={int(counts.get('remote_incomplete', 0) or 0)}/{int(thresholds.get('max_remote_incomplete', 0) or 0)}; "
+            f"unresolved_remote_tasks={int(counts.get('unresolved_remote_tasks', 0) or 0)}/{int(thresholds.get('max_unresolved_remote_tasks', 0) or 0)}; "
+            f"unaccounted_input_rows={int(counts.get('unaccounted_input_rows', 0) or 0)}/{int(thresholds.get('max_unaccounted_input_rows', 0) or 0)}; "
+            f"business_skip_rows={int(completeness.get('business_skip_rows', 0) or 0)}; "
+            f"snapshot={snapshot_id if snapshot_id is not None else 'none'}; basis={basis}; "
+            f"state={completeness.get('state') or status}; enforced={completeness.get('enforced', True)}"
+        )
+        exception = completeness.get("exception")
+        if isinstance(exception, Mapping) and exception:
+            exception_id = str(exception.get("id") or "")
+            lines.append(
+                "exception: "
+                f"id={exception_id[:23] if exception_id else 'none'}; "
+                f"rows={int(exception.get('record_count', 0) or 0)}; "
+                f"approved_by={exception.get('approved_by') or 'none'}; "
+                f"approved_at={exception.get('approved_at') or 'none'}"
+            )
+        else:
+            lines.append("exception: none")
+    lines.extend((
         "background_process: none",
         "context_reminder: none",
         _BATCH_STATE_END,
     ))
+    return "\n".join(lines)
 
 
 def _initial_batch_state(paths: RuntimePaths, *, enable_zhaoshang: bool, zhaoshang_backend: str = "legacy") -> str:
@@ -915,16 +1147,85 @@ def _replace_batch_state_block(existing: str, managed_block: str) -> str:
     ))
 
 
+def _completeness_status_text(completeness: Mapping[str, Any] | None) -> str:
+    """Human blocker text for one durable completeness block."""
+    if not isinstance(completeness, Mapping):
+        return "none"
+    counts = completeness.get("counts") if isinstance(completeness.get("counts"), Mapping) else {}
+    state = str(completeness.get("state") or "")
+    if state == STATE_COMPLETE_WITH_EXCEPTIONS:
+        exception = completeness.get("exception")
+        exception = exception if isinstance(exception, Mapping) else {}
+        return (
+            f"accepted_missing_price_exceptions={int(exception.get('record_count', 0) or 0)}; "
+            f"exception_id={str(exception.get('id') or '')[:23]}; "
+            f"approved_by={exception.get('approved_by') or 'unknown'}; "
+            f"approved_at={exception.get('approved_at') or 'unknown'}; "
+            f"remote_incomplete={int(counts.get('remote_incomplete', 0) or 0)}; "
+            f"unresolved_remote_tasks={int(counts.get('unresolved_remote_tasks', 0) or 0)}; "
+            f"unaccounted_input_rows={int(counts.get('unaccounted_input_rows', 0) or 0)}"
+        )
+    if state == STATE_BLOCKED:
+        reason = str(completeness.get("reason_code") or "COMPLETE_INTEGRITY_BLOCKED")
+        blocker = str(completeness.get("blocker") or "")
+        return f"{reason}: {blocker}" if blocker and blocker != reason else reason
+    return "none"
+
+
 def _batch_result_metadata(
     result: RuntimeResult,
     *,
     command: str,
 ) -> tuple[str, str, str, str]:
     outcome = result.tick.outcome
+    completeness = result.final_completeness
+    # WP6: a publication (or an idempotent ALREADY_FINALIZED) is described by
+    # the durable completeness state, NEVER by "a publication object exists".
+    if completeness is not None:
+        state = str(completeness.get("state") or "")
+        if state == STATE_COMPLETE:
+            return "COMPLETE", "none", "formal_excel_materialized", "none; formal Excel is materialized"
+        if state == STATE_COMPLETE_WITH_EXCEPTIONS:
+            return (
+                "COMPLETE_WITH_EXCEPTIONS",
+                _completeness_status_text(completeness),
+                "formal_excel_materialized_with_exceptions",
+                "none; published with approved missing-price exceptions",
+            )
+        if state == "COMPLETE_LEGACY_UNVERIFIED":
+            return (
+                "COMPLETE_LEGACY_UNVERIFIED",
+                "legacy final without completeness evidence; counts not proven",
+                "formal_excel_already_materialized",
+                "none; published before completeness evidence existed; treat as unverified",
+            )
+        if state == STATE_BLOCKED:
+            return (
+                "BLOCKED",
+                _completeness_status_text(completeness),
+                "none",
+                "resolve completeness blockers and rerun finalize; do not delete durable state",
+            )
+        if state == STATE_ACTIVE:
+            return "ACTIVE", "none", "none", "rerun finalize when the frozen snapshot work is complete"
+        if state == STATE_WAITING_USER:
+            return "WAITING_USER", _completeness_status_text(completeness), "none", "review durable manual items"
     if result.publication is not None:
-        return "COMPLETE", "none", "formal_excel_materialized", "none; formal Excel is materialized"
+        # A publication without durable completeness evidence (legacy caller or
+        # an old checkout) must never be presented as COMPLETE.
+        return (
+            "COMPLETE_LEGACY_UNVERIFIED",
+            "legacy final without completeness evidence; counts not proven",
+            "formal_excel_materialized",
+            "none; published without completeness evidence; treat as unverified",
+        )
     if outcome == "ALREADY_FINALIZED":
-        return "COMPLETE", "none", "formal_excel_already_materialized", "none; daily run is already finalized"
+        return (
+            "COMPLETE_LEGACY_UNVERIFIED",
+            "legacy final without completeness evidence; counts not proven",
+            "formal_excel_already_materialized",
+            "none; published before completeness evidence existed; treat as unverified",
+        )
     if result.publication_blocked:
         return "BLOCKED", result.publication_blocked, "none", "resolve blocker and rerun finalize"
     if outcome == "MANUAL_REVIEW_REQUIRED":
@@ -1064,6 +1365,7 @@ def _record_batch_result(
     path = _ensure_batch_state(paths, enable_zhaoshang=enable_zhaoshang, zhaoshang_backend=zhaoshang_backend)
     status, blocker, completed_actions, next_action = _batch_result_metadata(result, command=command)
     blocker = " ".join(str(blocker).splitlines()).strip()[:500] or "none"
+    completeness = result.final_completeness
     managed_block = _batch_state_block(
         paths,
         status=status,
@@ -1073,6 +1375,7 @@ def _record_batch_result(
         blocker=blocker,
         completed_actions=completed_actions,
         next_action=next_action,
+        completeness=completeness,
     )
     safe_event = {
         "command": command,
@@ -1088,6 +1391,19 @@ def _record_batch_result(
     if result.publication_blocked:
         safe_event["publication_blocked"] = blocker
         safe_event["error_type"] = result.publication_error_type or "FinalizeBlocked"
+    if isinstance(completeness, Mapping):
+        # Counts/thresholds/exception digest only (never record ids).
+        safe_event["final_state"] = str(completeness.get("state") or "")
+        safe_event["completeness"] = {
+            "state": str(completeness.get("state") or ""),
+            "reason_code": completeness.get("reason_code"),
+            "counts": dict(completeness.get("counts") or {}),
+            "thresholds": dict(completeness.get("thresholds") or {}),
+            "enforced": completeness.get("enforced", True),
+            "exception_id": (completeness.get("exception") or {}).get("id")
+            if isinstance(completeness.get("exception"), Mapping)
+            else None,
+        }
     event_line = f"- event: {json.dumps(safe_event, ensure_ascii=True, sort_keys=True)}\n"
 
     def write_snapshot(alias_status: str) -> None:
@@ -1135,9 +1451,39 @@ def _customer_index(rows: tuple[dict[str, Any], ...]) -> dict[str, dict[str, Any
         if not document_id:
             continue
         if document_id in index:
-            raise RuntimeConfigurationError(f"duplicate customer documentId: {document_id}")
+            # A duplicate documentId is upstream drift observed across a page
+            # boundary, not a deterministic misconfiguration: the 2026-12-04
+            # incident showed it appearing only while the dataset was moving.
+            # Classifying it as RuntimeConfigurationError made the whole tick
+            # permanently fail instead of being retried under the same budget.
+            raise SnapshotConsistencyDrift(
+                "customer", f"duplicate customer documentId: {document_id}"
+            )
         index[document_id] = customer_row(raw)
     return index
+
+
+def _snapshot_side_observed_at(snapshot: Any, attribute: str) -> str | None:
+    value = getattr(snapshot, attribute, None)
+    if not isinstance(value, datetime):
+        return None
+    if value.tzinfo is None or value.utcoffset() is None:
+        return None
+    return value.astimezone(UTC).isoformat(timespec="seconds")
+
+
+def _page_evidence_payload(evidence: Any) -> dict[str, Any]:
+    """Additive serialisation of one page evidence entry (old readers unaffected)."""
+    return {
+        "side": str(getattr(evidence, "side", "")),
+        "page": int(getattr(evidence, "page", 0) or 0),
+        "row_count": int(getattr(evidence, "row_count", 0) or 0),
+        "count": int(getattr(evidence, "count", 0) or 0),
+        "payload_digest": getattr(evidence, "payload_digest", None),
+        "boundary_duplicate_singleton": int(
+            getattr(evidence, "boundary_duplicate_singleton", 0) or 0
+        ),
+    }
 
 
 def snapshot_discoverer(
@@ -1149,11 +1495,28 @@ def snapshot_discoverer(
         if timeout_seconds <= 0:
             raise RuntimeConfigurationError("snapshot discovery has no remaining tick budget")
         provider = getattr(adapter, "cnnc_provider", None)
+        preflight_status = "NOT_RUN"
         if provider is not None:
             try:
-                provider.preflight_check()
-            except Exception:
-                pass  # preflight 失败不阻塞发现；lazy 刷新路径兜底
+                preflight_status = str(provider.preflight_check() or "UNKNOWN")
+            except Exception as exc:  # noqa: BLE001 - contract says it never raises
+                preflight_status = f"AUTH_PREFLIGHT_ERROR:{type(exc).__name__}"
+                print("WARNING auth-preflight raised unexpectedly: %s" % type(exc).__name__)
+            # Explicit status/decision: the result is consumed and recorded (the
+            # snapshot fetch still fail-closes on a dead token, so this stays
+            # advisory and never couples STEP_1 to auth state).
+            print("auth-preflight: %s" % preflight_status)
+            if preflight_status in {
+                "SSO_LOGIN_REQUIRED",
+                "BROWSER_START_FAILED",
+                "AT_VERIFY_FAILED",
+                "AUTH_RETRY_FAILED",
+            }:
+                print(
+                    "auth-preflight-decision: proceed-to-fetch "
+                    "(snapshot fetch fails closed if the token is dead)"
+                )
+            discover.auth_preflight_status = preflight_status
         snapshot = adapter.fetch(source_label="incremental-runtime", max_elapsed_seconds=timeout_seconds)
         customer = _customer_index(snapshot.customer_rows)
         # Issue #9 sidecar-only channel: every observed customer document,
@@ -1198,7 +1561,32 @@ def snapshot_discoverer(
                 "source_label": snapshot.source_label or "",
                 "saas_count": snapshot.saas_count,
                 "customer_count": snapshot.customer_count,
-                "pages": [evidence.__dict__ for evidence in snapshot.page_evidence],
+                "pages": [
+                    _page_evidence_payload(page) for page in snapshot.page_evidence
+                ],
+                "saas_observed_at": _snapshot_side_observed_at(
+                    snapshot, "saas_observed_at_utc"
+                ),
+                "customer_observed_at": _snapshot_side_observed_at(
+                    snapshot, "customer_observed_at_utc"
+                ),
+                "cross_side_offset_seconds": getattr(
+                    snapshot, "cross_side_offset_seconds", None
+                ),
+                "saas_content_digest": getattr(snapshot, "saas_content_digest", None),
+                "customer_content_digest": getattr(
+                    snapshot, "customer_content_digest", None
+                ),
+                "snapshot_observation_provable": bool(
+                    getattr(snapshot, "observation_provable", True)
+                ),
+                # The query API documents no independent total/ordering contract,
+                # so an observation can never be proven complete against upstream
+                # truth: row_count == reported count only proves self-consistency
+                # (coherent truncation stays undetectable).  Record that boundary
+                # explicitly instead of pretending the snapshot is verified.
+                "consistency_basis": "count+page_payload_digest+boundary_overlap",
+                "unverifiable_total": True,
             },
             prewarm_rows=prewarm_rows,
         )
@@ -1316,7 +1704,12 @@ def _detail_worker(
             config = dict(template)
             current_at: str | None = None
             if cnnc_provider is not None:
-                current_at = cnnc_provider.get_access_token()
+                try:
+                    current_at = cnnc_provider.get_access_token()
+                except CnncAuthError as exc:
+                    raise CnncAuthUnavailable(
+                        f"CNNC auth unavailable: token fetch failed ({exc.status})"
+                    ) from exc
                 _apply_cnnc_at(config, current_at)
             response = call_detail_api(
                 config,
@@ -1365,7 +1758,7 @@ def _detail_worker(
             except Exception:
                 auth_status = ""  # duck-typed provider 无 get_status 时不掩盖原错误
             suffix = f"（认证状态: {auth_status}）" if auth_status else ""
-            raise RuntimeError(f"CNNC 认证失败：刷新重试后仍被拒{suffix}")
+            raise CnncAuthUnavailable(f"CNNC 认证失败：刷新重试后仍被拒{suffix}")
         if not response.get("ok"):
             # Typed transport failure: keep the real HTTP status so the durable
             # retry classifier can separate transient (None/408/429/5xx/403/412)
@@ -1428,18 +1821,44 @@ def _read_model_configuration(path: Path | None = None) -> dict[str, str]:
 
 
 def _parse_env_file(path: Path) -> dict[str, str]:
+    """Parse a ``KEY=VALUE`` env file.
+
+    Malformed lines are surfaced on stderr with their line number instead of
+    being silently skipped.  Values are never echoed (this file can hold model
+    credentials); only the key name / reason is printed.
+    """
     if not path.is_file():
         return {}
     parsed: dict[str, str] = {}
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
+    for lineno, raw_line in enumerate(
+        path.read_text(encoding="utf-8").splitlines(), start=1
+    ):
         line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            print(
+                f"WARNING {path.name}:{lineno} malformed line ignored (missing '=')",
+                file=sys.stderr,
+            )
             continue
         key, value = line.split("=", 1)
         key = key.strip()
         parsed_value = value.strip().strip('"').strip("'")
-        if key and parsed_value:
-            parsed[key] = parsed_value
+        if not key:
+            print(
+                f"WARNING {path.name}:{lineno} malformed line ignored (empty key)",
+                file=sys.stderr,
+            )
+            continue
+        if not parsed_value:
+            print(
+                f"WARNING {path.name}:{lineno} malformed line ignored "
+                f"(empty value for {key})",
+                file=sys.stderr,
+            )
+            continue
+        parsed[key] = parsed_value
     return parsed
 
 
@@ -1608,23 +2027,74 @@ def _runtime_model_batch_size(path: Path | None = None) -> int:
 
 
 def _runtime_model_max_concurrency(path: Path | None = None) -> int:
-    """Single-target workers, default and hard concurrency ceiling twelve.
+    """Single-target workers; default and hard concurrency ceiling twelve.
 
-    TITLE_MATCH_MODEL_MAX_CONCURRENCY can lower this limit (process environment
-    first, then data/model.env); invalid positive-integer values fail closed.
-    The ceiling is a safety bound, not a target: with fewer batches the batch
-    loop clamps to the batch count anyway.
+    WP2 single source of truth: ``TITLE_MATCH_MODEL_MAX_CONCURRENCY`` may only
+    LOWER the code hard ceiling (process environment first, then data/model.env).
+    A value above the ceiling is out of range and fails loudly at startup; a
+    non-positive/non-integer value also fails closed.  The effective value is
+    logged once per command by ``run_runtime_command``.
     """
     raw = _read_model_runtime_tuning(path).get("TITLE_MATCH_MODEL_MAX_CONCURRENCY", "")
     if not raw:
-        return 12
+        return HARD_MODEL_MAX_CONCURRENCY
     try:
         value = int(raw)
     except ValueError as exc:
-        raise RuntimeConfigurationError("TITLE_MATCH_MODEL_MAX_CONCURRENCY must be a positive integer") from exc
+        raise RuntimeConfigurationError(
+            "TITLE_MATCH_MODEL_MAX_CONCURRENCY must be a positive integer"
+        ) from exc
     if value <= 0:
-        raise RuntimeConfigurationError("TITLE_MATCH_MODEL_MAX_CONCURRENCY must be a positive integer")
-    return min(value, 12)
+        raise RuntimeConfigurationError(
+            "TITLE_MATCH_MODEL_MAX_CONCURRENCY must be a positive integer"
+        )
+    if value > HARD_MODEL_MAX_CONCURRENCY:
+        raise RuntimeConfigurationError(
+            "TITLE_MATCH_MODEL_MAX_CONCURRENCY must not exceed the code hard "
+            f"ceiling {HARD_MODEL_MAX_CONCURRENCY} (configured {value}); refusing to start"
+        )
+    return value
+
+
+def _resolve_effective_model_config(
+    *, day: str, policy: SameProductPolicy, invocation: str
+) -> dict[str, Any]:
+    """Validate + compose the one effective model configuration for this command.
+
+    Called by :func:`run_runtime_command` BEFORE the process lock and before any
+    run directory / BATCH_STATE is created, so an invalid configuration fails
+    loudly with no side effects.  The returned mapping is the single source for
+    TickConfig values, the one startup log line and the durable metrics copy.
+    """
+    tuning = _read_model_runtime_tuning()
+    env_raw = tuning.get("TITLE_MATCH_MODEL_MAX_CONCURRENCY", "")
+    env_source = "env-or-model-env" if env_raw else "default"
+    # The batch-size key remains validated but is forced to one target per
+    # request; its historical value cannot re-enable multi-target payloads.
+    batch_size = _runtime_model_batch_size()
+    effective_concurrency = _runtime_model_max_concurrency()
+    payload = {
+        "effective_concurrency": int(effective_concurrency),
+        "hard_ceiling": int(HARD_MODEL_MAX_CONCURRENCY),
+        "configured": int(env_raw) if env_raw and env_raw.isdigit() else None,
+        "configured_source": env_source,
+        "batch_size": int(batch_size),
+        "request_timeout_seconds": float(
+            policy.request_timeout_seconds if policy.is_binary else 60.0
+        ),
+        "max_attempts": int(policy.max_attempts) if policy.is_binary else 3,
+        "max_elapsed_seconds": (
+            float(policy.max_elapsed_seconds) if policy.is_binary else 900.0
+        ),
+        "policy": policy.policy_version,
+        "selected": bool(policy.selected),
+        "business_date": day,
+        "invocation": invocation,
+    }
+    for key in ("TITLE_MATCH_MODEL_INCREMENTAL_BATCH_SIZE",):
+        if tuning.get(key):
+            payload["ignored_batch_size_tuning"] = tuning[key]
+    return payload
 
 
 def _logical_key_matches_rebuild(logical_key: str, natural_key: str) -> bool:
@@ -2665,10 +3135,17 @@ def batch_zhaoshang_bridge(
                     }
                     continue
                 crawl_results: dict[int, Mapping[str, Any]] = {}
+                identity_evidence: dict[int, Mapping[str, Any]] = {}
                 pending = False
                 manual = False
                 for sql_result in sql_results:
                     crawl_id = int(crawl_by_execute[sql_result.execute_number]["id"])
+                    evidence = sql_result.identity_evidence
+                    if isinstance(evidence, Mapping):
+                        # WP4 provenance for every decided identity: matched
+                        # results carry it as success provenance, conflicts
+                        # carry submitted/returned/diff evidence to the store.
+                        identity_evidence[crawl_id] = evidence
                     if sql_result.status is BatchResultStatus.FOUND:
                         crawl_results[crawl_id] = batch_sql_result_to_crawl_result(
                             prepared_job.mall_key,
@@ -2707,6 +3184,7 @@ def batch_zhaoshang_bridge(
                     "state": state,
                     "remote_identity": identity,
                     "crawl_results": crawl_results,
+                    "identity_evidence": identity_evidence,
                 }
             except Exception as exc:
                 retryable: dict[str, Any] = {
@@ -3014,6 +3492,111 @@ def build_drain_dependencies(
     )
 
 
+SCHEDULER_SKIP_STATE_FILENAME = "skip_state.json"
+#: A new skip inside this window extends the streak; otherwise it restarts at 1.
+SCHEDULER_SKIP_STREAK_WINDOW_SECONDS = 1800.0
+#: Consecutive skipped ticks that warrant an explicit operator next_action.
+SCHEDULER_SKIP_STREAK_ALERT_THRESHOLD = 3
+
+
+def read_scheduler_skip_state(
+    *, business_date: str, runtime_root: Path | str = DEFAULT_RUNTIME_ROOT
+) -> dict[str, Any]:
+    """Read-only view of the durable SKIPPED_ALREADY_RUNNING follow-up state.
+
+    Never creates the run directory; a missing/corrupt file means "no skip
+    recorded" (the lock itself stays the safety authority).
+    """
+    paths = runtime_paths(business_date, runtime_root)
+    path = paths.run_dir / SCHEDULER_SKIP_STATE_FILENAME
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(document, dict):
+        return {}
+    return document
+
+
+def _record_scheduler_skip(
+    paths: RuntimePaths,
+    *,
+    requested_command: str,
+    requested_invocation: str,
+    conflict: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Best-effort durable follow-up state for a lock-conflict skipped command.
+
+    Mutual exclusion itself is unchanged (the OS lock still decides).  This only
+    makes the skip observable: consecutive count, last reason/owner and the
+    "work is still durable, the next tick will continue it" next action.  A
+    write failure can never fail the command (the skip already happened).
+    """
+    try:
+        path = paths.run_dir / SCHEDULER_SKIP_STATE_FILENAME
+        existing: dict[str, Any] = {}
+        try:
+            decoded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(decoded, dict):
+                existing = decoded
+        except (OSError, ValueError):
+            existing = {}
+        now = datetime.now(UTC)
+        last_skip = None
+        raw_last = existing.get("last_skip_at")
+        if raw_last:
+            try:
+                last_skip = datetime.fromisoformat(str(raw_last))
+            except ValueError:
+                last_skip = None
+        if last_skip is not None and last_skip.tzinfo is not None:
+            within_window = (
+                now - last_skip.astimezone(UTC)
+            ).total_seconds() <= SCHEDULER_SKIP_STREAK_WINDOW_SECONDS
+        else:
+            within_window = False
+        consecutive = (
+            int(existing.get("consecutive_skips") or 0) + 1 if within_window else 1
+        )
+        first_skip_at = (
+            existing.get("first_skip_at") if within_window else None
+        ) or now.isoformat(timespec="seconds")
+        owner_fields = ("pid", "command", "started_at", "invocation", "lock_identity")
+        payload = {
+            "business_date": paths.business_date,
+            "consecutive_skips": consecutive,
+            "first_skip_at": first_skip_at,
+            "last_skip_at": now.isoformat(timespec="seconds"),
+            "last_skip_reason": "process_lock_held",
+            "requested_command": requested_command,
+            "requested_invocation": requested_invocation,
+            "last_owner": {
+                name: conflict.get(name)
+                for name in owner_fields
+                if conflict.get(name) not in (None, "")
+            },
+            "next_action": (
+                "durable work is unchanged; the next scheduled tick will continue it"
+            ),
+        }
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(
+            f".{path.name}.{os.getpid()}.{time_module.time_ns()}.tmp"
+        )
+        try:
+            with temporary.open("x", encoding="utf-8", newline="\n") as stream:
+                json.dump(payload, stream, ensure_ascii=False, sort_keys=True)
+                stream.write("\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return payload
+    except BaseException:  # noqa: BLE001 - observability must never fail the skip
+        return None
+
+
 def run_runtime_command(
     command: str,
     *,
@@ -3050,6 +3633,30 @@ def run_runtime_command(
     started_at = now or datetime.now(UTC)
     if started_at.tzinfo is None or started_at.utcoffset() is None:
         raise ValueError("runtime clock must return an explicit-timezone datetime")
+    # WP2 config validation order: validate + compose the effective model
+    # configuration (and the same-product policy) BEFORE the process lock and
+    # before any run directory / BATCH_STATE / SQLite side effect.  An invalid or
+    # out-of-range configuration therefore fails loudly with zero writes.
+    lifecycle_only = command in {"drain-only", "harvest-only"}
+    effective_model_config: dict[str, Any] | None = None
+    resolved_policy: SameProductPolicy | None = None
+    if not lifecycle_only:
+        resolved_policy = load_same_product_policy(PROJECT_ROOT, day)
+        if resolved_policy.is_binary:
+            resolved_policy = resolved_policy.with_model(_configured_model_name())
+        effective_model_config = _resolve_effective_model_config(
+            day=day, policy=resolved_policy, invocation=invocation
+        )
+        # Effective-config log: exactly one structured line per command.  It
+        # goes to stderr deliberately: the CLI's stdout stays a single JSON
+        # document (existing automation contract), while the scheduler wrapper
+        # drains and logs stderr too.
+        print(
+            "model_config_effective "
+            + json.dumps(effective_model_config, ensure_ascii=False, sort_keys=True),
+            file=sys.stderr,
+            flush=True,
+        )
     production_lock = ProcessLock(paths.lock_path)
     owner = {
         "business_date": day,
@@ -3069,6 +3676,14 @@ def run_runtime_command(
             "lock_identity": production_lock.identity,
             "requested_invocation": invocation,
         })
+        # WP2 skip follow-up: mutual exclusion is unchanged, but the skipped
+        # tick becomes observable (streak, owner, next action) for status.
+        _record_scheduler_skip(
+            paths,
+            requested_command=command,
+            requested_invocation=invocation,
+            conflict=conflict,
+        )
         return RuntimeResult(
             TickSummary("ALREADY_RUNNING", (), {}, {}, None),
             lock_conflict=conflict,
@@ -3088,6 +3703,8 @@ def run_runtime_command(
             materialize=materialize,
             monotonic=monotonic,
             source_stability_seconds=source_stability_seconds,
+            effective_model_config=effective_model_config,
+            resolved_policy=resolved_policy,
             closeout_config=CloseoutConfig(
                 wall_budget_seconds=runtime_budget_seconds,
                 source_observation_interval_seconds=closeout_observation_interval_seconds,
@@ -3100,7 +3717,9 @@ def run_runtime_command(
         production_lock.release()
 
 
-def _ensure_runtime_daily_curl_fresh(deps, day: str, *, deadline_monotonic=None) -> None:
+def _ensure_runtime_daily_curl_fresh(
+    deps, day: str, *, deadline_monotonic=None, paths=None
+) -> str:
     """每日 cURL freshness guard（2026-09-10）：tick/finalize/closeout（真正
     抓 CNNC customer 侧快照的命令）在进入引擎前确认为当日 cURL 已同步。
     判定只读 results 工件、与 closeout/finalize 状态解耦；任何状态都只打一
@@ -3108,6 +3727,13 @@ def _ensure_runtime_daily_curl_fresh(deps, day: str, *, deadline_monotonic=None)
     guard 绝不 raise、绝不自动弹登录。经模块属性引用（而非 from-import 函
     数名），测试可 monkeypatch 注入。closeout 与 tick/finalize 在命令分发前
     统一执行一次，其内部多个 incremental pass 因此不重复触发。
+
+    Returns the typed guard status (``DAILY_CURL_ALREADY_FRESH`` /
+    ``DAILY_CURL_REFRESH_OK`` / ``CURL_SYNC_PARTIAL`` / ``SSO_LOGIN_REQUIRED`` /
+    ``AUTH_REFRESH_FAILED`` / ``AUTH_MAINTENANCE_BUSY`` /
+    ``DAILY_CURL_GUARD_ERROR``) and persists it to
+    ``<run_dir>/auth_curl_guard.json`` when ``paths`` is given, so the status is
+    an explicit business signal (dashboard/evidence), never print-only.
     """
     try:
         guard_status = cnnc_auth_refresh.ensure_daily_curl_fresh(
@@ -3117,7 +3743,84 @@ def _ensure_runtime_daily_curl_fresh(deps, day: str, *, deadline_monotonic=None)
         )
     except Exception:  # noqa: BLE001 — guard 绝不影响命令执行
         guard_status = "DAILY_CURL_GUARD_ERROR"
+    guard_status = str(guard_status or "DAILY_CURL_GUARD_ERROR")
     print("daily-curl-guard: %s" % guard_status)
+    if paths is not None:
+        needs_attention = guard_status not in {
+            "DAILY_CURL_ALREADY_FRESH",
+            "DAILY_CURL_REFRESH_OK",
+        }
+        payload = {
+            "business_date": day,
+            "status": guard_status,
+            "needs_attention": needs_attention,
+            "checked_at": datetime.now(UTC).isoformat(),
+        }
+        try:
+            artifact = paths.run_dir / "auth_curl_guard.json"
+            artifact.parent.mkdir(parents=True, exist_ok=True)
+            artifact.write_text(
+                json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            print(
+                "WARNING daily-curl-guard status artifact write failed (%s)"
+                % type(exc).__name__
+            )
+    return guard_status
+
+
+def _run_metrics_of(run: Mapping[str, Any] | None) -> dict[str, Any]:
+    if not run:
+        return {}
+    try:
+        decoded = json.loads(str(run.get("metrics_json") or "{}"))
+    except (TypeError, ValueError):
+        return {}
+    return decoded if isinstance(decoded, dict) else {}
+
+
+def _durable_completeness_block(run: Mapping[str, Any] | None) -> Mapping[str, Any]:
+    """Durable completeness evidence for an ALREADY_FINALIZED run.
+
+    Never recompute from live state: legacy metrics become an explicit
+    COMPLETE_LEGACY_UNVERIFIED block instead of a silent COMPLETE.
+    """
+    decision = assess_already_finalized(_run_metrics_of(run))
+    return decision.as_completeness_block()
+
+
+def _integrity_materialize_kwargs() -> dict[str, Any]:
+    """Optional CLI→runtime handoff for the normal finalize/closeout path.
+
+    The scheduler/CLI sets these env vars only when the operator supplied a
+    missing-price exception; an absent env var preserves the legacy four-arg
+    materialize call contract used by tests and old checkouts.
+    """
+    exception_path = str(os.environ.get("CNNC_MISSING_PRICE_EXCEPTION_FILE", "") or "").strip()
+    if not exception_path:
+        return {}
+    try:
+        exception = load_missing_price_exception(
+            exception_path,
+            expected_sha256=os.environ.get("CNNC_EXPECTED_EXCEPTION_SHA256") or None,
+            expected_count=(
+                int(os.environ["CNNC_EXPECTED_EXCEPTION_COUNT"])
+                if os.environ.get("CNNC_EXPECTED_EXCEPTION_COUNT")
+                else None
+            ),
+        )
+        thresholds = CompletenessThresholds(
+            max_remote_incomplete=int(os.environ.get("CNNC_MAX_REMOTE_INCOMPLETE", "0") or 0),
+            max_unresolved_remote_tasks=int(os.environ.get("CNNC_MAX_UNRESOLVED_REMOTE_TASKS", "0") or 0),
+            max_unaccounted_input_rows=int(os.environ.get("CNNC_MAX_UNACCOUNTED_INPUT_ROWS", "0") or 0),
+            max_missing_price_rows=int(os.environ.get("CNNC_MAX_MISSING_PRICE_ROWS", "0") or 0),
+        )
+    except (MissingPriceExceptionError, ValueError) as exc:
+        print(f"[completeness] exception handoff rejected: {exc}", file=sys.stderr)
+        return {}
+    return {"missing_price_exception": exception, "thresholds": thresholds}
 
 
 def _run_runtime_command_locked(
@@ -3135,6 +3838,8 @@ def _run_runtime_command_locked(
     materialize: Callable[..., FinalizePublication],
     monotonic: Callable[[], float],
     source_stability_seconds: float | None = None,
+    effective_model_config: Mapping[str, Any] | None = None,
+    resolved_policy: SameProductPolicy | None = None,
     closeout_config: CloseoutConfig | None = None,
     closeout_sleep: Callable[[float], None] = monotonic_time.sleep,
 ) -> RuntimeResult:
@@ -3158,7 +3863,8 @@ def _run_runtime_command_locked(
                 {},
                 {},
                 existing_run["frozen_snapshot_id"],
-            )
+            ),
+            final_completeness=_durable_completeness_block(existing_run),
         )
         _record_batch_result(
             paths,
@@ -3188,9 +3894,16 @@ def _run_runtime_command_locked(
     # 一次（deps 构建后紧邻处）；closeout 内部的多个 incremental pass 由此不
     # 再重复触发。drain-only/harvest-only 只收既有远端任务，语义保持不触发。
     if command in {"tick", "finalize", "closeout"}:
-        _ensure_runtime_daily_curl_fresh(
-            deps, day, deadline_monotonic=command_started + runtime_budget_seconds,
+        curl_guard_status = _ensure_runtime_daily_curl_fresh(
+            deps,
+            day,
+            deadline_monotonic=command_started + runtime_budget_seconds,
+            paths=paths,
         )
+        if curl_guard_status not in {"DAILY_CURL_ALREADY_FRESH", "DAILY_CURL_REFRESH_OK"}:
+            # Explicit business status: the status file/artifact is the source
+            # of truth; the tick still proceeds (lazy 401 refresh fallback).
+            print("daily-curl-guard-needs-attention: %s" % curl_guard_status)
     if deps.submit_crawl is not None and deps.submit_gate is None:
         # Durable remote-stall breaker: while recent SQLite evidence shows the
         # remote is not materializing subtasks, this tick must not create any
@@ -3198,13 +3911,29 @@ def _run_runtime_command_locked(
         # every process, so a scheduler restart cannot forget an open breaker.
         deps.submit_gate = lambda: remote_submit_pause_reason(store, day)
     lifecycle_only = command in {"drain-only", "harvest-only"}
+    # The effective model configuration and the same-product policy were
+    # validated/composed by run_runtime_command BEFORE any side effect (WP2).
     # The switch is read from the non-secret tracked config and never from the
     # secret model.env.  The tick itself decides whether *this* run may use it:
     # an existing (pinned or unpinned) run always wins, so deploying this file
     # can never re-label a batch that already produced results.
-    matching_policy = load_same_product_policy(PROJECT_ROOT, day)
-    if matching_policy.is_binary and not lifecycle_only:
-        matching_policy = matching_policy.with_model(_configured_model_name())
+    if lifecycle_only:
+        matching_policy = LEGACY_POLICY
+    elif resolved_policy is not None:
+        matching_policy = resolved_policy
+    else:  # defensive: direct calls to the locked helper (tests/legacy callers)
+        matching_policy = load_same_product_policy(PROJECT_ROOT, day)
+        if matching_policy.is_binary:
+            matching_policy = matching_policy.with_model(_configured_model_name())
+    if lifecycle_only:
+        effective_concurrency = 1
+        effective_batch_size = 10
+    elif effective_model_config is not None:
+        effective_concurrency = int(effective_model_config["effective_concurrency"])
+        effective_batch_size = int(effective_model_config.get("batch_size") or 1)
+    else:  # defensive legacy default
+        effective_concurrency = _runtime_model_max_concurrency()
+        effective_batch_size = _runtime_model_batch_size()
     config = TickConfig(
         business_date=day,
         runtime_budget_seconds=runtime_budget_seconds,
@@ -3212,9 +3941,9 @@ def _run_runtime_command_locked(
         model_name="unused-by-existing-remote-commands" if lifecycle_only else _configured_model_name(),
         model_prompt_version=TITLE_MATCH_PROMPT_VERSION,
         model_schema_version=TITLE_MATCH_SCHEMA_VERSION,
-        model_batch_size=10 if lifecycle_only else _runtime_model_batch_size(),
-        model_max_concurrency=1 if lifecycle_only else _runtime_model_max_concurrency(),
-        matching_policy=LEGACY_POLICY if lifecycle_only else matching_policy,
+        model_batch_size=effective_batch_size,
+        model_max_concurrency=effective_concurrency,
+        matching_policy=matching_policy,
         **(
             {"source_stability_seconds": source_stability_seconds}
             if source_stability_seconds is not None
@@ -3322,6 +4051,7 @@ def _run_runtime_command_locked(
             process_lock,
             day,
             Path(output_path) if output_path else paths.final_output_path,
+            **_integrity_materialize_kwargs(),
         )
     except FinalizeAlreadyRunning:
         deferred = TickSummary(
@@ -3374,7 +4104,17 @@ def _run_runtime_command_locked(
             output_path=Path(output_path).resolve() if output_path else paths.final_output_path,
         )
         return result
-    result = RuntimeResult(summary, publication=publication)
+    # WP6: RT the durable completeness state from the committed run (never the
+    # live readiness) so BATCH_STATE / CLI output reuse the frozen publication.
+    try:
+        committed_run = store.get_run(day)
+    except Exception:  # noqa: BLE001 - status evidence must not fail the command
+        committed_run = None
+    result = RuntimeResult(
+        summary,
+        publication=publication,
+        final_completeness=_durable_completeness_block(committed_run),
+    )
     _record_batch_result(
         paths,
         result,
@@ -3409,4 +4149,7 @@ def read_runtime_status(
     result = dict(row)
     result["metrics"] = json.loads(result.pop("metrics_json") or "{}")
     result["state_path"] = str(paths.state_path)
+    # WP6 additive durable completeness projection (legacy metrics → explicit
+    # COMPLETE_LEGACY_UNVERIFIED, never a silent COMPLETE).
+    result["completeness"] = assess_already_finalized(result["metrics"]).as_completeness_block()
     return result

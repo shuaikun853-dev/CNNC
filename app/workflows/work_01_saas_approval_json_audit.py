@@ -1,5 +1,6 @@
 import os
 import re
+import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from decimal import Decimal
@@ -20,12 +21,27 @@ from app.services.link_audit_worker import (
     check_sku_link_consistency,
     audit_link,
 )
+from app.services.price_review import (
+    PAGE_PRICE_UNDER_REVIEW,
+    PRICE_UNDER_REVIEW,
+    DocumentPriceDistribution,
+    build_document_price_distributions,
+    classify_price_review,
+    compute_price_columns,
+)
+from app.services.title_match_hard_rules import evaluate_binary_contract_guard
 from app.services.title_match_model_adapter import (
     TitleMatchModelRequest,
     TitleMatchModelResult,
     call_title_match_model_batch,
     call_title_match_model,
 )
+
+logger = logging.getLogger(__name__)
+
+#: work_01 entry point's own model-concurrency ceiling (historical behaviour).
+#: The effective value is always logged; invalid configured values fail loudly.
+TITLE_MODEL_CONCURRENCY_MAX = 4
 
 
 RISK_WORDS = ("替代款", "通用", "适用", "升级款")
@@ -453,12 +469,27 @@ def _title_model_cache_key(item: SaasSameProductApprovalItem) -> tuple[str, ...]
 def _title_model_concurrency(default: int = 4) -> int:
     raw = os.environ.get("TITLE_MATCH_MODEL_CONCURRENCY", "").strip()
     if not raw:
-        return min(default, 4)
+        return min(default, TITLE_MODEL_CONCURRENCY_MAX)
     try:
         value = int(raw)
-    except ValueError:
-        return min(default, 4)
-    return min(4, max(1, value))
+    except ValueError as exc:
+        raise ValueError(
+            "TITLE_MATCH_MODEL_CONCURRENCY must be a positive integer "
+            f"(got {raw!r})"
+        ) from exc
+    if value <= 0:
+        raise ValueError(
+            f"TITLE_MATCH_MODEL_CONCURRENCY must be a positive integer (got {value})"
+        )
+    effective = min(TITLE_MODEL_CONCURRENCY_MAX, value)
+    logger.warning(
+        "TITLE_MATCH_MODEL_CONCURRENCY=%s -> effective concurrency=%d "
+        "(work_01 hard cap %d)",
+        raw,
+        effective,
+        TITLE_MODEL_CONCURRENCY_MAX,
+    )
+    return effective
 
 
 def _title_model_batch_size(default: int = 1) -> int:
@@ -471,9 +502,21 @@ def _title_model_batch_concurrency(default: int = 1) -> int:
         return default
     try:
         value = int(raw)
-    except ValueError:
-        return default
-    return max(1, value)
+    except ValueError as exc:
+        raise ValueError(
+            "TITLE_MATCH_MODEL_BATCH_CONCURRENCY must be a positive integer "
+            f"(got {raw!r})"
+        ) from exc
+    if value <= 0:
+        raise ValueError(
+            f"TITLE_MATCH_MODEL_BATCH_CONCURRENCY must be a positive integer (got {value})"
+        )
+    logger.warning(
+        "TITLE_MATCH_MODEL_BATCH_CONCURRENCY=%s -> effective batch concurrency=%d",
+        raw,
+        value,
+    )
+    return value
 
 
 def _call_title_model_for_item(item: SaasSameProductApprovalItem) -> TitleMatchModelResult:
@@ -657,6 +700,169 @@ def _reason(
     return "需人工核查同款关系、SKU 链接和价格一致性"
 
 
+# ---------------------------------------------------------------------------
+# WP5: price-review projection + binary packaging contract guard
+# ---------------------------------------------------------------------------
+
+_STALE_PRICE_EVIDENCE_MARKERS = (
+    "缺少页面实际价格",
+    "待页面价格核验",
+    "SaaS JSON 价格与页面实际价格",
+    "客户价格=",
+    "客户价格为空",
+    "客户价格无效",
+    "候选价格=",
+    "候选价格为空",
+    "候选价格无效",
+    "高价阈值=",
+    "候选价格高于客户价格",
+    "候选价格未超过客户价格",
+)
+
+
+def _stale_price_evidence(item: Any) -> bool:
+    text = str(item)
+    return any(marker in text for marker in _STALE_PRICE_EVIDENCE_MARKERS)
+
+
+def _identity_reject(result: "SaasSameProductApprovalAuditResult") -> bool:
+    return (
+        result.title_match_result == "NOT_SAME"
+        or result.sku_link_check == "MISMATCH"
+        or result.reachable is False
+        or result.off_shelf is True
+    )
+
+
+def _apply_binary_packaging_guard(
+    item: SaasSameProductApprovalItem,
+    title_result: str,
+) -> tuple[str, str | None]:
+    """Fail-close a binary model SAME that ignores the frozen packaging clause.
+
+    Only the deterministic 包裝 contract clause is applied; legacy records keep
+    their historical verdict untouched, so the legacy R1/substitute guards are
+    not reintroduced (recon R4 A-05).
+    """
+    if title_result != "SAME" or _matching_policy_of(item) == "legacy":
+        return title_result, None
+    veto = evaluate_binary_contract_guard(
+        item.queryStr, item.skuName, item.customerAttributes
+    )
+    if veto is None:
+        return title_result, None
+    return "NOT_SAME", veto
+
+
+def recompute_audit_result_price_columns(
+    result: "SaasSameProductApprovalAuditResult",
+    *,
+    page_price: Decimal | None,
+    page_price_status: str = "OK",
+    page_price_source: str = "",
+    customer_attributes: list[dict[str, Any]] | None = None,
+    document_price_distribution: DocumentPriceDistribution | None = None,
+) -> "SaasSameProductApprovalAuditResult":
+    """Recompute 价格检查/原因/证据/建议/决策 from one projected page price.
+
+    The workbook writer calls this after crawl/zhaoshang/stbchina backfill: the
+    audit response produced before the crawler must not keep the stale
+    "缺少页面实际价格" narrative next to a freshly collected price, nor keep an
+    automatic REJECT that was derived from that stale state (recon R4 A-04/A-09).
+    A missing page price keeps the original result untouched.
+    """
+    if page_price is None or not str(page_price_status or "").strip():
+        return result
+    customer_price = result.customer_price
+    columns = compute_price_columns(
+        saas_price=result.json_price,
+        page_price=page_price,
+        page_price_status=page_price_status,
+        customer_price=customer_price,
+        customer_attributes=customer_attributes,
+        document_distribution=document_price_distribution,
+        page_price_source=page_price_source,
+    )
+    kept_evidence = [item for item in result.evidence if not _stale_price_evidence(item)]
+    candidate_price_check, candidate_evidence = check_candidate_price_against_customer_price(
+        page_price if page_price is not None else result.json_price,
+        customer_price,
+    )
+    price_check = result.price_check
+    price_vs_customer_check = result.price_vs_customer_check
+    action = result.primary_action
+    suggested = list(result.suggested_actions)
+    reason = result.reason
+    if columns.review_required:
+        price_check = str(columns.columns["price_check"])
+        price_vs_customer_check = PAGE_PRICE_UNDER_REVIEW
+        evidence = [
+            *kept_evidence,
+            f"页面价格={page_price}",
+            *columns.price_review.evidence,
+        ]
+        if _identity_reject(result):
+            action = WorkflowAction.REJECT
+            suggested = [WorkflowAction.REJECT, WorkflowAction.MANUAL_CHECK]
+            reason = f"{result.reason}；价格复核：{columns.price_review.reason}"
+        else:
+            action = WorkflowAction.MANUAL_CHECK
+            suggested = [WorkflowAction.MANUAL_CHECK]
+            reason = columns.price_review.reason
+    else:
+        consistency, consistency_evidence = check_price_consistency(
+            result.json_price, page_price
+        )
+        price_check = consistency
+        price_vs_customer_check = str(columns.columns["page_vs_customer_check"])
+        evidence = [
+            *kept_evidence,
+            f"页面价格={page_price}",
+            *consistency_evidence,
+            *candidate_evidence,
+            *columns.price_review.evidence,
+        ]
+        action, suggested = _decide_action(
+            result.title_match_result,
+            result.sku_link_check,
+            price_check,
+            price_vs_customer_check,
+            result.reachable,
+            result.off_shelf,
+        )
+        reason = _reason(
+            result.title_match_result,
+            result.sku_link_check,
+            price_check,
+            price_vs_customer_check,
+            result.reachable,
+            result.off_shelf,
+            evidence,
+        )
+        risk_words = detect_title_risk_words(result.queryStr, result.skuName)
+        if risk_words:
+            evidence.append(f"命中标题风险词：{','.join(risk_words)}")
+            if action == WorkflowAction.APPROVE:
+                action = WorkflowAction.MANUAL_CHECK
+                suggested = [WorkflowAction.MANUAL_CHECK]
+        if risk_words and action == WorkflowAction.MANUAL_CHECK:
+            reason = (
+                "标题包含替代款/通用/适用/升级款等风险词，需人工确认是否为原型号同款"
+            )
+    return result.model_copy(
+        update={
+            "page_actual_price": page_price,
+            "page_price": page_price,
+            "price_check": price_check,
+            "price_vs_customer_check": price_vs_customer_check,
+            "primary_action": action,
+            "suggested_actions": suggested,
+            "reason": reason,
+            "evidence": evidence,
+        }
+    )
+
+
 def audit_saas_approval_item(
     item: SaasSameProductApprovalItem,
     use_model: bool = False,
@@ -664,6 +870,7 @@ def audit_saas_approval_item(
     title_model_result: TitleMatchModelResult | None = None,
     crawl_results: list[InternalCrawlResult] | None = None,
     use_crawl_result: bool = False,
+    document_price_distribution: DocumentPriceDistribution | None = None,
 ) -> SaasSameProductApprovalAuditResult:
     if title_model_result is not None:
         title_result = title_model_result.match_result
@@ -677,6 +884,10 @@ def audit_saas_approval_item(
         title_evidence.extend([f"title_model.risk={risk}" for risk in title_model_result.risk_points])
     else:
         title_result, title_confidence, title_evidence = _title_result_from_model_or_rule(item, use_model)
+
+    title_result, packaging_veto = _apply_binary_packaging_guard(item, title_result)
+    if packaging_veto is not None:
+        title_evidence.append(f"binary-contract guard({packaging_veto})")
 
     page_price = get_page_actual_price(item)
     crawl_result: InternalCrawlResult | None = None
@@ -746,9 +957,64 @@ def audit_saas_approval_item(
         if action == WorkflowAction.APPROVE:
             action = WorkflowAction.MANUAL_CHECK
             suggested = [WorkflowAction.MANUAL_CHECK]
-    reason = _reason(title_result, link_result.sku_link_check, link_result.price_check, price_vs_customer_check, link_result.reachable, link_result.off_shelf, evidence)
-    if risk_words and action == WorkflowAction.MANUAL_CHECK:
+
+    # Price plausibility / sale-unit review is a separate dimension: it never
+    # accepts a 100x page price as "成功", never silently compares box against
+    # piece, and never lets the stale narrative drive an automatic reject.
+    page_price_status = str(getattr(item, "pagePriceStatus", "") or "").strip()
+    if not page_price_status and link_result.page_price is not None:
+        page_price_status = "OK"
+    price_review = classify_price_review(
+        page_price=link_result.page_price,
+        page_price_status=page_price_status,
+        saas_price=item.price,
+        customer_price=customer_price,
+        customer_attributes=item.customerAttributes,
+        document_distribution=document_price_distribution,
+        page_price_source=str(getattr(item, "pagePriceSource", "") or ""),
+    )
+    price_review_required = price_review.review_required
+    final_price_check = link_result.price_check
+    final_price_vs_customer_check = price_vs_customer_check
+    if price_review_required:
+        final_price_check = price_review.status
+        final_price_vs_customer_check = PAGE_PRICE_UNDER_REVIEW
+        evidence = [
+            *[entry for entry in evidence if not _stale_price_evidence(entry)],
+            f"页面价格={link_result.page_price}",
+            *price_review.evidence,
+        ]
+        if (
+            title_result == "NOT_SAME"
+            or link_result.sku_link_check == "MISMATCH"
+            or link_result.reachable is False
+            or link_result.off_shelf is True
+        ):
+            action = WorkflowAction.REJECT
+            suggested = [WorkflowAction.REJECT, WorkflowAction.MANUAL_CHECK]
+        else:
+            action = WorkflowAction.MANUAL_CHECK
+            suggested = [WorkflowAction.MANUAL_CHECK]
+
+    reason = _reason(
+        title_result,
+        link_result.sku_link_check,
+        final_price_check,
+        final_price_vs_customer_check,
+        link_result.reachable,
+        link_result.off_shelf,
+        evidence,
+    )
+    if risk_words and action == WorkflowAction.MANUAL_CHECK and not price_review_required:
         reason = "标题包含替代款/通用/适用/升级款等风险词，需人工确认是否为原型号同款"
+    if packaging_veto is not None:
+        reason = f"{reason}；包装规格硬规则否决：{packaging_veto}"
+    if price_review_required:
+        reason = (
+            price_review.reason
+            if action != WorkflowAction.REJECT
+            else f"{reason}；价格复核：{price_review.reason}"
+        )
     return SaasSameProductApprovalAuditResult(
         vCommodityId=item.vCommodityId,
         skuId=item.skuId,
@@ -760,7 +1026,7 @@ def audit_saas_approval_item(
         json_price=item.price,
         page_actual_price=link_result.page_price,
         customer_price=customer_price,
-        price_vs_customer_check=price_vs_customer_check,
+        price_vs_customer_check=final_price_vs_customer_check,
         crawl_status=link_result.crawl_status,
         page_status=link_result.page_status,
         page_title=link_result.page_title,
@@ -772,7 +1038,7 @@ def audit_saas_approval_item(
         title_match_result=title_result,
         title_match_confidence=title_confidence,
         sku_link_check=link_result.sku_link_check,
-        price_check=link_result.price_check,
+        price_check=final_price_check,
         reachable=link_result.reachable,
         off_shelf=link_result.off_shelf,
         primary_action=action,
@@ -829,6 +1095,11 @@ def audit_saas_approval_records(
                 if on_title_model_result is None
                 else _precompute_title_model_results(records, on_title_model_result)
             )
+    # Same-document page-price distribution is part of the plausibility gate;
+    # it is computed once from the projected page prices of this response.
+    distributions = build_document_price_distributions(
+        (record.vCommodityId, get_page_actual_price(record)) for record in records
+    )
     results = [
         audit_saas_approval_item(
             record,
@@ -846,6 +1117,7 @@ def audit_saas_approval_records(
             ),
             crawl_results=crawl_results,
             use_crawl_result=use_crawl_result,
+            document_price_distribution=distributions.get(record.vCommodityId),
         )
         for record in records
     ]
@@ -872,6 +1144,27 @@ def audit_saas_approval_records(
         "crawl_failed_count": len([r for r in results if r.crawl_status in {"FAILED", "TIMEOUT", "CAPTCHA", "ACCESS_DENIED"}]),
         "crawl_price_mismatch_count": len([r for r in results if r.price_check == "MISMATCH" and r.crawl_matched]),
         "model_unavailable_count": len([r for r in results if r.title_match_result == "MODEL_UNAVAILABLE"]),
+        "price_review_required_count": len([
+            r
+            for r in results
+            if r.price_check
+            in {
+                "RATIO_ANOMALY",
+                "DOCUMENT_DISTRIBUTION_ANOMALY",
+                "UNIT_MISMATCH",
+                "UNIT_UNKNOWN",
+            }
+        ]),
+        "price_anomaly_review_count": len([
+            r
+            for r in results
+            if r.price_check in {"RATIO_ANOMALY", "DOCUMENT_DISTRIBUTION_ANOMALY"}
+        ]),
+        "price_unit_review_count": len([
+            r
+            for r in results
+            if r.price_check in {"UNIT_MISMATCH", "UNIT_UNKNOWN"}
+        ]),
     }
     for v_commodity_id, group_results in groups.items():
         prefix = f"group.{v_commodity_id}"

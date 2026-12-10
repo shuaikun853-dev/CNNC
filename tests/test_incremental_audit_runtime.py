@@ -2950,10 +2950,13 @@ def test_finalize_updates_batch_state_and_preserves_external_events(tmp_path):
 
     assert result.publication is not None
     batch_state = (paths.run_dir / "BATCH_STATE.md").read_text(encoding="utf-8")
-    assert "status: COMPLETE" in batch_state
+    # WP6: a mocked publication carries no durable completeness evidence, so the
+    # day must be labelled legacy-unverified instead of a silent COMPLETE.
+    assert "status: COMPLETE_LEGACY_UNVERIFIED" in batch_state
     assert "authorization: zhaoshang_create=enabled" in batch_state
     assert f"output: {output.resolve()}" in batch_state
-    assert "blocker: none" in batch_state
+    assert "blocker: none" not in batch_state
+    assert "legacy final without completeness evidence" in batch_state
     assert external_event in batch_state
 
 

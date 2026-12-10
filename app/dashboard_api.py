@@ -244,6 +244,16 @@ class _CloseoutBody(BaseModel):
 class _ForceCloseoutBody(_CloseoutBody):
     confirm: bool = False
     expected_missing_page_price_rows: int = Field(ge=0)
+    # WP6: the four frozen-count limits (default 0; never used to legalise a gap)
+    # and the operator missing-price exception authorisation.
+    max_missing_price_rows: int = Field(default=0, ge=0)
+    max_remote_incomplete: int = Field(default=0, ge=0)
+    max_unresolved_remote_tasks: int = Field(default=0, ge=0)
+    max_unaccounted_input_rows: int = Field(default=0, ge=0)
+    exception_path: str | None = None
+    exception_id: str | None = None
+    expected_exception_sha256: str | None = None
+    expected_exception_count: int | None = Field(default=None, ge=0)
 
 
 class _ReexportBody(BaseModel):
@@ -426,17 +436,46 @@ def dashboard_action_force_closeout(
             "expected": body.expected_missing_page_price_rows,
             "actual": actual,
             "message": "未爬到价格的业务行数已变化,请刷新页面后重新确认"})
-    if actual > FORCE_CLOSEOUT_MISSING_PRICE_LIMIT:
+    if actual > 0 and not body.exception_path:
+        # WP6: any missing-price gap needs an explicit operator-authored
+        # exception; the old hard-coded 30-row cap is gone (it was an arbitrary
+        # business limit that silently accepted gaps).
         raise HTTPException(status_code=409, detail={
-            "error_code": "MISSING_PRICE_LIMIT_EXCEEDED",
+            "error_code": "EXCEPTION_REQUIRED",
             "actual": actual,
-            "limit": FORCE_CLOSEOUT_MISSING_PRICE_LIMIT,
-            "message": "未爬到价格的业务行超过强制收口上限"})
+            "message": "存在缺价行:必须提供业务批准的缺价例外清单(exception_path)后才能强制收口"})
+    if body.exception_path:
+        # The operator must have reviewed the exact exception manifest before
+        # this write action: the previewed SHA-256 (and row count) are locks, not
+        # optional metadata.  Without them the exception could be swapped after
+        # the operator confirmed it.  The CLI validates coverage/snapshot
+        # consistency of the same file; the API refuses to start it unlocked.
+        if not (body.expected_exception_sha256 or body.exception_id):
+            raise HTTPException(status_code=409, detail={
+                "error_code": "EXCEPTION_SHA_REQUIRED",
+                "actual": actual,
+                "message": "提供缺价例外清单时必须同时锁定预览的 SHA-256"})
+        if body.expected_exception_count is None:
+            raise HTTPException(status_code=409, detail={
+                "error_code": "EXCEPTION_COUNT_REQUIRED",
+                "actual": actual,
+                "message": "提供缺价例外清单时必须同时锁定预览的例外条数"})
     handle = _start_action_or_http_error(
         action_type="force-closeout",
         business_date=business_date,
-        max_incomplete=FORCE_CLOSEOUT_MISSING_PRICE_LIMIT,
         expected_missing_page_price_rows=actual,
+        integrity_options={
+            "max_incomplete": 10,
+            "max_remote_incomplete": body.max_remote_incomplete,
+            "max_unresolved_remote_tasks": body.max_unresolved_remote_tasks,
+            "max_unaccounted_input_rows": body.max_unaccounted_input_rows,
+            "max_missing_price_rows": body.max_missing_price_rows,
+            "exception_path": body.exception_path,
+            "expected_exception_sha256": (
+                body.expected_exception_sha256 or body.exception_id
+            ),
+            "expected_exception_count": body.expected_exception_count,
+        },
     )
     return _accepted_action_response(handle)
 
@@ -589,6 +628,22 @@ def _load_curl_refresh_result() -> dict | None:
     return _load_result_artifact(_CURL_REFRESH_RESULT_PATH)
 
 
+def _load_auth_curl_guard() -> dict | None:
+    """Read the persisted daily-cURL-guard business status (explicit, typed).
+
+    The runtime writes ``<run_dir>/auth_curl_guard.json`` (status, needs_attention,
+    checked_at) before tick/finalize/closeout.  Read-only; absent/corrupt -> None.
+    """
+    try:
+        artifact = runtime_paths(_today()).run_dir / "auth_curl_guard.json"
+        if not artifact.is_file():
+            return None
+        loaded = json.loads(artifact.read_text(encoding="utf-8"))
+        return loaded if isinstance(loaded, dict) else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
 @router.get("/api/cnnc-auth/status")
 def dashboard_cnnc_auth_status() -> JSONResponse:
     """CNNC 认证只读状态;get_status 纯本地读(state/cURL 文件),无网络副作用。"""
@@ -606,6 +661,7 @@ def dashboard_cnnc_auth_status() -> JSONResponse:
     curl_refresh = _load_curl_refresh_result()
     if curl_refresh is not None:
         payload["last_curl_refresh"] = curl_refresh
+    payload["daily_curl_guard"] = _load_auth_curl_guard()
     return JSONResponse(payload, headers=_NO_STORE)
 
 
@@ -745,15 +801,26 @@ def dashboard_cnnc_auth_import_token(
              "status_name": "AUTH_MAINTENANCE_BUSY"},
             status_code=409, headers=_NO_STORE)
     from scripts.cnnc_auth_core import (
-        CnncAuthError, CnncAuthProvider, is_access_token,
+        CnncAuthError, CnncAuthProvider, CnncAuthStatus, is_access_token,
     )
     if not is_access_token(token):
         raise HTTPException(status_code=400, detail={
             "error_code": "CNNC_TOKEN_INVALID",
             "message": "token 形态不合法，请确认复制的是当前门户的 token"})
+    provider = CnncAuthProvider()
     try:
-        CnncAuthProvider().publish_manual_token(token, source="browser-import")
+        provider.publish_manual_token(token, source="browser-import")
     except CnncAuthError as exc:
+        if exc.status == CnncAuthStatus.CURL_SYNC_FAILED:
+            # Token verified + state published; only cURL is stale.  This is a
+            # partial success, NOT a "token 只读验证失败", and it resumes the
+            # normal flow (the operator only needs to补齐 cURL).
+            return JSONResponse(
+                {"imported": True,
+                 "partial": True,
+                 "curl_sync_status": "CURL_SYNC_FAILED",
+                 "note": "Token 已导入并生效；cURL 未全部同步，请点击“刷新 cURL”补齐，无需重新登录"},
+                headers=_NO_STORE)
         # 只报受控文案，绝不把 token 或底层细节回显到页面/日志。
         raise HTTPException(status_code=400, detail={
             "error_code": "CNNC_TOKEN_IMPORT_FAILED",
@@ -765,7 +832,9 @@ def dashboard_cnnc_auth_import_token(
             "type": type(exc).__name__}) from exc
     return JSONResponse(
         {"imported": True,
-         "note": "已导入当前浏览器登录态并同步 cURL；无需新登录"},
+         "partial": False,
+         "curl_sync_status": getattr(provider, "last_curl_sync_status", "") or "OK",
+         "note": "已导入当前浏览器登录态；cURL 已同步，无需新登录"},
         headers=_NO_STORE)
 
 

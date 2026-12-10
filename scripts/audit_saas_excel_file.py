@@ -59,7 +59,15 @@ from app.services.manual_zhaoshang_batch import (
 )
 from app.services.batch_zhaoshang_adapter import PURPOSE_LEGACY_STEP1_MANUAL
 from app.services.batch_sql_result_adapter import ALLOWED_MALLS
-from app.workflows.work_01_saas_approval_json_audit import audit_saas_approval_records
+from app.services.customer_match_attributes import collect_customer_attributes
+from app.services.price_review import (
+    build_document_price_distributions,
+    compute_price_columns,
+)
+from app.workflows.work_01_saas_approval_json_audit import (
+    audit_saas_approval_records,
+    recompute_audit_result_price_columns,
+)
 from scripts.auth_manager import AuthManager, SYSTEM_CONFIG
 from scripts.curl_utils import apply_curl_headers, internal_direct_opener, load_curl_command, parse_curl_command
 from scripts.zhaoshang_mall_mapping import is_zhaoshang_domain
@@ -1047,6 +1055,13 @@ VALUE_DISPLAY_NAMES = {
     # price_check
     "JSON_PRICE_MISSING": "JSON价格为空",
     "WAIT_PAGE_PRICE_CHECK": "待页面价格核验",
+    # price_review status (plausibility / sale-unit dimension)
+    "RATIO_ANOMALY": "价格异常待复核(比值)",
+    "DOCUMENT_DISTRIBUTION_ANOMALY": "价格异常待复核(同文档分布)",
+    "UNIT_MISMATCH": "计价单位口径冲突待复核",
+    "UNIT_UNKNOWN": "计价单位未知待复核",
+    "PAGE_PRICE_UNDER_REVIEW": "页面价格待复核",
+    "PRICE_UNDER_REVIEW": "待复核(未比较)",
     # price_vs_customer_check
     "WITHIN_THRESHOLD": "阈值内",
     "HIGHER_THAN_CUSTOMER_PRICE_30": "超过客户价30%",
@@ -1268,6 +1283,20 @@ def _write_record_results_sheet(
         while len(record_results) < len(rows):
             record_results.append(None)
 
+    # One authoritative same-document page-price distribution per workbook,
+    # shared by every row's plausibility review.
+    row_page_states = [
+        _compute_page_price_status(row, result)
+        for row, result in zip(rows, record_results)
+    ]
+    document_distributions = build_document_price_distributions(
+        (
+            row.get("vCommodityId") or row.get("documentId"),
+            state["page_price_value"],
+        )
+        for row, state in zip(rows, row_page_states)
+    )
+
     for row_index, (row, info, audit_result) in enumerate(zip(rows, enriched, record_results), start=2):
         merged: dict[str, Any] = {}
         for header in base_headers:
@@ -1318,43 +1347,68 @@ def _write_record_results_sheet(
             ):
                 merged[column] = ""
 
-        page_status_info = _compute_page_price_status(row, audit_result)
+        page_status_info = row_page_states[row_index - 2]
         merged["page_price_value"] = page_status_info["page_price_value"]
         merged["page_price_status"] = page_status_info["page_price_status"]
         merged["page_price_source"] = page_status_info["page_price_source"]
 
-        page_vs_check, over_30 = compute_over_30_check(
-            customer_price=info.get("customerPrice"),
+        try:
+            customer_attributes = collect_customer_attributes(row, info)
+        except (TypeError, ValueError):
+            customer_attributes = []
+        distribution = document_distributions.get(
+            str(row.get("vCommodityId") or row.get("documentId") or "")
+        )
+
+        # 页面价格一旦存在/变化，就在同一操作里重算 价格检查/原因/证据/建议/决策，
+        # 不得让爬虫前生成的旧叙述与新的页面价并存（recon R4 A-04/A-09）。
+        effective_result = audit_result
+        if (
+            audit_result is not None
+            and page_status_info["page_price_value"] is not None
+            and str(page_status_info["page_price_status"] or "") in {"OK", "PRICE_IS_ZERO"}
+        ):
+            effective_result = recompute_audit_result_price_columns(
+                audit_result,
+                page_price=page_status_info["page_price_value"],
+                page_price_status=page_status_info["page_price_status"],
+                page_price_source=page_status_info["page_price_source"],
+                customer_attributes=customer_attributes,
+                document_price_distribution=distribution,
+            )
+            if effective_result is not audit_result:
+                merged["price_check"] = effective_result.price_check
+                merged["price_vs_customer_check"] = effective_result.price_vs_customer_check
+                merged["primary_action"] = effective_result.primary_action
+                merged["suggested_actions"] = effective_result.suggested_actions
+                merged["reason"] = effective_result.reason
+                merged["evidence"] = effective_result.evidence
+
+        # 单一价格列计算入口：价格合理性/单位口径复核 + SaaS-vs-客户价 + 变动 + 最终决策
+        price_columns = compute_price_columns(
+            saas_price=parse_decimal(row.get("price")),
             page_price=page_status_info["page_price_value"],
             page_price_status=page_status_info["page_price_status"],
-        )
-        merged["page_vs_customer_check"] = page_vs_check
-        merged["over_30pct"] = over_30
-
-        # SaaS 价 vs 客户价预检（爬虫前就能算）
-        saas_price_for_check = row.get("price")
-        if not isinstance(saas_price_for_check, Decimal):
-            saas_price_for_check = parse_decimal(saas_price_for_check)
-        saas_vs_cust_status, _saas_vs_cust_evidence = compute_saas_price_vs_customer(
             customer_price=info.get("customerPrice"),
-            saas_price=saas_price_for_check,
+            customer_attributes=customer_attributes,
+            document_distribution=distribution,
+            page_price_source=page_status_info["page_price_source"],
         )
-        merged["saas_price_vs_customer"] = saas_vs_cust_status
-
-        # 价格变动（SaaS json 里的价 vs 爬虫拿到的页面价）
-        price_changed_status, _pc_evidence = compute_price_changed(
-            saas_price=saas_price_for_check,
-            page_price=page_status_info["page_price_value"],
-            page_price_status=page_status_info["page_price_status"],
-        )
-        merged["price_changed"] = price_changed_status
-
-        # 综合最终决策
-        merged["final_decision"] = compute_final_decision(
-            saas_vs_customer_status=saas_vs_cust_status,
-            price_changed_status=price_changed_status,
-            over_30pct_value=over_30,
-        )
+        merged["page_vs_customer_check"] = price_columns.columns["page_vs_customer_check"]
+        merged["over_30pct"] = price_columns.columns["over_30pct"]
+        merged["saas_price_vs_customer"] = price_columns.columns["saas_price_vs_customer"]
+        merged["price_changed"] = price_columns.columns["price_changed"]
+        merged["final_decision"] = price_columns.columns["final_decision"]
+        if price_columns.review_required:
+            merged["price_check"] = price_columns.columns["price_check"]
+            if effective_result is None:
+                merged["primary_action"] = WorkflowAction.MANUAL_CHECK
+                merged["suggested_actions"] = [WorkflowAction.MANUAL_CHECK]
+                merged["reason"] = price_columns.price_review.reason
+                merged["evidence"] = list(price_columns.price_review.evidence)
+        elif effective_result is not None:
+            merged["price_check"] = effective_result.price_check
+            merged["price_vs_customer_check"] = effective_result.price_vs_customer_check
 
         # 价格指数管控（公告附件1）：是=可推送，否=直接推送失败
         decision = decisions[row_index - 2] if decisions is not None and row_index - 2 < len(decisions) else None
@@ -1372,10 +1426,11 @@ def _write_record_results_sheet(
         mark_scope = getattr(getattr(control, "config", None), "mark_scope", "row")
         not_same_fill = _not_same_highlight_fill(not_same_highlight)
 
-        row_is_over = (
-            over_30 == "TRUE"
-            or saas_vs_cust_status == "SAAS_HIGHER_THAN_CUSTOMER_30"
-            or price_changed_status == "CHANGED"
+        row_is_over = not price_columns.review_required and (
+            price_columns.columns["over_30pct"] == "TRUE"
+            or price_columns.columns["saas_price_vs_customer"]
+            == "SAAS_HIGHER_THAN_CUSTOMER_30"
+            or price_columns.columns["price_changed"] == "CHANGED"
             or page_status_info["page_price_status"] == "PRICE_IS_ZERO"
         )
         # 模型判非同款：只标同款结论列和原因列。F 列（互联网标题）与正式表其它

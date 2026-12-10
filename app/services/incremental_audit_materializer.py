@@ -19,7 +19,10 @@ from openpyxl import load_workbook
 
 TENANT_ID = "188605"
 COMMODITY_POOL_ID = "222"
-MANIFEST_SCHEMA_VERSION = 1
+#: WP6: schema 2 adds the additive ``completeness`` evidence block.  Schema 1
+#: sidecars stay readable/reusable; the workbook bytes/hash never change.
+MANIFEST_SCHEMA_VERSION = 2
+LEGACY_MANIFEST_SCHEMA_VERSION = 1
 EMBEDDED_MANIFEST_PREFIX = "incremental_audit_input_manifest_sha256="
 WRITER_CONTRACT_VERSION = "legacy-workbook-v1"
 
@@ -60,6 +63,9 @@ class MaterializationResult:
     row_count: int
     reused: bool
     recovered_sidecar: bool = False
+    #: Durable completeness evidence requested for this publication (None for
+    #: legacy/v1 reuse).
+    completeness: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -98,6 +104,20 @@ def _jsonable(value: Any) -> Any:
 def _canonical_hash(value: Any) -> str:
     encoded = json.dumps(_jsonable(value), ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _comparable_completeness(value: Mapping[str, Any] | None) -> Any:
+    """Completeness evidence minus volatile observation timestamps.
+
+    A crash-recovery retry re-observes the same frozen counts at a later second;
+    only the durable evidence fields participate in the conflict check.
+    """
+    if not isinstance(value, Mapping):
+        return None
+    comparable = {
+        key: item for key, item in value.items() if key != "counts_observed_at"
+    }
+    return _jsonable(comparable)
 
 
 def _file_sha256(path: Path) -> str:
@@ -325,9 +345,12 @@ class LegacyWorkbookMaterializer:
         input_manifest_sha256: str,
         workbook_sha256: str,
         projection: WorkbookProjection,
+        completeness: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        return {
-            "schema_version": MANIFEST_SCHEMA_VERSION,
+        payload = {
+            "schema_version": (
+                MANIFEST_SCHEMA_VERSION if completeness is not None else LEGACY_MANIFEST_SCHEMA_VERSION
+            ),
             "input_manifest_sha256": input_manifest_sha256,
             "workbook_sha256": workbook_sha256,
             "row_count": len(projection.keys),
@@ -341,6 +364,9 @@ class LegacyWorkbookMaterializer:
             "frozen_snapshot_id": _text(artifact.frozen_snapshot_id),
             "frozen_snapshot_hash": _text(artifact.frozen_snapshot_hash),
         }
+        if completeness is not None:
+            payload["completeness"] = _jsonable(dict(completeness))
+        return payload
 
     @staticmethod
     def _write_manifest_atomically(path: Path, payload: Mapping[str, Any]) -> str:
@@ -363,6 +389,7 @@ class LegacyWorkbookMaterializer:
         manifest_path: Path,
         artifact: FrozenAuditArtifact,
         input_manifest_sha256: str,
+        completeness: Mapping[str, Any] | None = None,
     ) -> MaterializationResult:
         try:
             projection = self._validate_workbook(output_path, artifact)
@@ -386,16 +413,45 @@ class LegacyWorkbookMaterializer:
                 raise ArtifactConflictError("published artifact record_results matrix differs from its manifest")
             if manifest.get("summary_business_sha256") != projection.summary_business_sha256:
                 raise ArtifactConflictError("published artifact summary statistics differ from its manifest")
+            existing_completeness = manifest.get("completeness")
+            if completeness is not None and existing_completeness is not None:
+                if _comparable_completeness(existing_completeness) != _comparable_completeness(completeness):
+                    raise ArtifactConflictError(
+                        "published artifact completeness evidence differs from the requested publication"
+                    )
+            # A schema-1 sidecar (or a v2 sidecar written without completeness)
+            # is accepted as durable legacy evidence; the caller resolves the
+            # legacy state and never back-fills it.
+            resolved_completeness = (
+                existing_completeness if isinstance(existing_completeness, Mapping) else None
+            )
             return MaterializationResult(
-                output_path, manifest_path, input_manifest_sha256, _file_sha256(manifest_path), workbook_sha256, len(projection.keys), True
+                output_path,
+                manifest_path,
+                input_manifest_sha256,
+                _file_sha256(manifest_path),
+                workbook_sha256,
+                len(projection.keys),
+                True,
+                completeness=resolved_completeness,
             )
 
         if self._embedded_manifest_hash(output_path) != input_manifest_sha256:
             raise ArtifactConflictError("published workbook lacks embedded evidence for this frozen input")
-        payload = self._manifest_payload(artifact, input_manifest_sha256, workbook_sha256, projection)
+        payload = self._manifest_payload(
+            artifact, input_manifest_sha256, workbook_sha256, projection, completeness
+        )
         manifest_sha256 = self._write_manifest_atomically(manifest_path, payload)
         return MaterializationResult(
-            output_path, manifest_path, input_manifest_sha256, manifest_sha256, workbook_sha256, len(projection.keys), True, True
+            output_path,
+            manifest_path,
+            input_manifest_sha256,
+            manifest_sha256,
+            workbook_sha256,
+            len(projection.keys),
+            True,
+            True,
+            completeness=_jsonable(dict(completeness)) if completeness is not None else None,
         )
 
     @staticmethod
@@ -419,13 +475,21 @@ class LegacyWorkbookMaterializer:
             not_same_highlight=not_same_highlight,
         )
 
-    def materialize(self, artifact: FrozenAuditArtifact, output_path: Path | str) -> MaterializationResult:
+    def materialize(
+        self,
+        artifact: FrozenAuditArtifact,
+        output_path: Path | str,
+        *,
+        completeness: Mapping[str, Any] | None = None,
+    ) -> MaterializationResult:
         output_path = Path(output_path)
         self._validate_artifact(artifact, output_path)
         input_manifest_sha256 = self._input_manifest_hash(artifact)
         manifest_path = self._manifest_path(output_path)
         if output_path.exists():
-            return self._result_from_existing(output_path, manifest_path, artifact, input_manifest_sha256)
+            return self._result_from_existing(
+                output_path, manifest_path, artifact, input_manifest_sha256, completeness
+            )
         if manifest_path.exists():
             raise ArtifactConflictError("manifest exists without its published workbook")
 
@@ -459,10 +523,19 @@ class LegacyWorkbookMaterializer:
             if self._after_workbook_replace is not None:
                 self._after_workbook_replace()
             workbook_sha256 = _file_sha256(output_path)
-            payload = self._manifest_payload(artifact, input_manifest_sha256, workbook_sha256, projection)
+            payload = self._manifest_payload(
+                artifact, input_manifest_sha256, workbook_sha256, projection, completeness
+            )
             manifest_sha256 = self._write_manifest_atomically(manifest_path, payload)
             return MaterializationResult(
-                output_path, manifest_path, input_manifest_sha256, manifest_sha256, workbook_sha256, len(projection.keys), False
+                output_path,
+                manifest_path,
+                input_manifest_sha256,
+                manifest_sha256,
+                workbook_sha256,
+                len(projection.keys),
+                False,
+                completeness=_jsonable(dict(completeness)) if completeness is not None else None,
             )
         finally:
             temp_path.unlink(missing_ok=True)

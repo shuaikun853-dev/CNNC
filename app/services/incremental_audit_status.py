@@ -12,6 +12,13 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from app.services.customer_price_semantics import CUSTOMER_ABSENT_SKIPPED, customer_price_business_state
+from app.services.completion_integrity import (
+    STATE_BLOCKED,
+    STATE_COMPLETE,
+    STATE_COMPLETE_LEGACY_UNVERIFIED,
+    STATE_COMPLETE_WITH_EXCEPTIONS,
+    assess_already_finalized,
+)
 from app.services.daily_audit_store import ProcessLock
 from app.services.incremental_audit_runtime import DEFAULT_RUNTIME_ROOT, runtime_paths
 from app.services.legacy_zhaoshang_adapter import EXTERNAL_TOOL_PATH
@@ -138,10 +145,49 @@ def collect_production_writer_status(
     return writer
 
 
+def _scheduler_overlap(
+    *, business_date: str, runtime_root: Path | str
+) -> dict[str, Any]:
+    """WP2: durable SKIPPED_ALREADY_RUNNING follow-up state (read-only).
+
+    The OS lock remains the safety authority; this bucket only makes skipped
+    ticks observable (streak, last owner/reason, next action) so an operator can
+    tell "mutual exclusion worked" apart from "the scheduler silently idled".
+    """
+    from app.services.incremental_audit_runtime import (
+        SCHEDULER_SKIP_STREAK_ALERT_THRESHOLD,
+        read_scheduler_skip_state,
+    )
+
+    state = read_scheduler_skip_state(
+        business_date=business_date, runtime_root=runtime_root
+    )
+    if not state:
+        return {
+            "consecutive_skips": 0,
+            "last_skip_at": None,
+            "last_skip_reason": None,
+            "last_owner": {},
+            "next_action": None,
+            "alert_threshold": SCHEDULER_SKIP_STREAK_ALERT_THRESHOLD,
+        }
+    return {
+        "consecutive_skips": int(state.get("consecutive_skips") or 0),
+        "first_skip_at": state.get("first_skip_at"),
+        "last_skip_at": state.get("last_skip_at"),
+        "last_skip_reason": state.get("last_skip_reason"),
+        "last_owner": dict(state.get("last_owner") or {}),
+        "last_requested_command": state.get("requested_command"),
+        "next_action": state.get("next_action"),
+        "alert_threshold": SCHEDULER_SKIP_STREAK_ALERT_THRESHOLD,
+    }
+
+
 def _empty_status(
     business_date: str,
     state_path: Path,
     production_writer: dict[str, Any],
+    scheduler_overlap: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return {
         "business_date": business_date,
@@ -179,6 +225,13 @@ def _empty_status(
         "lease": {"active": False, "stale": False, "expires_at": None},
         "remote_health": evaluate_remote_stall([]),
         "production_writer": production_writer,
+        "scheduler_overlap": scheduler_overlap or {
+            "consecutive_skips": 0,
+            "last_skip_at": None,
+            "last_skip_reason": None,
+            "last_owner": {},
+            "next_action": None,
+        },
         "next_actions": ["run a shadow tick to create today's durable state"],
     }
 
@@ -435,6 +488,22 @@ def _customer_price_summary(
 
 def _next_actions(status: dict[str, Any]) -> list[str]:
     if status["state"] == "FINALIZED":
+        final = status.get("final") or {}
+        state = str(final.get("state") or "")
+        if state == STATE_COMPLETE:
+            return ["none; the frozen daily workbook is finalized"]
+        if state == STATE_COMPLETE_WITH_EXCEPTIONS:
+            return ["none; published with approved missing-price exceptions"]
+        if state == STATE_COMPLETE_LEGACY_UNVERIFIED:
+            return [
+                "legacy final without completeness evidence; counts are not proven; "
+                "inspect the durable metrics before treating this day as complete"
+            ]
+        if state == STATE_BLOCKED:
+            return [
+                "finalized under observe mode with an integrity block; inspect the "
+                "completeness counts and obtain a corrected publication"
+            ]
         return ["none; the frozen daily workbook is finalized"]
     if status.get("remote_health", {}).get("stall_detected"):
         return [
@@ -474,8 +543,25 @@ def collect_runtime_status(
         business_date=business_date,
         runtime_root=runtime_root,
     )
+    scheduler_overlap = _scheduler_overlap(
+        business_date=business_date, runtime_root=runtime_root
+    )
     if not paths.state_path.is_file():
-        return _empty_status(business_date, paths.state_path, production_writer)
+        return _empty_status(
+            business_date, paths.state_path, production_writer, scheduler_overlap
+        )
+    overlap_pending = int(scheduler_overlap.get("consecutive_skips") or 0) >= int(
+        scheduler_overlap.get("alert_threshold") or 3
+    )
+    if overlap_pending:
+        # A locked-out scheduler did not do any work this slot; durable state is
+        # unchanged, but the operator must know the day is idling behind another
+        # writer instead of mistaking it for a normal no-op.
+        scheduler_overlap["next_action"] = (
+            "another writer held the production lock for "
+            f"{scheduler_overlap['consecutive_skips']} consecutive triggers; durable work "
+            "is unchanged; stop parallel manual commands or wait for the next slot"
+        )
 
     uri = f"file:{paths.state_path.resolve().as_posix()}?mode=ro"
     connection = sqlite3.connect(uri, uri=True)
@@ -489,7 +575,9 @@ def collect_runtime_status(
             (business_date,),
         ).fetchone()
         if run is None:
-            return _empty_status(business_date, paths.state_path, production_writer)
+            return _empty_status(
+                business_date, paths.state_path, production_writer, scheduler_overlap
+            )
         run_id = int(run["id"])
         latest = connection.execute(
             """SELECT id, observed_at, row_count, ordered_hash
@@ -665,6 +753,10 @@ def collect_runtime_status(
         connection.close()
 
     finalized = str(run["state"]) == "FINALIZED"
+    # WP6: a FINALIZED run is described by its durable completeness evidence;
+    # legacy metrics (no completeness) resolve to COMPLETE_LEGACY_UNVERIFIED and
+    # are never presented as COMPLETE.
+    completeness_state = assess_already_finalized(metrics) if finalized else None
     failed_links: list[dict[str, Any]] = []
     if not finalized and target_snapshot_id is not None:
         from app.services.customer_prewarm_lifecycle import failed_customer_link_rows
@@ -708,6 +800,14 @@ def collect_runtime_status(
             page_price_required_rows = int(metrics.get("page_price_required_rows", 0) or 0)
         if artifact_missing is not None and artifact_missing != missing_page_price_rows:
             final_artifact_consistent = False
+    # WP6/T23: the workbook URL scan is a DIAGNOSTIC only.  It must never be
+    # mixed into the missing_price_rows count (the projection's __crawl_required
+    # basis is authoritative); keep the divergence visible for operators.
+    workbook_url_rows_not_priced = (
+        max(0, int(artifact_missing) - int(missing_page_price_rows))
+        if finalized and artifact_missing is not None
+        else None
+    )
 
     discovered = int(latest["row_count"]) if latest else 0
     crawl = {
@@ -806,7 +906,56 @@ def collect_runtime_status(
             "failed_customer_link_rows": failed_customer_link_count,
             "appended_failed_customer_link_rows": appended_failed_customer_link_rows,
             "artifact_consistent": final_artifact_consistent,
+            "workbook_url_rows_not_priced": workbook_url_rows_not_priced,
+            "missing_price_basis": "projected_crawl_required",
             "force_closeout_limit": FORCE_CLOSEOUT_MISSING_PRICE_LIMIT,
+            # WP6 additive completeness projection.  FINALIZED reads the durable
+            # frozen-publication block; live values stay for non-finalized days
+            # and are explicitly marked basis="live".
+            "state": (
+                completeness_state.state if completeness_state is not None else "ACTIVE"
+            ),
+            "legacy": (
+                completeness_state is not None
+                and completeness_state.state == STATE_COMPLETE_LEGACY_UNVERIFIED
+            ),
+            "basis": "frozen" if finalized else "live",
+            "completeness": (
+                completeness_state.as_completeness_block()
+                if completeness_state is not None
+                else None
+            ),
+            "thresholds": (
+                dict(completeness_state.thresholds)
+                if completeness_state is not None
+                else {}
+            ),
+            "exception": (
+                dict(completeness_state.exception_digest)
+                if completeness_state is not None
+                and completeness_state.exception_digest is not None
+                else None
+            ),
+            "remote_incomplete_jobs": (
+                int(completeness_state.counts.get("remote_incomplete", 0))
+                if completeness_state is not None
+                else 0
+            ),
+            "unresolved_remote_tasks": (
+                int(completeness_state.counts.get("unresolved_remote_tasks", 0))
+                if completeness_state is not None
+                else 0
+            ),
+            "unaccounted_input_rows": (
+                int(completeness_state.counts.get("unaccounted_input_rows", 0))
+                if completeness_state is not None
+                else 0
+            ),
+            "input_scope_proven": (
+                bool(completeness_state.input_scope.get("proven", True))
+                if completeness_state is not None
+                else None
+            ),
             # The detail/model/crawl/remote keys decompose computed_pending
             # one-to-one.  detail_terminal is part of that sum (terminal detail
             # now blocks); the customer_price_* keys are a business cross-cut
@@ -839,9 +988,20 @@ def collect_runtime_status(
             "expires_at": run["lease_expires_at"],
         },
         "production_writer": production_writer,
+        "scheduler_overlap": scheduler_overlap,
         "metrics": metrics,
     }
-    status["next_actions"] = _next_actions(status)
+    if overlap_pending:
+        status["next_actions"] = [
+            scheduler_overlap["next_action"],
+            *[
+                action
+                for action in _next_actions(status)
+                if not action.startswith("none;")
+            ],
+        ]
+    else:
+        status["next_actions"] = _next_actions(status)
     return status
 
 

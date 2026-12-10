@@ -1,4 +1,4 @@
-﻿"""Regression tests for the independent audit findings (2026-11-24).
+"""Regression tests for the independent audit findings (2026-11-24).
 
 One test class per audit fix:
 
@@ -658,13 +658,18 @@ def test_late_model_result_is_a_technical_failure(tmp_path: Path) -> None:
     )
     store = DailyAuditStore(tmp_path / "state.sqlite3")
     summary = run_incremental_tick(store, ProcessLock(tmp_path / "tick.lock"), _tick_config(policy), deps)
-    assert summary.outcome == "MANUAL_REVIEW_REQUIRED"
+    # WP2: an answer that arrives after its granted deadline is never published.
+    # It is classified *recoverable* (RETRYABLE) instead of permanently failed,
+    # so the next punctual attempt can still succeed idempotently.
+    assert summary.outcome == "PENDING_RETRY"
     token = store.acquire_lease(DATE, "check", 60)
     try:
         work = store.list_stage_work(token, stage="MODEL")
     finally:
         store.release_lease(token)
-    assert [row["state"] for row in work] == ["TERMINAL_FAILED"]
+    assert [row["state"] for row in work] == ["RETRYABLE_FAILED"]
+    assert int(work[0]["retryable"]) == 1
+    assert "MODEL_LATE_RESPONSE" in work[0]["error_text"]
     assert "granted deadline" in work[0]["error_text"]
 
 

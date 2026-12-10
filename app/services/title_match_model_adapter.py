@@ -10,6 +10,11 @@ from pydantic import Field
 from typing import Any
 
 from app.schemas.workflow import StrictModel
+from app.services.model_execution_gate import (
+    ModelRateLimitedError,
+    get_gate,
+    retry_after_from_http_error,
+)
 from app.services.same_product_match_policy import (
     BINARY_INSTRUCTION_SHA256,
     BINARY_OUTPUT_LABELS,
@@ -29,6 +34,7 @@ from app.services.title_match_calibration import (
     validate_calibrated_result,
 )
 from app.services.title_match_hard_rules import (
+    evaluate_binary_contract_guard,
     evaluate_same_hard_rules,
     standard_model_codes_present,
 )
@@ -66,6 +72,10 @@ class TitleMatchModelResult(StrictModel):
     quantity_note: str = ""
     request_sha256: str = ""
     calibration_version: str = ""
+    #: Marker proving the deterministic packaging guard ran for a binary
+    #: (``attributes_binary_v1``) verdict.  Persisted with the stage result so an
+    #: auditor can tell a guarded verdict from a pre-guard historical row.
+    binary_guard_version: str = ""
 
 
 ALLOWED_RESULTS = frozenset({"SAME", "NOT_SAME", "MANUAL_REVIEW", "MODEL_UNAVAILABLE"})
@@ -387,12 +397,19 @@ def _retry_model_call(
                 last_cause,
             )
         attempt += 1
+        retry_after_override: float | None = None
         try:
             return call(remaining_seconds)
         except error.HTTPError as exc:
             if not _retryable_model_failure(exc):
                 raise
             last_cause = exc
+            # WP2: a 429's Retry-After is authoritative for the wait.  If it
+            # cannot fit in the remaining attempt budget, fail fast with the
+            # typed rate-limit error instead of sleeping pointlessly - the
+            # durable breaker (written by the gate at the HTTP boundary) owns
+            # the cross-tick backoff.
+            retry_after_override = retry_after_from_http_error(exc)
         except CalibrationConfigurationError:
             raise
         except (error.URLError, TimeoutError, OSError, ValueError, KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
@@ -407,14 +424,24 @@ def _retry_model_call(
                 max(now - started_at, 0.0),
                 last_cause,
             ) from None
-        sleep_seconds = min(retry_sleep, remaining_seconds)
-        if sleep_seconds > 0:
+        if retry_after_override is not None:
+            if retry_after_override > remaining_seconds:
+                raise ModelRateLimitedError(
+                    f"{operation_name}: rate limited; Retry-After="
+                    f"{retry_after_override:.1f}s exceeds the remaining attempt budget",
+                    retry_after_seconds=retry_after_override,
+                )
+            sleep_seconds = max(0.0, float(retry_after_override))
+            jittered = min(sleep_seconds, remaining_seconds)
+        else:
+            sleep_seconds = min(retry_sleep, remaining_seconds)
             # Jittered spacing: under bounded concurrent batch calls a 429 or
             # 5xx burst must not retry in lockstep and amplify into a retry
             # storm against the provider.
             jittered = min(
                 sleep_seconds * (0.75 + 0.5 * random.random()), remaining_seconds
             )
+        if jittered > 0:
             print(
                 f"[model] {operation_name} failed attempt={attempt}, retry after {jittered:.3f}s: "
                 f"{_safe_failure_label(last_cause)}",
@@ -492,6 +519,8 @@ def _model_env() -> tuple[str, str, str] | None:
 def _post_model_payload(payload: dict, timeout_seconds: float | None = None) -> str:
     model_env = _model_env()
     if model_env is None:
+        # Fail before taking a gate slot: a configuration error is not a model
+        # call and must not consume concurrency/breaker budget.
         raise RuntimeError("TITLE_MATCH_MODEL_API_KEY 或 TITLE_MATCH_MODEL_BASE_URL 未配置")
     api_key, base_url, _model_name = model_env
     http_req = request.Request(
@@ -504,8 +533,28 @@ def _post_model_payload(payload: dict, timeout_seconds: float | None = None) -> 
         method="POST",
     )
     timeout = _model_timeout_seconds() if timeout_seconds is None else timeout_seconds
-    with request.build_opener(request.ProxyHandler({})).open(http_req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8")
+    # WP2 single model execution chokepoint: every entry point (incremental
+    # tick, recover-model, one-shot STEP_1 file entry, work_01, any CLI that
+    # imports this adapter) passes through the same hard concurrency ceiling,
+    # durable 429 breaker, idempotent batch claim and audit trail.
+    gate = get_gate()
+    ticket = gate.begin_call(timeout=timeout)
+    try:
+        with request.build_opener(request.ProxyHandler({})).open(http_req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+    except error.HTTPError as exc:
+        gate.end_call(
+            ticket,
+            outcome="rate_limited" if exc.code == 429 else "http_error",
+            http_status=exc.code,
+            retry_after_seconds=retry_after_from_http_error(exc),
+        )
+        raise
+    except BaseException:
+        gate.end_call(ticket, outcome="error")
+        raise
+    gate.end_call(ticket, outcome="ok", http_status=200)
+    return raw
 
 
 def _apply_hard_rule_veto(req: TitleMatchModelRequest, result: TitleMatchModelResult) -> TitleMatchModelResult:
@@ -577,6 +626,43 @@ def _apply_shared_post_validation(req: TitleMatchModelRequest, result: TitleMatc
     """
     result = _apply_hard_rule_veto(req, result)
     return _apply_substitute_risk_guard(req, result)
+
+
+#: Provenance marker for the binary-path packaging guard (see
+#: :func:`evaluate_binary_contract_guard`).  The guard is deterministic and is
+#: not part of the model input, so it never changes the frozen prompt hash or
+#: the response contract; it only fails a model SAME closed when the customer
+#: requires a packaging quantity and the candidate title does not express it.
+BINARY_CONTRACT_GUARD_VERSION = "packaging-guard-v1"
+
+
+def _apply_binary_contract_guard(
+    req: TitleMatchModelRequest, result: TitleMatchModelResult
+) -> TitleMatchModelResult:
+    """Deterministic packaging veto for the ``attributes_binary_v1`` path.
+
+    The frozen binary instruction already lists 包装规格/销售单位 as mandatory
+    identity evidence, but the binary call historically had no legacy
+    post-validation hook, so a model SAME could ignore packaging entirely.
+    This applies exactly the frozen clause (never the legacy R1/substitute
+    guards): a SAME verdict is downgraded to NOT_SAME when the customer side
+    requires a packaging quantity and the candidate title does not express it.
+    Every non-SAME verdict stands unchanged and the guard never manufactures a
+    SAME.
+    """
+    if result.match_result != "SAME":
+        return result
+    veto_reason = evaluate_binary_contract_guard(
+        req.query_str, req.sku_name, req.customer_attributes
+    )
+    if veto_reason is None:
+        return result.model_copy(update={"binary_guard_version": BINARY_CONTRACT_GUARD_VERSION})
+    return result.model_copy(update={
+        "match_result": "NOT_SAME",
+        "reason": f"{result.reason};包装规格硬规则否决({veto_reason})",
+        "risk_points": [*result.risk_points, f"binary-contract guard: {veto_reason}"],
+        "binary_guard_version": BINARY_CONTRACT_GUARD_VERSION,
+    })
 
 
 class ModelConfigurationError(RuntimeError):
@@ -715,7 +801,8 @@ def _call_binary_title_match_model(
             # failure even if the transport returned it happily.
             raise TimeoutError("binary model response arrived after its deadline")
         request_sha = hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode("utf-8")).hexdigest()
-        return _parse_binary_response(raw).model_copy(update={"request_sha256": request_sha})
+        parsed = _parse_binary_response(raw).model_copy(update={"request_sha256": request_sha})
+        return _apply_binary_contract_guard(req, parsed)
 
     return _retry_model_call(
         "binary title match model call",

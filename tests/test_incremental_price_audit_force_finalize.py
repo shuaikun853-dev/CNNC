@@ -17,6 +17,8 @@ import pytest
 from openpyxl import load_workbook
 
 from app.services.daily_audit_store import DailyAuditStore, FrozenSnapshotConflict, ProcessLock
+from app.services.completion_integrity import MissingPriceException, missing_price_records_sha256
+from app.services.page_price_semantics import valid_page_price_result
 from app.services.incremental_audit_runtime import (
     run_force_finalize_command,
     run_runtime_command,
@@ -77,7 +79,7 @@ def _seed_force(tmp_path: Path, *, rows=None, freeze=True):
         rows,
         f"{DATE}T10:01:00+00:00",
         headers=source_headers,
-        evidence={"observed_count": len(rows)},
+        evidence={"observed_count": len(rows), "saas_count": len(rows)},
     )["snapshot"]
     if freeze:
         store.freeze_snapshot(token, snapshot["id"])
@@ -166,26 +168,167 @@ def _complete_no_result_crawl(store, tmp_path, crawl, *, index=0):
     store.release_lease(token)
 
 
+def _settle_no_result(store, tmp_path, crawls):
+    """Settle every crawl as a terminal NO_RESULT row (missing price, no remote gap).
+
+    WP6: a missing-price row is a *terminal* row without a valid page price.  An
+    unfinished PENDING/SUBMITTED crawl is a technical blocker, never a CWX gap,
+    so CWX fixtures must settle the crawl work explicitly.
+    """
+    for index, crawl in enumerate(crawls):
+        _complete_no_result_crawl(store, tmp_path, crawl, index=index)
+
+
+def _exception_from_build(store, built):
+    """Exception covering exactly the artifact's authoritative missing identities."""
+    ids = list(built.missing_record_ids)
+    records = []
+    for record_id in ids:
+        document, sku, url = record_id.split("|", 2)
+        records.append(
+            {
+                "record_id": record_id,
+                "document_id": document,
+                "sku_id": sku,
+                "ext_url": url,
+                "reason_code": "PREWARM_FAILED_LINK",
+            }
+        )
+    sha = missing_price_records_sha256(records)
+    return MissingPriceException(
+        approved_by="业务审批-张三",
+        approved_at="2026-12-09T21:00:00+08:00",
+        reason="业务批准:该批缺价行由补采失败链接造成,允许以例外发布",
+        frozen_snapshot_id=int(built.frozen_snapshot_id),
+        business_date=DATE,
+        max_missing_price_rows=len(records),
+        records=tuple(records),
+        manifest_sha256=sha,
+    )
+
+
 def _metrics(store) -> dict:
     return json.loads(store.get_run(DATE)["metrics_json"] or "{}")
 
 
-# Case 1: normal force finalize over a bounded in-flight remote long tail.
+def _crawl_has_valid_price(crawl) -> bool:
+    try:
+        result = json.loads(str(crawl.get("result_json") or "{}"))
+    except (TypeError, ValueError):
+        return False
+    return isinstance(result, dict) and valid_page_price_result(result)
+
+
+def _failed_link_row(index):
+    return {
+        "mall": "comix",
+        "mall_name": "齐心商城",
+        "original_url": f"https://comix.example/failed-{index}",
+        "document_id": f"DOC-FAILED-{index}",
+        "document_ids": [f"DOC-FAILED-{index}"],
+        "reason": "终端失败",
+        "last_task_name": f"task-{index}",
+        "last_time": f"{DATE}T10:00:00+00:00",
+        "job_state": "MANUAL_REQUIRED",
+        "remote_job_id": 1000 + index,
+        "candidate_id": 1000 + index,
+        "redispatch_links_used": 1,
+        "owning_day": DATE,
+        "customer_evidence": {},
+    }
+
+
+def _exception_for_missing(store, *, approved_by="业务审批-张三", append_rows=()):
+    """Build the WP6 operator exception covering exactly the current missing rows.
+
+    Test helper only: production code never auto-generates an exception.  The
+    same deterministic list is rebuilt on both the publish and retry attempts.
+    """
+    token = store.acquire_lease(DATE, "exception-probe", 60)
+    try:
+        run = store.get_run(DATE)
+        snapshot_id = int(run["frozen_snapshot_id"])
+        items = store.ordered_snapshot_items(snapshot_id)
+        crawls = store.list_crawl_work(token)
+    finally:
+        store.release_lease(token)
+    crawls_by_key = {}
+    for crawl in crawls:
+        key = (
+            str(crawl["source_id"] or "").strip(),
+            str(crawl["sku_id"] or "").strip(),
+            str(crawl["exact_url"] or "").strip(),
+        )
+        crawls_by_key.setdefault(key, []).append(crawl)
+    records = []
+    for item in items:
+        row = dict(item["row"])
+        required = bool(
+            row.get("__crawl_required", bool(str(row.get("extLink") or "").strip()))
+        )
+        if not required:
+            continue
+        key = (
+            str(row.get("vCommodityId") or "").strip(),
+            str(row.get("skuId") or "").strip(),
+            str(row.get("extLink") or "").strip(),
+        )
+        if any(_crawl_has_valid_price(crawl) for crawl in crawls_by_key.get(key, [])):
+            continue
+        records.append(
+            {
+                "record_id": f"{key[0]}|{key[1]}|{key[2]}",
+                "document_id": key[0],
+                "sku_id": key[1],
+                "ext_url": key[2],
+                "reason_code": "PREWARM_FAILED_LINK",
+            }
+        )
+    for failure in append_rows:
+        records.append(
+            {
+                "record_id": f"{failure['document_id']}||{failure['original_url']}",
+                "document_id": str(failure["document_id"]),
+                "sku_id": "",
+                "ext_url": str(failure["original_url"]),
+                "reason_code": "PREWARM_FAILED_LINK",
+            }
+        )
+    sha = missing_price_records_sha256(records)
+    return MissingPriceException(
+        approved_by=approved_by,
+        approved_at="2026-12-09T21:00:00+08:00",
+        reason="业务批准:该批缺价行由补采失败链接造成,允许以例外发布",
+        frozen_snapshot_id=snapshot_id,
+        business_date=DATE,
+        max_missing_price_rows=len(records),
+        records=tuple(records),
+        manifest_sha256=sha,
+    )
+
+
+# Case 1: force finalize publishes through the WP6 evaluator.  A missing-price
+# gap requires the operator exception (CWX); remote/unaccounted gaps are never
+# tolerated, so the legacy "in-flight remote long tail" premise is invalid.
 def test_force_finalize_publishes_formal_workbook_with_force_audit(tmp_path):
     store, _snapshot, crawls = _seed_force(tmp_path)
-    _link_inflight_job(store, tmp_path, crawls)
+    _settle_no_result(store, tmp_path, crawls)
     output = tmp_path / "formal.xlsx"
+    exception = _exception_for_missing(store)
 
     publication = materialize_forced_frozen_daily_run(
         store, ProcessLock(tmp_path / "finalize.lock"), DATE, output, max_incomplete=2,
+        missing_price_exception=exception,
     )
 
     assert publication.already_finalized is False
-    # Business threshold counts data rows without a crawl result; the one
-    # in-flight remote job is recorded separately and never eats the budget.
+    assert publication.state == "COMPLETE_WITH_EXCEPTIONS"
+    assert publication.counts["missing_price_rows"] == 2
+    assert publication.counts["remote_incomplete"] == 0
     assert publication.forced_incomplete_count == 2
-    assert publication.remote_incomplete_job_count == 1
-    assert publication.blocker_count == 3
+    assert publication.remote_incomplete_job_count == 0
+    assert publication.blocker_count == 2
+    assert publication.exception_sha256 == f"sha256:{exception.manifest_sha256}"
     assert publication.materialization is not None
     assert publication.materialization.output_path == output.resolve()
     assert output.is_file()
@@ -209,34 +352,34 @@ def test_force_finalize_publishes_formal_workbook_with_force_audit(tmp_path):
     }
     assert metrics["force_finalize"] is True
     assert metrics["forced"] is True
+    assert metrics["final_state"] == "COMPLETE_WITH_EXCEPTIONS"
+    assert metrics["completeness"]["state"] == "COMPLETE_WITH_EXCEPTIONS"
+    assert metrics["completeness"]["counts"]["missing_price_rows"] == 2
+    assert metrics["completeness"]["counts"]["remote_incomplete"] == 0
+    assert metrics["completeness"]["exception"]["record_count"] == 2
+    assert metrics["completeness"]["counts_snapshot_id"] == run["frozen_snapshot_id"]
     assert metrics["forced_incomplete_count"] == 2
     assert metrics["forced_incomplete_item_count"] == 2
-    assert metrics["remote_incomplete_job_count"] == 1
-    assert metrics["blocker_count"] == 3
+    assert metrics["remote_incomplete_job_count"] == 0
+    assert metrics["blocker_count"] == 2
     assert metrics["force_finalize_max_incomplete"] == 2
     assert metrics["force_finalize_actual_incomplete"] == 2
-    assert metrics["force_finalize_reason"] == "operator accepted limited remote crawl incompleteness"
     assert metrics["force_finalize_at"]
     assert metrics["frozen_snapshot_id"] == run["frozen_snapshot_id"]
     assert metrics["frozen_row_count"] == 2
-    assert metrics["blocker_summary_at_force_finalize"]["crawl_awaiting_remote"] == 2
-    assert metrics["blocker_summary_at_force_finalize"]["remote_awaiting_remote"] == 1
-    tasks = metrics["force_finalize_incomplete_tasks"]
-    assert len(tasks) == 1
-    task = tasks[0]
-    assert task["remote_state"] == "SUBMITTED"
-    assert task["task_name"]
-    assert task["mall_code"] == "mall"
-    assert task["remote_identity"]
-    assert task["expected_subtask_count"] == 2
-    assert task["crawl_item_count"] == 2
-    assert {item["crawl_state"] for item in task["crawl_items"]} == {"SUBMITTED"}
+    assert metrics["force_finalize_incomplete_tasks"] == []
+    manifest = json.loads(
+        output.with_name(output.name + ".manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest["schema_version"] == 2
+    assert manifest["completeness"]["state"] == "COMPLETE_WITH_EXCEPTIONS"
 
 
 def test_force_publish_then_final_commit_failure_recovers_without_rewriting(tmp_path, monkeypatch):
     store, _snapshot, crawls = _seed_force(tmp_path)
-    _link_inflight_job(store, tmp_path, crawls)
+    _settle_no_result(store, tmp_path, crawls)
     output = tmp_path / "formal.xlsx"
+    exception = _exception_for_missing(store)
 
     def crash(*_args, **_kwargs):
         raise SystemExit("injected force final DB failure")
@@ -247,6 +390,7 @@ def test_force_publish_then_final_commit_failure_recovers_without_rewriting(tmp_
         materialize_forced_frozen_daily_run(
             store, ProcessLock(tmp_path / "finalize.lock"), DATE, output, max_incomplete=2,
             expected_missing_page_price_rows=2,
+            missing_price_exception=exception,
         )
     published = output.read_bytes()
     manifest_path = output.with_name(output.name + ".manifest.json")
@@ -261,82 +405,92 @@ def test_force_publish_then_final_commit_failure_recovers_without_rewriting(tmp_
     recovered = materialize_forced_frozen_daily_run(
         store, ProcessLock(tmp_path / "finalize.lock"), DATE, output, max_incomplete=2,
         expected_missing_page_price_rows=2,
+        missing_price_exception=exception,
     )
     assert recovered.already_finalized is False
     assert recovered.materialization is not None and recovered.materialization.reused is True
     assert output.read_bytes() == published
     assert manifest_path.read_bytes() == manifest
     assert store.get_run(DATE)["state"] == "FINALIZED"
+    assert _metrics(store)["final_state"] == "COMPLETE_WITH_EXCEPTIONS"
 
 
-def test_force_retry_after_evidence_drift_commits_published_metrics(tmp_path, monkeypatch):
+def test_force_retry_after_evidence_drift_blocks_without_rewriting(tmp_path, monkeypatch):
+    """WP6 I-4/T16: idempotent retry may only re-commit the intent's evidence.
+
+    The old test asserted that drifted evidence was committed under the published
+    metrics; the state machine now fail-closes with
+    FORCE_FINALIZE_RECOVERY_EVIDENCE_DRIFT instead.
+    """
+    failures = []
+    monkeypatch.setattr(
+        "app.services.customer_prewarm_lifecycle.failed_customer_link_rows",
+        lambda *_args, **_kwargs: list(failures),
+    )
     store, _snapshot, crawls = _seed_force(tmp_path)
-    job = _link_inflight_job(store, tmp_path, crawls)
+    for crawl in crawls:
+        _complete_crawl(store, crawl, "9.5")
+    failures.extend([_failed_link_row(0), _failed_link_row(1)])
+    exception = _exception_for_missing(store, append_rows=list(failures))
     output = tmp_path / "formal.xlsx"
+
+    original_commit = store.commit_finalization
 
     def crash(*_args, **_kwargs):
         raise SystemExit("injected final DB failure")
 
-    monkeypatch.setattr(store, "commit_finalization", crash, raising=False)
+    store.commit_finalization = crash
     with pytest.raises(SystemExit):
         materialize_forced_frozen_daily_run(
             store, ProcessLock(tmp_path / "finalize.lock"), DATE, output, max_incomplete=2,
             expected_missing_page_price_rows=2,
+            missing_price_exception=exception,
         )
+    store.commit_finalization = original_commit
     published = output.read_bytes()
-    manifest_path = output.with_name(output.name + ".manifest.json")
-    manifest = manifest_path.read_bytes()
-    monkeypatch.undo()
-    token = store.acquire_lease(DATE, "late-harvest", 60)
-    store.reconcile_remote_job(
-        token, int(job["id"]), remote_identity="mall|task-id-0|task-number-0",
-        state="COMPLETED", result={"https://shop.example/item": {"price": "9.5"}},
-    )
-    store.release_lease(token)
-    for crawl in crawls:
-        _complete_crawl(store, crawl)
-    with pytest.raises(FrozenSnapshotConflict, match="force publication intent"):
-        materialize_frozen_daily_run(
-            store, ProcessLock(tmp_path / "finalize.lock"), DATE, output,
+    # Evidence drifts: a third appended failed-link row appears, so the rebuilt
+    # missing count (3) no longer equals the published intent (2).
+    failures.append(_failed_link_row(2))
+    with pytest.raises(ForceFinalizeRejected) as excinfo:
+        materialize_forced_frozen_daily_run(
+            store, ProcessLock(tmp_path / "finalize.lock"), DATE, output, max_incomplete=2,
+            expected_missing_page_price_rows=2,
+            missing_price_exception=exception,
         )
+    assert excinfo.value.reason_code == "FORCE_FINALIZE_RECOVERY_EVIDENCE_DRIFT"
     assert store.get_run(DATE)["state"] == "FINALIZING"
-    recovered = materialize_forced_frozen_daily_run(
-        store, ProcessLock(tmp_path / "finalize.lock"), DATE, output, max_incomplete=2,
-        expected_missing_page_price_rows=2,
-    )
-    assert recovered.materialization is not None and recovered.materialization.reused is True
-    assert recovered.readiness.missing_page_price_rows == 2
-    assert recovered.forced_incomplete_count == 2
-    assert store.get_run(DATE)["state"] == "FINALIZED"
-    assert _metrics(store)["final_missing_page_price_rows"] == 2
-    assert _metrics(store)["force_finalize_actual_incomplete"] == 2
     assert output.read_bytes() == published
-    assert manifest_path.read_bytes() == manifest
 
 
-# Business example: 10 crawl rows + 1 remote job is allowed at max_incomplete=10.
+# Business example (WP6 change): an in-flight remote job is a frozen-count gap
+# and can NEVER be excused, even when the missing-price rows are covered by an
+# operator exception.  The old test asserted force published 10 missing rows +
+# 1 in-flight job; that is exactly the "silently accepted gap" WP6 forbids.
 def test_force_finalize_item_budget_is_not_consumed_by_remote_jobs(tmp_path):
     rows = [_row(f"v-{index}", f"sku-{index}", f"https://shop.example/item-{index}") for index in range(1, 11)]
     store, _snapshot, crawls = _seed_force(tmp_path, rows=rows)
     _link_inflight_job(store, tmp_path, crawls)
     output = tmp_path / "formal.xlsx"
+    exception = _exception_for_missing(store)
 
-    publication = materialize_forced_frozen_daily_run(
-        store, ProcessLock(tmp_path / "finalize.lock"), DATE, output, max_incomplete=10,
-    )
+    with pytest.raises(ForceFinalizeRejected) as excinfo:
+        materialize_forced_frozen_daily_run(
+            store, ProcessLock(tmp_path / "finalize.lock"), DATE, output, max_incomplete=10,
+            missing_price_exception=exception,
+        )
 
-    assert publication.forced_incomplete_count == 10
-    assert publication.remote_incomplete_job_count == 1
-    assert publication.blocker_count == 11  # 11 blockers, still allowed
-    assert store.get_run(DATE)["state"] == "FINALIZED"
-    assert output.is_file()
+    assert excinfo.value.reason_code == "REMOTE_INCOMPLETE_LIMIT_EXCEEDED"
+    assert excinfo.value.error_type == "FORCE_FINALIZE_BLOCKED"
+    assert store.get_run(DATE)["state"] != "FINALIZED"
+    assert not output.exists()
 
 
-# Case 2: tolerable incomplete items above the threshold must be refused.
+# Case 2: missing-price rows above the threshold must be refused without an
+# operator exception (remote gaps are separately never excusable).
 def test_force_finalize_rejects_when_incomplete_exceeds_max(tmp_path):
     rows = [_row(f"v-{index}", f"sku-{index}", f"https://shop.example/item-{index}") for index in range(1, 12)]
     store, _snapshot, crawls = _seed_force(tmp_path, rows=rows)
-    _link_inflight_job(store, tmp_path, crawls)
+    _settle_no_result(store, tmp_path, crawls)
     output = tmp_path / "formal.xlsx"
 
     with pytest.raises(ForceFinalizeRejected) as excinfo:
@@ -345,9 +499,10 @@ def test_force_finalize_rejects_when_incomplete_exceeds_max(tmp_path):
         )
 
     assert excinfo.value.error_type == "FORCE_FINALIZE_INCOMPLETE_LIMIT_EXCEEDED"
+    assert excinfo.value.reason_code == "MISSING_PRICE_THRESHOLD_EXCEEDED"
     assert excinfo.value.readiness is not None
-    assert excinfo.value.readiness.crawl_awaiting_remote == 11
-    assert excinfo.value.readiness.remote_awaiting_remote == 1
+    assert excinfo.value.readiness.missing_page_price_rows == 11
+    assert excinfo.value.readiness.remote_awaiting_remote == 0
     assert not output.exists()
     assert store.get_run(DATE)["state"] != "FINALIZED"
 
@@ -419,28 +574,33 @@ def test_force_finalize_rejects_remote_manual(tmp_path):
     assert not output.exists()
 
 
-def test_operator_force_closeout_accepts_remote_manual_when_missing_price_rows_are_bounded(tmp_path):
+def test_operator_force_closeout_never_excuses_remote_manual(tmp_path):
+    """WP6 change: a missing-price exception can never cover a remote gap, so
+    the old "accept remote manual" force path is now a hard refusal."""
     store, _snapshot, crawls = _seed_force(tmp_path)
     job = _link_inflight_job(store, tmp_path, crawls)
     token = store.acquire_lease(DATE, "manual", 60)
     store.mark_remote_manual(token, int(job["id"]), "remote task requires manual intervention")
     store.release_lease(token)
     output = tmp_path / "formal.xlsx"
+    exception = _exception_for_missing(store)
 
-    publication = materialize_forced_frozen_daily_run(
-        store,
-        ProcessLock(tmp_path / "finalize.lock"),
-        DATE,
-        output,
-        max_incomplete=20,
-        accept_unresolved_crawl=True,
-        expected_missing_page_price_rows=2,
-    )
+    with pytest.raises(ForceFinalizeRejected) as excinfo:
+        materialize_forced_frozen_daily_run(
+            store,
+            ProcessLock(tmp_path / "finalize.lock"),
+            DATE,
+            output,
+            max_incomplete=20,
+            accept_unresolved_crawl=True,
+            expected_missing_page_price_rows=2,
+            missing_price_exception=exception,
+        )
 
-    assert publication.forced_incomplete_count == 2
-    assert publication.readiness.missing_page_price_rows == 2
-    assert output.is_file()
-    assert store.get_run(DATE)["state"] == "FINALIZED"
+    assert excinfo.value.reason_code == "UNRESOLVED_REMOTE_TASKS_LIMIT_EXCEEDED"
+    assert excinfo.value.readiness.remote_manual == 1
+    assert not output.exists()
+    assert store.get_run(DATE)["state"] != "FINALIZED"
 
 
 def test_operator_force_closeout_rejects_stale_missing_price_count(tmp_path):
@@ -502,7 +662,7 @@ def test_operator_force_closeout_rejects_more_than_twenty_missing_price_rows(tmp
         for index in range(21)
     ]
     store, _snapshot, crawls = _seed_force(tmp_path, rows=rows)
-    _link_inflight_job(store, tmp_path, crawls)
+    _settle_no_result(store, tmp_path, crawls)
     output = tmp_path / "formal.xlsx"
 
     with pytest.raises(ForceFinalizeRejected) as excinfo:
@@ -517,6 +677,7 @@ def test_operator_force_closeout_rejects_more_than_twenty_missing_price_rows(tmp
         )
 
     assert excinfo.value.error_type == "MISSING_PRICE_LIMIT_EXCEEDED"
+    assert excinfo.value.reason_code == "MISSING_PRICE_THRESHOLD_EXCEEDED"
     assert excinfo.value.readiness.missing_page_price_rows == 21
     assert not output.exists()
 
@@ -624,26 +785,31 @@ def test_force_finalize_rejects_while_production_writer_active(tmp_path):
     busy.release()
 
 
-# Case 9: rerunning the identical command must be idempotent.
+# Case 9: rerunning the identical command must be idempotent (CWX durable state).
 def test_force_finalize_is_idempotent_after_success(tmp_path):
     store, _snapshot, crawls = _seed_force(tmp_path)
-    _link_inflight_job(store, tmp_path, crawls)
+    _settle_no_result(store, tmp_path, crawls)
     output = tmp_path / "formal.xlsx"
+    exception = _exception_for_missing(store)
     first = materialize_forced_frozen_daily_run(
         store, ProcessLock(tmp_path / "finalize.lock"), DATE, output, max_incomplete=10,
+        missing_price_exception=exception,
     )
     published = output.read_bytes()
     metrics_before = store.get_run(DATE)["metrics_json"]
 
     second = materialize_forced_frozen_daily_run(
         store, ProcessLock(tmp_path / "finalize.lock"), DATE, output, max_incomplete=10,
+        missing_price_exception=exception,
     )
 
     assert second.already_finalized is True
     assert second.forced is True
+    assert second.state == "COMPLETE_WITH_EXCEPTIONS"
     assert second.forced_incomplete_count == 2
-    assert second.remote_incomplete_job_count == 1
-    assert second.blocker_count == 3
+    assert second.remote_incomplete_job_count == 0
+    assert second.blocker_count == 2
+    assert second.exception_sha256 == f"sha256:{exception.manifest_sha256}"
     assert second.frozen_snapshot_id == first.frozen_snapshot_id
     assert second.output_path == output.resolve()
     assert output.read_bytes() == published
@@ -662,15 +828,19 @@ def test_force_finalize_workbook_covers_whole_frozen_snapshot(tmp_path):
     store, _snapshot, crawls = _seed_force(tmp_path, rows=rows)
     _complete_crawl(store, crawls[0], "9.5")
     _complete_no_result_crawl(store, tmp_path, crawls[1], index=1)
-    _link_inflight_job(store, tmp_path, crawls[2:], index=2)
+    _complete_no_result_crawl(store, tmp_path, crawls[2], index=2)
+    _complete_no_result_crawl(store, tmp_path, crawls[3], index=3)
     output = tmp_path / "formal.xlsx"
+    exception = _exception_for_missing(store)
 
     publication = materialize_forced_frozen_daily_run(
         store, ProcessLock(tmp_path / "finalize.lock"), DATE, output, max_incomplete=10,
+        missing_price_exception=exception,
     )
 
-    assert publication.forced_incomplete_count == 2  # the 2 unfinished rows
-    assert publication.remote_incomplete_job_count == 1
+    assert publication.state == "COMPLETE_WITH_EXCEPTIONS"
+    assert publication.forced_incomplete_count == 3  # v-2 NO_RESULT + 2 pending rows
+    assert publication.remote_incomplete_job_count == 0
     assert publication.blocker_count == 3
     workbook = load_workbook(output, read_only=True, data_only=True)
     try:
@@ -691,33 +861,42 @@ def test_force_finalize_workbook_covers_whole_frozen_snapshot(tmp_path):
     assert data_rows[1][status_index] == "无采集结果"
     for pending_row in data_rows[2:]:
         assert not pending_row[price_index]  # no fabricated price
-        assert pending_row[status_index] in {"待爬取", "招商局处理"}  # existing no-result wording
+        assert pending_row[status_index] in {"待爬取", "招商局处理", "无采集结果"}
 
 
-# Section 9: a late harvest after force finalize must not rewrite the final.
-def test_late_remote_completion_never_rewrites_published_final(tmp_path):
+# Section 9: late evidence after force finalize must not rewrite the published final.
+def test_late_remote_completion_never_rewrites_published_final(tmp_path, monkeypatch):
+    failures = []
+    monkeypatch.setattr(
+        "app.services.customer_prewarm_lifecycle.failed_customer_link_rows",
+        lambda *_args, **_kwargs: list(failures),
+    )
     store, _snapshot, crawls = _seed_force(tmp_path)
-    job = _link_inflight_job(store, tmp_path, crawls)
+    for crawl in crawls:
+        _complete_crawl(store, crawl, "9.5")
     output = tmp_path / "formal.xlsx"
     materialize_forced_frozen_daily_run(
         store, ProcessLock(tmp_path / "finalize.lock"), DATE, output, max_incomplete=10,
     )
+    assert _metrics(store)["final_state"] == "COMPLETE"
     published = output.read_bytes()
     committed_metrics = _metrics(store)
 
-    # The Zhaoshang remote task finishes much later and a harvest is replayed.
-    token = store.acquire_lease(DATE, "late-harvest", 60)
-    store.reconcile_remote_job(
-        token, int(job["id"]),
-        remote_identity=f"mall|task-id-0|task-number-0",
-        state="COMPLETED",
-        result={"https://shop.example/item": {"price": "1.10"}},
+    # A late failed-link evidence row appears after the publication; the frozen
+    # final (workbook, metrics, state) must stay byte-identical.
+    failures.append(_failed_link_row(0))
+    replayed = materialize_frozen_daily_run(
+        store, ProcessLock(tmp_path / "finalize.lock"), DATE, output,
     )
-    for crawl in crawls:
-        store.complete_crawl_work(token, crawl["id"], {
-            "page_price_value": "1.10", "page_price_status": "OK", "page_price_source": "招商局",
-        })
-    store.release_lease(token)
+    assert replayed.materialization is not None and replayed.materialization.reused is True
+    assert output.read_bytes() == published
+    assert _metrics(store) == committed_metrics
+    rerun = materialize_forced_frozen_daily_run(
+        store, ProcessLock(tmp_path / "finalize.lock"), DATE, output, max_incomplete=10,
+    )
+    assert rerun.already_finalized is True
+    assert rerun.state == "COMPLETE"
+    assert output.read_bytes() == published
 
     replayed = materialize_frozen_daily_run(
         store, ProcessLock(tmp_path / "finalize.lock"), DATE, output,
@@ -897,20 +1076,31 @@ def test_force_finalize_mixed_ready_and_customer_absent_day_publishes(tmp_path):
         for i in range(3)
     ]
     store, snapshot, crawls = _seed_force(tmp_path, rows=rows)
-    _link_inflight_job(store, tmp_path, crawls)
+    _settle_no_result(store, tmp_path, crawls)
     for item in store.ordered_snapshot_items(snapshot["id"]):
         if str(item["row"]["vCommodityId"]).startswith("v-absent-"):
             _rework_detail(store, item["id"], result=_proven_absent_result("CUSTOMER_NOT_FOUND"))
     output = tmp_path / "formal.xlsx"
+    token = store.acquire_lease(DATE, "prebuild", 60)
+    try:
+        built = build_frozen_audit_artifact(
+            store, token, output_identity="prebuild", tolerate_pending=True,
+            include_failed_customer_links=True,
+        )
+    finally:
+        store.release_lease(token)
+    exception = _exception_from_build(store, built)
 
     publication = materialize_forced_frozen_daily_run(
         store, ProcessLock(tmp_path / "finalize.lock"), DATE, output, max_incomplete=103,
+        missing_price_exception=exception,
     )
 
     assert publication.readiness.customer_absent_skipped == 3
     assert publication.readiness.customer_price_missing == 0
     assert publication.readiness.customer_price_failed == 0
     assert publication.readiness.customer_price_invalid == 0
+    assert publication.state == "COMPLETE_WITH_EXCEPTIONS"
     assert output.exists()
     assert store.get_run(DATE)["state"] == "FINALIZED"
 
@@ -949,30 +1139,41 @@ def test_force_finalize_mixed_day_with_detail_request_failure_stays_blocked(tmp_
     assert store.get_run(DATE)["state"] != "FINALIZED"
 
 
-# CLI wiring.
+# CLI wiring: missing-price gap requires the operator exception file.
 def test_cli_force_finalize_outputs_json_and_exit_zero(tmp_path, capsys):
     from scripts.incremental_price_audit import main
 
     store, _snapshot, crawls = _seed_force(tmp_path)
-    _link_inflight_job(store, tmp_path, crawls)
+    _settle_no_result(store, tmp_path, crawls)
+    exception = _exception_for_missing(store)
+    exception_path = tmp_path / "missing_price_exception.json"
+    exception_path.write_text(
+        json.dumps(exception.as_dict(), ensure_ascii=False), encoding="utf-8"
+    )
 
     code = main([
         "force-finalize",
         "--business-date", DATE,
         "--runtime-root", str(tmp_path / "runtime"),
         "--max-incomplete", "10",
+        "--missing-price-exception", str(exception_path),
+        "--expected-exception-sha256", exception.manifest_sha256,
+        "--expected-exception-count", str(len(exception.records)),
     ])
 
     assert code == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["business_date"] == DATE
     assert payload["outcome"] == "FORCE_FINALIZED"
+    assert payload["state"] == "COMPLETE_WITH_EXCEPTIONS"
+    assert payload["counts"]["missing_price_rows"] == 2
+    assert payload["counts"]["remote_incomplete"] == 0
+    assert payload["exception_sha256"] == f"sha256:{exception.manifest_sha256}"
     assert payload["frozen_snapshot_id"] == store.get_run(DATE)["frozen_snapshot_id"]
     assert payload["frozen_row_count"] == 2
     assert payload["forced_incomplete_count"] == 2
-    assert payload["remote_incomplete_job_count"] == 1
-    assert payload["blocker_count"] == 3
-    assert payload["max_incomplete"] == 10
+    assert payload["remote_incomplete_job_count"] == 0
+    assert payload["blocker_count"] == 2
     assert payload["manifest_recorded"] is True
     assert payload["finalized"] is True
     assert Path(payload["output_path"]).is_file()
@@ -999,24 +1200,26 @@ def test_cli_force_finalize_failure_reports_error_type_and_exit_two(tmp_path, ca
 # inside its critical section, a real closeout must be refused entry.
 def test_closeout_cannot_enter_while_force_finalize_holds_production_lock(tmp_path, monkeypatch):
     store, _snapshot, crawls = _seed_force(tmp_path)
-    _link_inflight_job(store, tmp_path, crawls)
+    _settle_no_result(store, tmp_path, crawls)
+    exception = _exception_for_missing(store)
     runtime_root = tmp_path / "runtime"
     lock_path = runtime_root / DATE / "incremental_price_audit.lock"
     original_materialize = LegacyWorkbookMaterializer.materialize
     probe: dict = {}
 
-    def probing_materialize(self, artifact, output_path):
+    def probing_materialize(self, artifact, output_path, *, completeness=None):
         # Runs inside force-finalize's critical section: readiness is already
         # validated, the final writer is about to publish.  A closeout arriving
         # now must hit the production writer lock and be refused entry.
         result = run_runtime_command("closeout", business_date=DATE, runtime_root=runtime_root)
         probe["outcome"] = result.tick.outcome
         probe["lock_conflict"] = result.lock_conflict
-        return original_materialize(self, artifact, output_path)
+        return original_materialize(self, artifact, output_path, completeness=completeness)
 
     monkeypatch.setattr(LegacyWorkbookMaterializer, "materialize", probing_materialize)
     publication = materialize_forced_frozen_daily_run(
         store, ProcessLock(lock_path), DATE, runtime_root / DATE / "formal.xlsx", max_incomplete=10,
+        missing_price_exception=exception,
     )
 
     assert publication.forced is True
@@ -1057,23 +1260,28 @@ def test_force_finalize_refused_while_closeout_holds_production_lock(tmp_path):
 # never prompts rerunning finalize or delivering the day again.
 def test_status_after_forced_finalize_reports_done_without_rerun_prompts(tmp_path):
     store, _snapshot, crawls = _seed_force(tmp_path)
-    _link_inflight_job(store, tmp_path, crawls)
+    _settle_no_result(store, tmp_path, crawls)
+    exception = _exception_for_missing(store)
     runtime_root = tmp_path / "runtime"
     result = run_force_finalize_command(
         business_date=DATE, runtime_root=runtime_root, max_incomplete=10,
+        missing_price_exception=exception,
     )
     assert result["outcome"] == "FORCE_FINALIZED"
+    assert result["state"] == "COMPLETE_WITH_EXCEPTIONS"
 
     status = collect_runtime_status(business_date=DATE, runtime_root=runtime_root)
 
     assert status["state"] == "FINALIZED"
     assert status["final"]["finalized"] is True
     assert status["final"]["forced"] is True
+    assert status["final"]["state"] == "COMPLETE_WITH_EXCEPTIONS"
+    assert status["final"]["legacy"] is False
+    assert status["final"]["completeness"]["counts"]["missing_price_rows"] == 2
+    assert status["final"]["thresholds"]["max_missing_price_rows"] == 0
+    assert status["final"]["exception"]["record_count"] == 2
     assert status["final"]["manifest_recorded"] is True
     assert status["final"]["output_exists"] is True
     assert status["final"]["output_path"].endswith("saas_audit_final_20260824.xlsx")
-    # Durable history keeps its real in-flight states...
-    assert status["crawl"]["running"] == 2
-    assert status["remote"]["awaiting_harvest"] == 1
     # ...while next_actions no longer suggest any rerun/delivery work.
-    assert status["next_actions"] == ["none; the frozen daily workbook is finalized"]
+    assert status["next_actions"] == ["none; published with approved missing-price exceptions"]

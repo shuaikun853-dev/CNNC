@@ -6,6 +6,12 @@ from typing import Mapping
 from urllib.parse import urlparse
 
 from app.services.customer_price_semantics import DETAIL_MAX_ATTEMPTS_DEFAULT
+from app.services.completion_integrity import (
+    STATE_BLOCKED,
+    STATE_COMPLETE,
+    STATE_COMPLETE_LEGACY_UNVERIFIED,
+    STATE_COMPLETE_WITH_EXCEPTIONS,
+)
 from app.services.local_crawler_capability import capability_for_url
 from app.services.snapshot_membership import membership_source_id, snapshot_row_expression
 from app.services.zhaoshang_job_contract import (
@@ -35,6 +41,43 @@ def _attention_items(s: Mapping, recovery_exhausted_invalid: int = 0) -> list[di
     r, c, m, h = s["remote"], s["crawl"], s["model"], s.get("remote_health", {})
     d = s["detail"]
     items: list[dict] = []
+    # WP6: a finalized day is only green when its durable COMPLETE state says so.
+    final = s.get("final") or {}
+    final_state = str(final.get("state") or "")
+    counts = (final.get("completeness") or {}).get("counts") if isinstance(final.get("completeness"), Mapping) else {}
+    counts = counts if isinstance(counts, Mapping) else {}
+    if final.get("finalized") and final_state == STATE_COMPLETE_WITH_EXCEPTIONS:
+        exception = final.get("exception") if isinstance(final.get("exception"), Mapping) else {}
+        items.append({
+            "level": "yellow", "tag": "已按例外发布",
+            "title": "最终表已生成(业务批准缺价例外)",
+            "problem": (
+                f"本批缺价 {int(counts.get('missing_price_rows', 0) or 0)} 条,"
+                f"由业务例外清单覆盖 {int(exception.get('record_count', 0) or 0)} 条"
+                f"(清单 {str(exception.get('id') or '')[:20]})。"
+            ),
+            "impact": "该表已出,但完整性状态是 COMPLETE_WITH_EXCEPTIONS,不是 COMPLETE。",
+            "system_action": "系统按逐条 record_id 例外发布,并保留审批人与清单哈希。",
+            "suggestion": "无需操作;审计时按例外清单 SHA-256 与审批记录复核。",
+        })
+    elif final.get("finalized") and final_state == STATE_COMPLETE_LEGACY_UNVERIFIED:
+        items.append({
+            "level": "yellow", "tag": "历史批次",
+            "title": "最终表已生成但完整性未验证",
+            "problem": "该批次在完整性证据上线前发布,metrics 中没有四计数记录。",
+            "impact": "不得把该日计为 COMPLETE;缺价/远端缺口规模未知。",
+            "system_action": "系统按 legacy 状态展示,不重算、不改写历史工作表。",
+            "suggestion": "如需确认,人工复核该日 metrics/工作表;历史批次不可变。",
+        })
+    elif final.get("finalized") and final_state == STATE_BLOCKED:
+        items.append({
+            "level": "red", "tag": "需人工",
+            "title": "完整性阻断(observe 模式下的已发布批次)",
+            "problem": f"完整性判定为 BLOCKED:{final.get('completeness', {}).get('blocker') or '未满足四计数硬门'}",
+            "impact": "该表是在紧急 observe 模式下发布的诊断产物,不满足 COMPLETE 条件。",
+            "system_action": "observe 模式不拦截发布,但完整记录 enforced=false。",
+            "suggestion": "切回 enforce,补齐缺价例外或远程/输入缺口后重新发布。",
+        })
     # 2026-11-05:当天从未成功 discover(snapshots=0)时,页面必须说明“数量为空”的
     # 真实原因,而不是让空 counts 静默通过。
     if not _has_snapshot(s):
@@ -258,12 +301,40 @@ def _stages(s: Mapping, finalized: bool, recovery_exhausted_invalid: int = 0) ->
 
 def _final_text(s: Mapping, closeout_running: bool = False) -> tuple[str, str]:
     f = s["final"]
+    state = str(f.get("state") or "")
     if f["finalized"]:
-        state = "forced" if f["forced"] else "ok"
-        text = "今日最终 Excel 已生成" + ("(曾强制收尾,存在被接受的缺价)" if f["forced"] else "")
+        if state == STATE_COMPLETE_WITH_EXCEPTIONS:
+            exception = f.get("exception") if isinstance(f.get("exception"), Mapping) else {}
+            text = (
+                "今日最终 Excel 已生成(业务批准缺价例外 "
+                f"{int(exception.get('record_count', 0) or 0)} 条,清单 "
+                f"{str(exception.get('id') or '')[:20]};远程/输入计数=0)"
+            )
+            if f.get("output_path"):
+                text += ";文件存在校验:" + ("通过" if f["output_exists"] else "失败,请检查")
+            return text + "。", "review"
+        if state == STATE_COMPLETE_LEGACY_UNVERIFIED:
+            return (
+                "今日最终 Excel 已生成,但该批次早于完整性证据,完整性未验证"
+                "(不得视为 COMPLETE)。",
+                "legacy",
+            )
+        if state == STATE_BLOCKED:
+            return (
+                "今日最终 Excel 已在 observe 模式下生成,但完整性判定为 BLOCKED"
+                "(四计数/例外详见状态块,不得视为 COMPLETE)。",
+                "blocked",
+            )
+        state_out = "forced" if f["forced"] else "ok"
+        if state == STATE_COMPLETE:
+            text = "今日最终 Excel 已生成(四计数=0)" + (
+                "(曾强制收尾)" if f["forced"] else ""
+            )
+        else:  # legacy caller status payload without a state field
+            text = "今日最终 Excel 已生成" + ("(曾强制收尾,存在被接受的缺价)" if f["forced"] else "")
         if f["output_path"]:
             text += ";文件存在校验:" + ("通过" if f["output_exists"] else "失败,请检查")
-        return text + "。", state
+        return text + "。", state_out
     b = f.get("blocker_summary") or {}
     missing_prefix = ""
     if "missing_page_price_rows" in f:
@@ -323,7 +394,17 @@ def compute_overall_status(status: Mapping, *, recovering: int = 0,
     # 每日开市空窗,避免把"发现还没开始"误报成"已全部完成"。
     closeout_running = _closeout_writer_active(status)   # 单一权威,word 与 final_text 共用
     if f["finalized"]:
-        word, color = "今日结果已生成", "green"
+        # WP6: "finalized" alone is not green.  The durable completeness state
+        # decides the colour; legacy publications are gray-with-attention.
+        final_state = str(f.get("state") or "")
+        if final_state == STATE_COMPLETE_WITH_EXCEPTIONS:
+            word, color = "今日结果已生成(业务例外)", "amber"
+        elif final_state == STATE_COMPLETE_LEGACY_UNVERIFIED:
+            word, color = "今日结果已生成(完整性未验证)", "gray"
+        elif final_state == STATE_BLOCKED:
+            word, color = "结果已生成但完整性阻断", "red"
+        else:
+            word, color = "今日结果已生成", "green"
     elif manual_needed:
         word, color = "需要人工处理", "red"
     elif f["frozen"] or closeout_running:
@@ -920,7 +1001,15 @@ def project_recent_days(runtime_root, n: int = 14, *, today: str | None = None) 
             out.append({"date": day, "class": "none"}); continue
         final = data.get("final") or {}
         if final.get("finalized"):
-            cls = "warn" if final.get("forced") or (data.get("crawl") or {}).get("no_result", 0) else "ok"
+            state = str(final.get("state") or "")
+            if state == STATE_COMPLETE_WITH_EXCEPTIONS or state == STATE_COMPLETE_LEGACY_UNVERIFIED:
+                cls = "warn"
+            elif state == STATE_BLOCKED:
+                cls = "err"
+            elif state == STATE_COMPLETE:
+                cls = "ok"
+            else:
+                cls = "warn" if final.get("forced") or (data.get("crawl") or {}).get("no_result", 0) else "ok"
         else:
             cls = "err"
         out.append({"date": day, "class": cls})
@@ -1061,6 +1150,8 @@ def build_dashboard_summary(
                                           recovery_exhausted_invalid=recovery_exhausted_invalid),
         # 客户价轻量汇总(counts+ratio,无行级数据);fingerprint 自动覆盖。
         "customer_price": customer_price_summary_block(status.get("detail") or {}),
+        # WP6 additive durable completeness block (counts/thresholds/exception).
+        "completeness": dict((status.get("final") or {}).get("completeness") or {}),
         "jobs": [{**{k: v for k, v in j.items() if k != "recovery_evidence_json"},
                   "live_progress": dict(progress_map.get(str(j["id"])) or _PROBE_DISABLED_STATUS)}
                  for j in jobs],

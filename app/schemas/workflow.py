@@ -284,6 +284,10 @@ class SaasSameProductApprovalItem(StrictModel):
     customer_price: Decimal | None = None
     referencePrice: Decimal | None = None
     reference_price: Decimal | None = None
+    #: Crawl page-price status/source projected from the finalize overlay.  Only
+    #: used as price-review evidence; identity decisions never read them.
+    pagePriceStatus: str = ""
+    pagePriceSource: str = ""
 
     @field_validator("price", "pageActualPrice", "page_actual_price", "customerPrice", "customer_price", "referencePrice", "reference_price", mode="before")
     @classmethod

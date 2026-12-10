@@ -14,10 +14,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
+
+logger = logging.getLogger(__name__)
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -107,6 +110,11 @@ def load_config(path: Path | str | None = None) -> CategoryControlConfig:
     configured = path or os.getenv(ENV_CONFIG_PATH) or DEFAULT_CONFIG_PATH
     config_path = Path(configured)
     if not config_path.is_file():
+        logger.warning(
+            "category-control config missing at %s; controlled-category "
+            "handling is disabled (explicit degraded default)",
+            config_path,
+        )
         return CategoryControlConfig(
             enabled=False,
             catalog_xlsx=None,
@@ -300,6 +308,19 @@ class CategoryControl:
 
 
 def load_category_control(path: Path | str | None = None) -> CategoryControl:
+    """Load the config; any degradation is explicit and logged as WARNING.
+
+    A missing/broken config/catalog must never look like "nothing is
+    controlled" without a trace: the returned ``warning`` text is preserved and
+    one WARNING line (config path + reason) is emitted for operators/evidence.
+    """
+    control = _load_category_control(path)
+    if control.warning:
+        logger.warning("category-control config degraded: %s", control.warning)
+    return control
+
+
+def _load_category_control(path: Path | str | None = None) -> CategoryControl:
     """读取配置并建索引；所有异常降级为未启用并带上告警文本。"""
     try:
         config = load_config(path)

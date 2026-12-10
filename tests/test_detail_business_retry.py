@@ -552,7 +552,11 @@ def test_401_after_refresh_retries_durably_without_third_immediate(tmp_path, mon
     assert detail_calls[1]["access_token"] == "AT-2"
     assert provider.refresh_calls == 1
     assert work["state"] == "RETRYABLE_FAILED"
-    assert work["attempts"] == 1
+    # WP7: a CNNC auth outage is a tick-level condition, not this row's failure,
+    # so the claim's attempt/elapsed consumption is refunded (0, not 1) and the
+    # row stays recoverable after the operator restores credentials.  It is
+    # still persisted as RETRYABLE_FAILED with the auth diagnostic.
+    assert work["attempts"] == 0
     assert first.outcome == "PENDING_RETRY"
 
     # Second tick: durable retry re-claims; again exactly two HTTP calls.
@@ -561,5 +565,7 @@ def test_401_after_refresh_retries_durably_without_third_immediate(tmp_path, mon
     work = _detail_state(store, token)
     store.release_lease(token)
     assert len(detail_calls) == 4
-    assert work["attempts"] == 2
+    # The outage still refunds every claim: a persistent auth outage never
+    # terminalises the backlog (closeout stops in WAITING_USER instead).
+    assert work["attempts"] == 0
     assert work["state"] == "RETRYABLE_FAILED"

@@ -19,6 +19,7 @@ CNNC 无 refresh-token API，刷新链为：
 from __future__ import annotations
 
 import json
+import logging
 import os
 import platform
 import re
@@ -34,6 +35,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 from uuid import uuid4
+
+logger = logging.getLogger(__name__)
 
 try:
     from scripts.cnnc_auth_paths import get_auth_data_dir
@@ -297,6 +300,9 @@ class CnncAuthProvider:
         self._harvest = harvest_func or self._default_harvest
         self._exchange = exchange_func or self._default_exchange
         self._verify = verify_func or self._default_verify
+        #: Last cURL sync outcome observed by this provider instance
+        #: (``OK`` / ``CURL_SYNC_FAILED`` / ``""`` when never attempted).
+        self.last_curl_sync_status = ""
 
     # ------------------------------------------------------------------ 默认依赖
 
@@ -614,12 +620,16 @@ class CnncAuthProvider:
         """refresh 持锁路径专用失败落盘（_mutate_state_locked，不再重入锁）。"""
         try:
             self._mutate_state_locked(self._failure_mutator(exc.status, str(exc)))
-        except OSError:
-            pass
+        except OSError as write_exc:
+            logger.warning(
+                "cnnc auth failure-state write failed (%s)", type(write_exc).__name__
+            )
         try:
             self.ledger(exc.status, error=str(exc))
-        except OSError:
-            pass
+        except OSError as ledger_exc:
+            logger.warning(
+                "cnnc auth failure-ledger write failed (%s)", type(ledger_exc).__name__
+            )
         if exc.status == CnncAuthStatus.AUTH_REFRESH_DEADLINE_EXCEEDED:
             self._pause_prewarm_on_deadline()
 
@@ -630,11 +640,19 @@ class CnncAuthProvider:
             from app.services.customer_prewarm_auth_pause import PrewarmAuthPause
 
             state = self._read_state() or {}
+            credential_version = str(
+                state.get("obtained_at") or state.get("last_refresh_at") or ""
+            )
             PrewarmAuthPause(self.prewarm_pause_path).pause(
-                "harvest_deadline", event_at=str(state.get("last_failure_at") or "")
+                "harvest_deadline",
+                event_at=str(state.get("last_failure_at") or ""),
+                credential_version=credential_version,
             )
         except (OSError, ImportError, ValueError) as exc:
-            self._log(f"prewarm pause write failed ({type(exc).__name__})")
+            logger.warning(
+                "prewarm auth pause write failed (%s)", type(exc).__name__
+            )
+
 
     # ------------------------------------------------------------------ 对外 API
 
@@ -773,7 +791,9 @@ class CnncAuthProvider:
             synced: list[str] = []
             try:
                 synced = self.sync_curl_files(at)
+                self.last_curl_sync_status = CnncAuthStatus.OK
             except CnncAuthError as exc:
+                self.last_curl_sync_status = CnncAuthStatus.CURL_SYNC_FAILED
                 # state 已发布、运行时已可用：cURL 同步失败不视为整体失败
                 try:
                     self.ledger(
@@ -781,8 +801,11 @@ class CnncAuthProvider:
                         at=redact_secret(at),
                         error=str(exc),
                     )
-                except OSError:
-                    pass
+                except OSError as ledger_exc:
+                    logger.warning(
+                        "cnnc auth cURL-sync ledger write failed (%s)",
+                        type(ledger_exc).__name__,
+                    )
                 self._log(f"cURL 文件同步失败（不影响运行时）: {exc}")
             try:
                 self.ledger(
@@ -792,8 +815,11 @@ class CnncAuthProvider:
                     files=len(synced),
                     exchange=exchange_channel,
                 )
-            except OSError:
-                pass
+            except OSError as ledger_exc:
+                logger.warning(
+                    "cnnc auth refresh ledger write failed (%s)",
+                    type(ledger_exc).__name__,
+                )
             self._log(f"refresh success, files={len(synced)}")
             return at
 
@@ -844,7 +870,9 @@ class CnncAuthProvider:
                             f"preflight bootstrap 失败: {type(exc).__name__}",
                         )
                     except Exception:  # noqa: BLE001
-                        pass
+                        logger.warning(
+                            "cnnc auth preflight bootstrap failure-state write failed"
+                        )
                     return CnncAuthStatus.BROWSER_START_FAILED
                 state = self._read_state()
             if self._sso_cooldown_remaining_seconds(state) > 0.0:
@@ -1111,12 +1139,27 @@ class CnncAuthProvider:
         }
         with self._locked(wait_seconds=15):
             self._atomic_write_state(state)
-        synced = self.sync_curl_files(token)
+        try:
+            synced = self.sync_curl_files(token)
+            self.last_curl_sync_status = CnncAuthStatus.OK
+        except CnncAuthError as exc:
+            # Token was verified and the state published: classify cURL sync as
+            # an explicit business status for callers (partial success, rc=4)
+            # instead of a token-verification failure.
+            self.last_curl_sync_status = CnncAuthStatus.CURL_SYNC_FAILED
+            logger.warning(
+                "cnnc auth publish_manual_token cURL sync failed (%s)",
+                exc.status,
+            )
+            raise
         try:
             self.ledger(CnncAuthStatus.REFRESHED, at=redact_secret(token),
                         files=len(synced), exchange=source)
-        except OSError:
-            pass
+        except OSError as ledger_exc:
+            logger.warning(
+                "cnnc auth token-publish ledger write failed (%s)",
+                type(ledger_exc).__name__,
+            )
         return token
 
     # ------------------------------------------------------------------ cURL 同步
@@ -1248,8 +1291,8 @@ def _force_utf8_stdio() -> None:
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:
-            pass
+        except Exception:  # noqa: BLE001 - non-console streams simply keep encoding
+            logger.debug("cnnc auth stdio reconfigure failed")
 
 
 def run_selftest() -> int:

@@ -1,4 +1,4 @@
-﻿"""Contract tests for the STEP-1 ``attributes_binary_v1`` matching policy.
+"""Contract tests for the STEP-1 ``attributes_binary_v1`` matching policy.
 
 These tests are the executable form of 方案 §2/§3/§4/§5: the frozen short
 prompt, the strict two-label response protocol, the fail-closed switch and
@@ -559,18 +559,30 @@ def test_orchestration_markers_are_computed_from_the_sent_row(tmp_path: Path) ->
     assert markers["_model_input_fingerprint"] == model_input_fingerprint(policy, "m", QUERY, SKU, ATTRS)
     assert _model_result_markers(TickConfig(business_date="2026-11-24"), row) == {}
 
-def test_existing_production_batch_can_raise_operational_concurrency_to_256(tmp_path):
+def test_existing_production_batch_can_retune_concurrency_within_hard_ceiling(tmp_path):
+    """WP2: the pinned contract stays authoritative, but operational tuning may
+    only move INSIDE the code hard ceiling.  A config value above the ceiling is
+    an invalid configuration and must fail loudly instead of silently bypassing
+    the ceiling (the old behaviour raised concurrency to 256)."""
+    import pytest
+
+    from app.services.same_product_match_policy import SameProductPolicyError
     from app.workflows.incremental_price_audit import TickConfig, _config_for_policy
 
     day = "2026-12-04"
     current = load_same_product_policy(_write_config(tmp_path / "current"), day).with_model("m")
     tuned = load_same_product_policy(
-        _write_config(tmp_path / "tuned", max_concurrency=256), day
+        _write_config(tmp_path / "tuned", max_concurrency=8), day
     ).with_model("m")
     pinned = {"metrics_json": json.dumps({policy_module.CONTRACT_METRIC_KEY: current.as_contract()})}
     effective = resolve_run_policy(tuned, pinned, created_in_this_invocation=False)
     runtime = _config_for_policy(TickConfig(business_date=day, model_name="m"), effective)
 
-    assert runtime.model_max_concurrency == 256
+    assert runtime.model_max_concurrency == 8
     assert runtime.matching_policy.contract_hash == current.contract_hash
     assert runtime.model_batch_size == 1
+
+    with pytest.raises(SameProductPolicyError):
+        load_same_product_policy(
+            _write_config(tmp_path / "over_ceiling", max_concurrency=256), day
+        )

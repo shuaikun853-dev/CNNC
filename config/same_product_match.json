@@ -4,7 +4,7 @@
   "policy_version": "attributes_binary_v1",
   "effective_business_date": "2026-11-24",
   "request_timeout_seconds": 180,
-  "max_concurrency": 256,
+  "max_concurrency": 12,
   "batch_size": 1,
   "max_attempts": 3,
   "max_elapsed_seconds": 300,

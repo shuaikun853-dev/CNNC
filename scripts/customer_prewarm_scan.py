@@ -86,17 +86,22 @@ def _build_detail_fetcher(
     detail_timeout: float,
     provider: object,
     auth_pause: PrewarmAuthPause,
+    business_date: str = "",
 ):
     """Read-only detail fetcher mirroring the runtime ``_detail_worker`` auth.
 
     Per call it takes the global detail lock with a short bounded wait (the
     runtime detail worker owns it while ticking). Unattended prewarm never
     refreshes CNNC authentication or starts a browser.
+
+    An authentication rejection arms the **durable** prewarm latch (with the
+    auth-state failure time + credential version), not just the in-process
+    ``defer`` flag: a plain 401 must survive process exit.
     """
     template_config = dict(template)
 
     def detail_fetch(document_id: str, four_category_id: str) -> dict[str, object]:
-        if auth_pause.active():
+        if auth_pause.active(business_date):
             raise RuntimeError("CNNC auth paused; detail scan deferred")
         deadline = time.monotonic() + detail_timeout
         lock = ProcessLock(detail_lock_path)
@@ -111,7 +116,7 @@ def _build_detail_fetcher(
                 time.sleep(min(0.05, remaining))
         try:
             config = dict(template_config)
-            if auth_pause.active():
+            if auth_pause.active(business_date):
                 raise RuntimeError("CNNC auth paused; detail scan deferred")
             current_at = None
             if provider is not None:
@@ -119,6 +124,7 @@ def _build_detail_fetcher(
                     current_at = provider.get_access_token(allow_bootstrap=False)
                 except CnncAuthError:
                     auth_pause.defer()
+                    _arm_pause_from_auth_state(auth_pause, "auth_rejected", business_date)
                     raise
                 _apply_cnnc_at(config, current_at)
             response = call_detail_api(
@@ -133,6 +139,7 @@ def _build_detail_fetcher(
             )
             if auth_rejected:
                 auth_pause.defer()
+                _arm_pause_from_auth_state(auth_pause, "auth_rejected", business_date)
         finally:
             lock.release()
         return {
@@ -144,7 +151,9 @@ def _build_detail_fetcher(
     return detail_fetch
 
 
-def _build_customer_recovery_fetch(detail_timeout: float, auth_pause: PrewarmAuthPause):
+def _build_customer_recovery_fetch(
+    detail_timeout: float, auth_pause: PrewarmAuthPause, business_date: str = ""
+):
     """Phase B2 customer-side-only recovery fetch, or None when not wired.
 
     Both snapshot curl templates must exist under the project data root; a
@@ -167,7 +176,7 @@ def _build_customer_recovery_fetch(detail_timeout: float, auth_pause: PrewarmAut
     adapter: list[CnncSaasSnapshotAdapter] = []
 
     def customer_recovery_fetch():
-        if auth_pause.active():
+        if auth_pause.active(business_date):
             raise RuntimeError("CNNC auth paused; customer recovery deferred")
         if not adapter:
             adapter.append(
@@ -185,21 +194,69 @@ def _build_customer_recovery_fetch(detail_timeout: float, auth_pause: PrewarmAut
             ).customer_rows
         except CnncAuthError:
             auth_pause.defer()
+            _arm_pause_from_auth_state(auth_pause, "auth_rejected", business_date)
             raise
 
     return customer_recovery_fetch
 
 
-def _pause_cnnc_reads(auth_pause: PrewarmAuthPause, reason: str) -> None:
+def _auth_state_context() -> tuple[str, str]:
+    """Best-effort (failure_event_at, credential_version) from the auth state.
+
+    Only timestamps are read; no token/credential value is returned or logged.
+    """
     try:
-        auth_pause.pause(reason)
+        provider = shared_cnnc_provider()
+        state = json.loads(Path(provider.state_path).read_text(encoding="utf-8"))
+        if not isinstance(state, dict):
+            return "", ""
+    except (OSError, UnicodeError, ValueError, AttributeError):
+        return "", ""
+    event_at = str(state.get("last_failure_at") or state.get("last_attempt_at") or "")
+    credential_version = str(
+        state.get("obtained_at") or state.get("last_refresh_at") or ""
+    )
+    return event_at, credential_version
+
+
+def _arm_pause_from_auth_state(
+    auth_pause: PrewarmAuthPause, reason: str, business_date: str = ""
+) -> None:
+    """Arm the durable latch for a plain auth rejection (not only deadlines)."""
+    event_at, credential_version = _auth_state_context()
+    if not event_at:
+        event_at = datetime.now(UTC).isoformat(timespec="seconds")
+    _pause_cnnc_reads(
+        auth_pause,
+        reason,
+        event_at=event_at,
+        credential_version=credential_version,
+        business_date=business_date,
+    )
+
+
+def _pause_cnnc_reads(
+    auth_pause: PrewarmAuthPause,
+    reason: str,
+    *,
+    event_at: str = "",
+    credential_version: str = "",
+    business_date: str = "",
+) -> None:
+    try:
+        auth_pause.pause(
+            reason,
+            event_at=event_at,
+            credential_version=credential_version,
+            business_date=business_date or auth_pause._business_date,
+        )
     except OSError as exc:
         print(f"WARNING CNNC prewarm pause write failed ({type(exc).__name__})")
 
 
-def _cnnc_auth_read_gate(auth_pause: PrewarmAuthPause):
+def _cnnc_auth_read_gate(auth_pause: PrewarmAuthPause, business_date: str = ""):
     """Use the durable prewarm latch, not mutable last_status alone."""
-    if auth_pause.active():
+    if auth_pause.active(business_date):
         return True, None
     try:
         provider = shared_cnnc_provider()
@@ -208,19 +265,30 @@ def _cnnc_auth_read_gate(auth_pause: PrewarmAuthPause):
             raise ValueError("CNNC auth state is not an object")
     except (OSError, UnicodeError, ValueError, AttributeError) as exc:
         print(f"WARNING CNNC auth status unavailable ({type(exc).__name__}); remote prewarm reads paused")
-        _pause_cnnc_reads(auth_pause, "auth_state_unavailable")
+        _pause_cnnc_reads(
+            auth_pause,
+            "auth_state_unavailable",
+            event_at=datetime.now(UTC).isoformat(timespec="seconds"),
+            business_date=business_date,
+        )
         return True, None
     if CnncAuthStatus.AUTH_REFRESH_DEADLINE_EXCEEDED in (
         state.get("failure_type"), state.get("last_status")
     ):
         try:
             auth_pause.pause(
-                "harvest_deadline", event_at=str(state.get("last_failure_at") or "")
+                "harvest_deadline",
+                event_at=str(state.get("last_failure_at") or ""),
+                credential_version=str(
+                    state.get("obtained_at") or state.get("last_refresh_at") or ""
+                ),
+                business_date=business_date,
             )
         except OSError as exc:
             print(f"WARNING CNNC prewarm pause write failed ({type(exc).__name__})")
             return True, None
-        return auth_pause.active(), None if auth_pause.active() else provider
+        blocked = auth_pause.active(business_date)
+        return blocked, None if blocked else provider
     return False, provider
 
 
@@ -507,9 +575,10 @@ def _run_backfill(args: argparse.Namespace, business_date: str, resolved: dict) 
 
 def _run_scan_pass(args: argparse.Namespace, business_date: str, resolved: dict) -> int:
     auth_pause = PrewarmAuthPause(
-        resolved["prewarm_store_path"].parent / "customer_prewarm_auth_pause.json"
+        resolved["prewarm_store_path"].parent / "customer_prewarm_auth_pause.json",
+        business_date=business_date,
     )
-    auth_blocked, cnnc_provider = _cnnc_auth_read_gate(auth_pause)
+    auth_blocked, cnnc_provider = _cnnc_auth_read_gate(auth_pause, business_date)
     # Detail phase C is skipped by max_documents=0 (no attempts consumed);
     # a missing detail template degrades to the same behaviour.
     detail_fetch = _disabled_detail_fetch
@@ -535,6 +604,7 @@ def _run_scan_pass(args: argparse.Namespace, business_date: str, resolved: dict)
                 detail_timeout=args.detail_timeout,
                 provider=cnnc_provider,
                 auth_pause=auth_pause,
+                business_date=business_date,
             )
             max_documents = args.max_documents
 
@@ -542,7 +612,9 @@ def _run_scan_pass(args: argparse.Namespace, business_date: str, resolved: dict)
     # Phase B2 recovery is independent of detail scanning: it is wired even
     # with --skip-detail, and degrades to no-recovery when the snapshot curl
     # templates are missing.
-    recovery_candidate = _build_customer_recovery_fetch(args.detail_timeout, auth_pause)
+    recovery_candidate = _build_customer_recovery_fetch(
+        args.detail_timeout, auth_pause, business_date=business_date
+    )
     customer_recovery_fetch = None if auth_blocked else recovery_candidate
     try:
         # Dry-run models the real deployment: the source cache is snapshotted
@@ -589,7 +661,7 @@ def _run_scan_pass(args: argparse.Namespace, business_date: str, resolved: dict)
         summary["cache_source"] = str(resolved["cache_source"])
         summary["cache_snapshot"] = cache_snapshot
     summary["detail_enabled"] = detail_fetch is not _disabled_detail_fetch
-    summary["cnnc_auth_blocked"] = auth_pause.active()
+    summary["cnnc_auth_blocked"] = auth_pause.active(business_date)
     summary["mappings"] = len(mappings)
     print(
         f"customer_prewarm_scan business_date={business_date} "

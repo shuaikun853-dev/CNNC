@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 from dataclasses import dataclass, replace
 from datetime import date
@@ -35,6 +36,8 @@ from app.services.customer_match_attributes import (
     group_customer_attributes,
 )
 
+logger = logging.getLogger(__name__)
+
 POLICY_CONFIG_RELATIVE_PATH = "config/same_product_match.json"
 POLICY_CONFIG_SCHEMA_VERSION = 1
 
@@ -45,8 +48,13 @@ CONTRACT_METRIC_KEY = "matching_contract"
 
 # Frozen bounds (方案 §5.3).  They are the hard ceiling; the config may only
 # choose values inside them, so a typo can never turn into an unbounded wait.
+# ``MAX_CONCURRENCY`` is ALSO the single code-wide model concurrency hard
+# ceiling: every model entry point (incremental tick, recover-model, one-shot
+# STEP_1 file entry, work_01) obtains its effective bound from
+# ``app.services.model_execution_gate.HARD_MODEL_MAX_CONCURRENCY``, which aliases
+# this constant.  A policy/config file value above it is rejected at load time.
 MAX_REQUEST_TIMEOUT_SECONDS = 180
-MAX_CONCURRENCY = 256
+MAX_CONCURRENCY = 12
 MAX_ATTEMPTS = 3
 MAX_ELAPSED_SECONDS = 300
 BINARY_BATCH_SIZE = 1
@@ -160,6 +168,13 @@ class SameProductPolicy:
     highlight_not_same: bool = False
     not_same_fill_color: str = DEFAULT_NOT_SAME_FILL_COLOR
     highlight_scope: str = DEFAULT_HIGHLIGHT_SCOPE
+    #: Where this policy view came from: a config path, or ``MISSING:<path>``
+    #: / ``builtin`` when the config file was absent (explicit degraded mode).
+    config_source: str = "builtin"
+    #: True only when the config file was absent and the built-in legacy policy
+    #: is standing in for it.  Degradation is always logged by the loader.
+    degraded: bool = False
+    degraded_reason: str = ""
 
     # -- identity ---------------------------------------------------------
     @property
@@ -232,6 +247,30 @@ class SameProductPolicy:
         return NotSameHighlight(
             fill_color=self.not_same_fill_color, scope=self.highlight_scope
         )
+
+    def effective_summary(self) -> dict[str, Any]:
+        """Auditable snapshot of the *effective* policy values and their source.
+
+        Used by evidence writers and config-governance tests: a degraded view
+        must never be indistinguishable from a config-backed one.
+        """
+        return {
+            "config_source": self.config_source,
+            "config_sha256": self.config_sha256,
+            "degraded": self.degraded,
+            "degraded_reason": self.degraded_reason,
+            "policy_version": self.policy_version,
+            "enabled": self.enabled,
+            "effective_business_date": self.effective_business_date,
+            "selected": self.selected,
+            "is_binary": self.is_binary,
+            "max_concurrency": self.max_concurrency,
+            "batch_size": self.batch_size,
+            "max_attempts": self.max_attempts,
+            "max_elapsed_seconds": self.max_elapsed_seconds,
+            "request_timeout_seconds": self.request_timeout_seconds,
+            "model_name": self.model_name,
+        }
 
 
 #: The default (no config file, nothing enabled) policy.  Immutable and shared.
@@ -314,9 +353,13 @@ def _normalise_color(value: Any, *, field: str) -> str:
 
 
 def load_same_product_policy(repo_root: Path | str, business_date: str) -> SameProductPolicy:
-    """Load the policy for ``business_date``; missing config means legacy.
+    """Load the policy for ``business_date``.
 
-    Every present-but-invalid field raises :class:`SameProductPolicyError`.
+    A **missing config file is an explicit degraded mode**, never a silent
+    ``LEGACY_POLICY`` identity swap: the returned policy carries
+    ``degraded=True`` / ``degraded_reason`` / ``config_source`` and the loader
+    logs one WARNING with the missing path.  Every present-but-invalid field
+    raises :class:`SameProductPolicyError` naming the config path.
     ``selected`` only states the *date* decision; the run-existence rules are
     applied by :func:`resolve_run_policy`.
     """
@@ -324,8 +367,26 @@ def load_same_product_policy(repo_root: Path | str, business_date: str) -> SameP
     day = _business_date(business_date, field="business_date")
     path = root / POLICY_CONFIG_RELATIVE_PATH
     if not path.is_file():
-        return LEGACY_POLICY
+        reason = (
+            f"same-product policy config missing at {path}; "
+            "effective policy=legacy (explicit degraded mode)"
+        )
+        logger.warning(reason)
+        return replace(
+            LEGACY_POLICY,
+            config_source=f"MISSING:{path}",
+            degraded=True,
+            degraded_reason=reason,
+        )
+    try:
+        return _load_same_product_policy_from_path(root, day, path)
+    except SameProductPolicyError as exc:
+        raise SameProductPolicyError(f"{path}: {exc}") from exc
 
+
+def _load_same_product_policy_from_path(
+    root: Path, day: str, path: Path
+) -> SameProductPolicy:
     try:
         raw = path.read_bytes()
     except OSError as exc:
@@ -420,6 +481,8 @@ def load_same_product_policy(repo_root: Path | str, business_date: str) -> SameP
         highlight_not_same=highlight_not_same,
         not_same_fill_color=fill_color,
         highlight_scope=highlight_scope,
+        config_source=str(path),
+        degraded=False,
     )
 
 

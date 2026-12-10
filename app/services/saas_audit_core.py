@@ -248,6 +248,20 @@ def build_record_payload(row: dict[str, Any]) -> dict[str, Any]:
         value = parse_decimal(row.get(source))
         if value is not None:
             payload[target] = value
+    # The incremental finalize projects the authoritative crawl page price into
+    # ``__page_price_*`` row overlays (not into ``pageActualPrice``).  Carrying
+    # that projection into the record is what lets the audit narrative be
+    # recomputed in the same operation instead of keeping stale "缺少页面价格"
+    # text next to a fresh 成功 page price (recon R4 A-04).
+    if "pageActualPrice" not in payload:
+        overlay_status = normalize_cell_str(row.get("__page_price_status"))
+        overlay_value = parse_decimal(row.get("__page_price_value"))
+        if overlay_status in {"OK", "PRICE_IS_ZERO"} and overlay_value is not None:
+            payload["page_actual_price"] = overlay_value
+            payload["pagePriceStatus"] = overlay_status
+            payload["pagePriceSource"] = normalize_cell_str(
+                row.get("__page_price_source")
+            )
     return payload
 
 

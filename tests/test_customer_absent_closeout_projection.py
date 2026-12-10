@@ -68,7 +68,7 @@ def _seed_force(tmp_path: Path, *, rows=None, freeze=True):
         rows,
         f"{DATE}T10:01:00+00:00",
         headers=source_headers,
-        evidence={"observed_count": len(rows)},
+        evidence={"observed_count": len(rows), "saas_count": len(rows)},
     )["snapshot"]
     if freeze:
         store.freeze_snapshot(token, snapshot["id"])
