@@ -21,7 +21,7 @@
 | `policy_version` | 只接受 `attributes_binary_v1` | 其他值=配置错误 |
 | `effective_business_date` | 生效业务日（`YYYY-MM-DD`） | 启用时必须填；缺失/非法=配置错误 |
 | `request_timeout_seconds` | 单请求上限 | ≤180 |
-| `max_concurrency` | 模型并发 | **≤12（代码硬上限，唯一权威）**；策略/部署配置超过 12 或非法值 → 启动即失败；canary/首批上线仍建议 ≤4 |
+| `max_concurrency` | 模型并发 | **≤256（代码硬上限，唯一权威）**；有效并发 = `min(配置, Provider 配额, 256)`；策略/部署配置超过 256 或非法值 → 启动即失败；Provider 配额 `TITLE_MATCH_MODEL_PROVIDER_MAX_CONCURRENCY` 只降不升；canary/首批上线仍建议从低并发开始 |
 | `batch_size` | 必须 1（一条候选一请求） | 非 1=配置错误 |
 | `max_attempts` | 每唯一输入总 HTTP 次数 | ≤3 |
 | `max_elapsed_seconds` | 每唯一输入累计主动等待 | ≤300 |

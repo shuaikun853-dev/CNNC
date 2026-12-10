@@ -29,12 +29,15 @@
    这些数字是 `L/C` 投影（单 worker + 每次只记 `L/C`），不是并行实测。
 3. **真实并发实测（Issue #55）**：`tools/capacity_lab/real_concurrency.py`
    用真实线程 + 本地假 Provider 测量 Provider 侧观测到的在途并发。
-   在 1.0 s Provider 延迟下：4→4、12→12、32→32、64→64、128→128 全部
-   到达配置值且零错误；256→256 也可达，但 512 次调用中出现 20 次错误。
-   结论要分开写：**并发上限不再被 12 钳住**，但单次调用约 45–50 ms 的
-   客户端固定开销（claim / breaker / audit 文件 I/O）把稳态吞吐压在
-   ~20–22 calls/s，所以在 L=4.965 s 的 Provider 上可持续在途约 100–110，
-   而不是 256。要真正跑满 256，下一步必须削减 per-call 的持久化开销。
+   第一轮：在 1.0 s Provider 延迟下 4→4、12→12、32→32、64→64、128→128 全部
+   到达配置值且零错误；256 档 512 次调用中出现 20 次错误（旧版本）。
+   **第二轮（2026-12-10 续修）已定位并修复**：该错误全部是每 worker 线程重建
+   默认 TLS context（~107 ms CPU/线程）造成的连接阶段 `ECONNREFUSED`，与持久化
+   无关；共享进程级 `ssl.SSLContext` 后 256 档 **0/512 错误、Provider 观测在途 256、
+   140.5 QPS**（本地 loopback 假 Provider）。生产 tick 主线程的真实剩余瓶颈是
+   每行 3 个 SQLite 事务（实测 49.90 → 38.22 ms/行，≈26 行/s），本轮未合并事务，
+   不宣称生产 tick 达到 50 行/s。详见 §15 与
+   `docs/audits/ISSUE55_MODEL_PERSISTENCE_20261210.md`。
 4. **即使按 C=256 投影**，10K 全完成仍需 ~94 min，因为 DETAIL 串行
    3,550 s（59 min）和 submit 1,146 s（19 min）才是那时的主墙；
    “提高并发就能 40min”不成立。
@@ -369,5 +372,37 @@ E:\Python314\python.exe -B -m pytest tests\test_model_scheduler_gate.py -q
   `TickConfig.model_worker_limit` 两个加性改动。仅删除实验台不影响产品；
   回退产品改动需整体 revert 本轮提交。
 - 产品策略边界与 `model_worker_limit` 是加性改动；回退需整体 revert 本轮提交。
-- `config/same_product_match.json` 的 12 不可单独改回 256：产品构造期会拒绝。
+- `config/same_product_match.json` 的 `max_concurrency` 当前为 256（Issue #55 恢复生产值）；
+  `12` 是 `ca1f8f7` 自造的历史值，**不是**产品合同，不得再改回 12。
 - 生产库无 schema 迁移；本轮只读复制，原件 SHA 未变。
+
+---
+
+## 15. Issue #55 第二轮更新（2026-12-10，续修）
+
+分支 `fix/cnnc-throughput-stability-20261210`（BASE `a4eb8c7`）第二轮完成内容：
+
+1. **MODEL 持久化开销逐项测量**（`tools/capacity_lab/persistence_profile.py`，可重复运行）：
+   breaker 稳态成功写回 14.83 → 0.49 ms；batch claim 生命周期 29.00 → 2.82 ms；
+   主线程 `claim+renew+complete` 49.90 → 38.22 ms/行（≈20.0 → 26.2 行/s）；
+   gate+adapter 真实线程吞吐（32 并发/0.25 s）37.4 → 104.6 calls/s。
+2. **256 档 20/512 错误分类与修复**：优化前 32/512~57/512 失败全部为连接阶段
+   `ECONNREFUSED`、假 Provider 收到 0 请求；受控 A/B 证明与每线程重建默认 TLS
+   context 强相关。共享进程级 `SSLContext` 后 256 档 0/512 错误、Provider 观测
+   在途 256、140.5 QPS。`LIVE_PROVIDER_NOT_VERIFIED`。
+3. **招商局 batch-bridge harvest 只读段 ≤3 路并发**：fake adapter 6 job × 80 ms 时
+   串行 0.49–0.50 s → 3 lane 0.17 s（2.84–2.90x）；建任务、`crawlTaskManage/add`、
+   Priority 写及其他远端写仍严格串行；单一绝对 deadline、`deferred` 哨兵、
+   `results` 合并锁、逐 job 身份校验、故障隔离均有 RED→GREEN 测试。
+   配置 `ZHAOSHANG_BATCH_HARVEST_READ_CONCURRENCY`（默认 3，允许 1..3，fail-closed），
+   观测 counters `harvest_read_*`。
+4. **F2/F3/F4 修复**：DETAIL 认证中断传播到 `FAILED`/`WAITING_USER`（DETAIL 请求行为未改）；
+   `FinalizeReadiness.ready` 纳入 `detail_terminal`；`normalize_counts` 缺失/未知计数 fail-closed。
+5. **全天增量 10K 模拟**：见 `docs/audits/ISSUE55_INCREMENTAL_10K_20261210.md`
+   （按真实批次节奏增量进入，含中途重启恢复；10K/40min 不是验收指标）。
+6. 详细证据：`docs/audits/ISSUE55_MODEL_PERSISTENCE_20261210.md`、
+   `docs/audits/ISSUE55_HARVEST_CONCURRENCY_20261210.md`、
+   `docs/audits/ISSUE55_THROUGHPUT_STABILITY_20261210.md` §7-§15。
+7. 仍未验证：真实 Provider / 真实招商局 / 生产库均未发压或写入；
+   `LIVE_PROVIDER_NOT_VERIFIED` / `LIVE_REMOTE_NOT_VERIFIED` 保持不变。
+   本文 §4-§10 的 C=12 结果保留为历史对照，不再代表当前产品合同。

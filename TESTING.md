@@ -28,7 +28,7 @@ python -m pytest tests -q
 ```powershell
 # 快照一致性/恢复（重放、跨页重叠、合法重复、漂移重试上限、双侧时间戳、freeze 内容哈希）
 python -m pytest tests\test_step1_snapshot_hardening.py tests\test_cnnc_saas_snapshot_adapter.py tests\test_snapshot_consistency_drift.py -q
-# 模型调度门禁（硬上限 12、迟到成功可重试、429 持久熔断、预算预留、worker deadline、skip 后继状态）
+# 模型调度门禁（代码硬上限 256、Provider 配额 min 收敛、迟到成功可重试、429 持久熔断、预算预留、worker deadline、skip 后继状态）
 python -m pytest tests\test_model_scheduler_gate.py tests\test_model_parallel_batches.py tests\test_title_match_model_retry.py -q
 # 跨入口/预算/恢复
 python -m pytest tests\test_incremental_audit_runtime.py tests\test_incremental_price_audit.py tests\test_incremental_audit_recovery.py -q
@@ -38,6 +38,8 @@ python -m pytest tests\test_completion_state_machine.py tests\test_missing_price
 python -m pytest tests\test_price_anomaly_review.py tests\test_packaging_unit_compare.py tests\test_customer_price_semantics.py tests\test_title_match_hard_rules.py tests\test_work_01_saas_approval_json_audit.py -q
 # 爬虫生命周期/结果恢复 + 招商局身份证据（COMPLETED+NULL 禁止、终态 sweep、6 列证据迁移）
 python -m pytest tests\test_harvest_result_recovery.py tests\test_zhaoshang_identity_persistence.py tests\test_harvest_only.py tests\test_partial_exact_harvest.py -q
+# Issue #55 第二轮（batch harvest 只读 ≤3 路 / MODEL 持久化与错误分类 / F2 认证传播 / F3 收口门禁 / F4 fail-closed 计数）
+python -m pytest tests\test_issue55_harvest_read_concurrency.py tests\test_issue55_model_persistence.py tests\test_issue55_completion_counts.py tests\test_issue55_finalize_readiness.py tests\test_issue55_detail_auth_propagation.py tests\capacity\test_persistence_profile_contract.py -q
 # 认证×STEP_1（preflight 消费、cURL 业务状态、prewarm 暂停闩锁、认证中断不烧 attempt、M2 合并顺序契约）
 python -m pytest tests\test_customer_prewarm_step1_isolation.py tests\test_auth_outage_attempts.py tests\test_customer_prewarm_auth_pause.py tests\test_m2_step1_cross_contract.py tests\test_auth_manager.py tests\test_cnnc_auth_recover.py -q
 # 备份验证器 fail-closed 负向套件（额外/缺失/哈希/不可读/空清单/DB failed/伪 SQLite/恢复副本不一致）
@@ -80,13 +82,13 @@ python -m pytest tests\test_prewarm_dashboard_projection.py tests\test_prewarm_m
 python -m py_compile scripts\audit_saas_excel_file.py scripts\export_current_monitor_status.py scripts\process_monitor_no_push_zhaoshang.py scripts\reject_saas_audit_excel.py scripts\approve_saas_audit_excel.py scripts\push_saas_commodity_price.py scripts\auth_manager.py scripts\curl_utils.py
 ```
 只有修改外部招商局项目时才编译其脚本；不要为了查看帮助而创建真实任务。
-### 10,000 条容量实验室（离线，不碰生产；本轮含策略边界/引擎 worker cap 加性改动）
+### 10,000 条容量实验室（离线，不碰生产；Issue #55 第二轮含只读并发/全天真并发改动）
 ```powershell
 python tools\capacity_lab\run_capacity.py --rows 1000 6000 10000 12000 --profile conservative --out E:\_zcode_tmp\cap-run
-python tools\capacity_lab\run_capacity.py --profile c256-sensitivity --rows 10000 --no-scenarios --out E:\_zcode_tmp\cap-c256
+python tools\capacity_lab\run_capacity.py --profile ceiling-256 --rows 10000 --no-scenarios --out E:\_zcode_tmp\cap-256
 python -m pytest tests\capacity -q
 ```
-正式候选配置固定 C=12（模型硬上限），模型耗时按 `N*L/12` 的聚合吞吐投影记账，执行 worker=1，不是真实并行测量；C=256 只能作为未验证历史敏感性，不得作为候选判定。六个外部边界（SaaS 快照/客户快照/DETAIL/建任务/远端回收/模型）+ 18 项故障注入；模拟模型只证明逻辑，不证明真实 Provider 吞吐。结果与判定见 `docs\runbooks\CAPACITY_10K.md`；`CNNC_10K_CAPACITY_VERDICT` 只能由实测/离线证据决定，禁止伪造 READY。
+模型并发口径（Issue #55 起）：**代码硬上限 256**；有效并发 = `min(TITLE_MATCH_MODEL_MAX_CONCURRENCY, TITLE_MATCH_MODEL_PROVIDER_MAX_CONCURRENCY, 256)`，由单点 resolver 收敛并在启动日志打印 `model_config_effective`；超 256 的显式配置启动即失败，Provider 配额只降不升。旧文档中的 C=12 是 `ca1f8f7` 整改提交自造的钳制，已作废，只能作为历史敏感性保留。容量实验的 `L/C` 聚合吞吐是投影、不是真实并行测量；真实线程/真实 loopback socket 的并发与错误分类见 `tools\capacity_lab\real_concurrency.py` 与 `tools\capacity_lab\persistence_profile.py`。六个外部边界（SaaS 快照/客户快照/DETAIL/建任务/远端回收/模型）+ 18 项故障注入；模拟模型只证明逻辑，不证明真实 Provider 吞吐。结果与判定见 `docs\runbooks\CAPACITY_10K.md`；`CNNC_10K_CAPACITY_VERDICT` 只能由实测/离线证据决定，禁止伪造 READY。
 ### 备份验证器
 ```powershell
 python -m pytest tests\test_backup_verifier.py -q
@@ -118,7 +120,7 @@ Get-ChildItem runtime -Recurse -Filter BATCH_STATE.md -ErrorAction SilentlyConti
 - `data/auth_state.json` 不存在时由 `scripts/auth_manager.py` 一次性从 cURL 初始化 SaaS/招商局两组 Token；存在后不再从 cURL 读取运行时 Token。
 - refresh 同时返回并原子保存新的 accessToken、refreshToken；日志不含完整 Token。招商局 `/add` 只在调用前刷新，任何异常都不自动重试创建。
 - SaaS 与中核快照都满足 `实际行数 == count`，并已保存 `fetch_summary.json`；快照 evidence 必须带双侧观测时间与内容哈希，`snapshot_observation_provable=false` 时禁止 freeze/发布（无法证明完整性 → fail-closed）。
-- 模型固定现有 Seed mini，每次 HTTP 一对标题；并发硬上限 12（策略/部署配置不得绕过，无效/超限配置启动即失败并打印 `model_config_effective`），历史批大小变量不放大单请求。
+- 模型固定现有 Seed mini，每次 HTTP 一对标题；代码硬上限 256，有效并发 = `min(配置, Provider 配额, 256)`（超硬上限/非整数/≤0 的显式配置启动即失败并打印 `model_config_effective`；Provider 配额只降不升），历史批大小变量不放大单请求。
 - 已通过既有受控加载器从 `data/ZHAOSHANG_DB.env` 向当前进程加载完整 `ZHAOSHANG_DB_*`，日志不显示值。
 - 初始命令没有 `--enable-crawler` 或 `--auto-stbchina-fallback`，除非用户明确授权。
 ### 结果
@@ -149,7 +151,7 @@ ID 文件只接受 1 至 500 个不重复纯数字文档 ID；预览不得刷新
 |---|---|---|
 | `rspCode=3333 / 请重新登录` | `data/auth_state.json` 是否完整、refresh 是否失败、代理是否已清除 | refreshToken 失效则暂停并要求人工登录；不得回退旧 cURL |
 | detail 全失败 | cURL 请求体是 `documentId+fourCategoryId` 或受支持的 standard detail 形式 | 更新登录态后重跑；不用列表价冒充 |
-| 模型持续失败 | 三个模型变量、固定 Seed、无代理 opener、单 target/并发硬上限 12、严格六字段契约 | 有界重试或暂停；不降级成同款/非同款/人工复核 |
+| 模型持续失败 | 三个模型变量、固定 Seed、无代理 opener、单 target/并发硬上限 256（Provider 配额可降）、严格六字段契约 | 有界重试或暂停；不降级成同款/非同款/人工复核 |
 | `/add` 失败 | 调用前 refresh 证据、payload、模板字段 | 输出完整脱敏错误并暂停；请求发出后绝不自动重试 |
 | 优先级 0 行 | 精确 task_name、taskNumber、mall code、marker 窗口、payload 有效子任务数 | 轮询数量必须等于 payload 数；预查已全为 -1 只记录幂等；0 行或回读不全为 -1 都暂停，不放宽 SQL |
 | 导出无价格 | 任务完成状态、export 返回、结果表头和 URL/SKUID 映射 | 生成缺价清单；未经授权不跑脚本 |

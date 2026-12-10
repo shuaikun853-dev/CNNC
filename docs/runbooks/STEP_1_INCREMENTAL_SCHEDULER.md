@@ -151,18 +151,26 @@ powershell -NoProfile -File scripts\register_incremental_price_audit_tasks.ps1 `
 
 | 键 | 默认 | 生效位置与优先级 |
 |---|---|---|
-| `TITLE_MATCH_MODEL_MAX_CONCURRENCY` | 6 | 进程环境变量 > `data/model.env` > 默认;只作用于增量流水线 |
-| `TITLE_MATCH_MODEL_INCREMENTAL_BATCH_SIZE` | 10 | 进程环境变量 > `data/model.env` > 默认;增量专属键,work_01 不识别 |
+| `TITLE_MATCH_MODEL_MAX_CONCURRENCY` | 256（代码硬上限；受 Provider 配额约束） | 进程环境变量 > `data/model.env` > 默认;只作用于增量流水线 |
+| `TITLE_MATCH_MODEL_PROVIDER_MAX_CONCURRENCY` | 未设置（不限额） | **仅进程环境变量**；Provider 契约配额，只降不升；有效并发 = `min(MAX_CONCURRENCY, Provider 配额, 256)` |
+| `ZHAOSHANG_BATCH_HARVEST_READ_CONCURRENCY` | 3 | 进程环境变量 > 默认；只允许 1..3；非法值启动即失败；只作用于 batch-bridge harvest 的**只读**段（progress/probe/SQL 结果读取），创建/提交/priority 写保持串行 |
+| `TITLE_MATCH_MODEL_INCREMENTAL_BATCH_SIZE` | 10（实际派发仍固定单 target） | 进程环境变量 > `data/model.env` > 默认;增量专属键,work_01 不识别 |
 
 要点:
 
 * 这两个键是 **optional runtime tuning**,不属于"API_KEY/BASE_URL/MODEL_NAME 三键必须齐"的 required 配置门;缺省完全合法。
 * 无效值(非数字、0、负数)一律 **fail closed**:tick 构建 `TickConfig` 时直接抛 `RuntimeConfigurationError`,不会静默回退。
-* **并发硬上限 12**:策略层与部署配置都不得绕过。`config/same_product_match.json` 的 `max_concurrency` 必须 ≤12；
-  进程环境/`data/model.env` 的并发解析统一经过同一个 gate loader，超过硬上限、非整数或 ≤0 时**启动即失败**
-  （在创建 run_dir/BATCH_STATE 之前），不得静默降级或 clamp 后继续。所有模型入口（tick、`recover-model`、
-  文件/人工入口、任何导入 adapter 的 CLI）共用同一并发门禁、429 熔断、幂等批次 claim 和审计 JSONL。
-  每轮启动在 stderr 打印一行 `model_config_effective {...}`（stdout 仍只输出单个 JSON 结果），供审计实际生效值。
+* **模型并发硬上限 256（Issue #55）**:代码硬上限是 256（部署中的生产快照 `380ec48` 即 256）；旧文档中的 12 来自 `ca1f8f7` 整改提交自造，没有任何 Provider 配额/RPM 证据，已作废。`config/same_product_match.json` 的 `max_concurrency` 与
+  进程环境/`data/model.env` 的并发解析统一经过同一个 gate loader：显式配置超过 256、非整数或 ≤0 时**启动即失败**
+  （在创建 run_dir/BATCH_STATE 之前），不得静默降级或 clamp 后继续；可选 Provider 配额
+  `TITLE_MATCH_MODEL_PROVIDER_MAX_CONCURRENCY` 只降不升，有效并发 = `min(配置, Provider 配额, 256)`。
+  所有模型入口（tick、`recover-model`、文件/人工入口、任何导入 adapter 的 CLI）共用同一并发门禁、429 熔断、
+  幂等批次 claim 和审计 JSONL。每轮启动在 stderr 打印一行 `model_config_effective {...}`（stdout 仍只输出单个 JSON 结果），供审计实际生效值。
+* **招商局只读并发（Issue #55）**:batch-bridge harvest 仅对身份独立的只读 job（progress 查询 / materialization probe /
+  精确 SQL 结果读取）最多 3 路扇出；`SUBMIT_UNKNOWN` 对账、`crawlTaskManage/add`、Priority 数据库更新和其他远端写
+  保持原有串行与顺序。整次 sweep 共享单一绝对 deadline，未开始时返回 `{"deferred": true}` 并退还 claim。
+  durable tick counters `harvest_read_jobs/lanes/peak_inflight/deferred/errors/wall_ms` 可在 BATCH_STATE/日志核对；
+  可用 `ZHAOSHANG_BATCH_HARVEST_READ_CONCURRENCY=1` 即时回到旧单路行为（无需改代码）。
 * **HTTP 429 持久熔断**:收到 429 后立即停止新增派发，记录 Retry-After，按指数退避（上限 300s）写入
   runtime root 下按 business_date+model 键控的持久熔断文件；已提交请求正常结算，不得重复消费；
   熔断期满先单探针，成功后再渐进放量；下一 tick 不得以旧并发全速重来。

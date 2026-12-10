@@ -32,9 +32,9 @@
 | E2 | SUBMIT_UNKNOWN 幂等、不盲目重发 | **KEEP（不改）** | durable intent + `post_attempted` |
 | E3 | COMPLETE 完整度状态机 | **KEEP（不改）** | 四计数 + 例外覆盖校验 |
 | F1 | **收盘丢失缺价例外交接** | **FIX（Critical，已修）** | 见 §4 |
-| F2 | DETAIL 认证中断被逐行吞掉 | **NEEDS_EVIDENCE → 未在本轮修** | 已有复现脚本；改动涉及 tick 主循环，需独立评审 |
-| F3 | `FinalizeReadiness.ready` 忽略 `detail_terminal` | **未在本轮修** | observe 模式下方可发布，属防御缺口 |
-| F4 | `normalize_counts` 缺失计数按 0 | **未在本轮修** | 现有生产调用方都传四计数，属潜在 fail-open |
+| F2 | DETAIL 认证中断被逐行吞掉 | **FIX（第二轮已修，见 §10）** | commit `083a194`；RED 复现 3 行→3 次无效调用且 closeout 误发布 |
+| F3 | `FinalizeReadiness.ready` 忽略 `detail_terminal` | **FIX（第二轮已修，见 §11）** | commit `40f1ea2` |
+| F4 | `normalize_counts` 缺失计数按 0 | **FIX（第二轮已修，见 §11）** | commit `40f1ea2`；缺失/未知计数 fail-closed |
 
 ## 3. MODEL 提速：测量 → 定位 → 修复
 
@@ -116,7 +116,189 @@ Provider 侧观测的**真实在途并发**（真实线程、真实 socket）：
 - **真实 Provider 持续负载未验证**：没有授权的隔离配额，未对真实 Provider
   发压。所有 Provider 数字都是本地假 Provider 的客户端路径测量，标记
   `LIVE_PROVIDER_NOT_VERIFIED`。
-- **256 未稳定**：1.0 s 延迟下 512 次调用有 20 次错误（客户端固定开销压力）。
+- **256 未稳定**（第一轮结论；第二轮已修正：256 档 0/512 错误，但生产 tick 主线程
+  仍受持久化事务限制，见 §9）：第二轮把每线程 TLS context 重建修复后，256 档
+  512 次调用 0 错误、Provider 观测在途 256；但“生产 tick 稳定跑满 256”仍未验证。
 - DETAIL 行为**完全未改**：并发、锁、0.5 s 间隔、URL/Cookie/重试均未触碰。
-- 招商局建任务与 Priority 写入**保持串行**（本轮未改）。
-- F2 / F3 / F4 未修：需要独立评审与回归，已列入后续。
+- 招商局建任务与 Priority 写入**保持串行**（第二轮只对 batch harvest 只读段做了 ≤3 路并发，见 §8）。
+- F2 / F3 / F4 已在本轮（第二轮）修复：见 §10 / §11。
+
+---
+
+# 第二轮（2026-12-10 续修）—— 只读并发 / MODEL 真实瓶颈 / F2·F3·F4 / 独立审查
+
+> 本节接续上文。上文 §2 中 F2/F3/F4、招商局只读并发、MODEL 持久化瓶颈的“未修/未验证”
+> 状态由本节结论取代；其余 DROP/KEEP 结论不变。第二轮起点 HEAD：`82a8c352...`，BASE_SHA 不变。
+
+## 7. 第二轮交付提交
+
+| Commit | 内容 |
+|---|---|
+| `23be2ef` | 招商局 batch-bridge harvest 只读 ≤3 路并发（代码+测试） |
+| `9104d71` / `7d97d96` | 上述证据报告与消费者回归补录 |
+| `40f1ea2` | F3 `FinalizeReadiness.ready` 纳入 `detail_terminal`；F4 `normalize_counts` fail-closed |
+| `083a194` | F2 DETAIL 认证中断传播到 `FAILED` / `WAITING_USER` |
+| `36040ba` | MODEL 每调用持久化开销：逐项测量 + 4 项安全优化 + 256 档错误分类 |
+| `e3d860f` | 独立审查修复：claim 创建失败时丢弃进程内所有权（防误删他人 claim） |
+| `805b48c` | 独立审查修复：认证中断分类单一来源（`CnncAuthError` 别名同样传播）；持久化 block 只读解码损坏字段不再抛异常 |
+
+## 8. 招商局 / 多商城只读并发（≤3 路）
+
+- 接缝：`app/services/incremental_audit_runtime.py::batch_zhaoshang_bridge.harvest`；
+  详细证据见 `docs/audits/ISSUE55_HARVEST_CONCURRENCY_20261210.md`。
+- 设计边界：`SUBMIT_UNKNOWN` 对账与 `PRIORITY_PENDING` 写入严格串行、保持原顺序；
+  其余只读 job（progress 查询 / materialization probe / SQL 结果读取）进入 ≤3 lane fan-out。
+  小批量（<3 job）或 `read_concurrency=1` 走与旧实现逐字一致的单 lane sweep。
+- 保护性 invariant：`results` 合并锁 + 关池后丢弃晚到写入；整次 sweep 单一绝对 deadline，
+  子任务只看到残差；未启动 job 精确 `{"deferred": True}`；逐 job 身份校验
+  （batchNumber / mallLogo / executeNumbers / taskNumber + persisted mall）且结果一律按
+  `int(job["id"])` 键控；单 mall 异常隔离；worker 不触碰 `DailyAuditStore`/SQLite；
+  `future.result(timeout=remaining)` + `shutdown(wait=False)` 有界 join。
+- 配置：`ZHAOSHANG_BATCH_HARVEST_READ_CONCURRENCY` 默认 3、允许 1..3、非法值在任何 adapter
+  构造前 `RuntimeConfigurationError`。
+- 可观测性：`harvest_read_jobs / lanes / peak_inflight / deferred / errors / wall_ms`
+  六项 durable tick counters（bridge 填 `read_stats`，`_harvest_batch` 汇总）。
+- 测试证据：新增 19 项 RED→GREEN（在 `82a8c35` 上 18 failed / 1 passed）；相关 suites
+  204 / 303 / 310 / 355 passed；最终合并复跑 373 passed。
+- 实测（本地假适配器，6 job × 80ms 假 RTT）：串行 0.49–0.50s → 3 lane 0.17s，
+  **2.84–2.90x**（等价于 2 波理论下限）。
+- 未验证：`LIVE_REMOTE_NOT_VERIFIED` —— 未对真实招商局 / 真实只读 DB 做并发压测；
+  只读 GET 峰值 1→3 可用 env=1 即时回退。
+
+## 9. MODEL 每调用持久化开销：测量 → 错误分类 → 安全优化
+
+详细证据见 `docs/audits/ISSUE55_MODEL_PERSISTENCE_20261210.md`；工具
+`tools/capacity_lab/persistence_profile.py` 可重复运行，另含 contract 测试
+`tests/capacity/test_persistence_profile_contract.py`。
+
+### 9.1 逐项测量（优化前，median/25 samples）
+
+| 项 | 优化前 | 占比/含义 |
+|---|---:|---|
+| 429 breaker 稳态 `record_success`（RMW+fsync） | **14.83 ms/次** | 每次健康调用都重写 durable JSON |
+| batch claim 创建+release 周期 | **29.00 ms/批** | 生产模型 batch=1 ⇒ 每行一次 |
+| call/batch audit JSONL append | 1.98 / 1.94 ms | 每次调用/每 batch |
+| SQLite connect/close | 7.94 ms | 每事务一个新连接 |
+| per-row `claim` + `renew_lease` + `complete` | 20.87 + 8.16 + 20.87 = **49.90 ms/行** | 主线程串行 ⇒ 上限 ≈20.0 行/s |
+| per-thread 默认 TLS context 构建 | **~107 ms CPU/线程** | 256 worker ≈27s GIL 串行 CPU（cProfile #1） |
+
+结论：上一轮“单次调用 45–50ms 客户端开销”**主因不是持久化**；客户端路径的真凶是
+每 worker 线程重建默认 TLS context。但生产 tick 主线程仍受 3 个 SQLite 事务/行限制。
+
+### 9.2 256 档 20/512 错误分类（优化前）
+
+`c=256, calls=512, latency=1.0s`，两次独立测量 32/512 与 57/512 失败：
+**全部为连接阶段 `URLError.reason: ConnectionRefusedError [WinError 10061]`；
+假 Provider 收到 0/32 与 0/57 的请求；0 超时/0 reset/0 HTTP 响应/0 解析错误。**
+受控 A/B（只改“每 opener 新建 TLS context vs 进程级共享”一项）：
+新建 → 28 errors / 17.6 QPS；共享 → **0 errors / 137.6 QPS**。
+因此该错误与持久化无关，与每线程 TLS context 重建强相关的连接风暴吻合；
+内核级 ECONNREFUSED 机制本身**未证明**（列为未验证）。
+
+### 9.3 已实施的安全优化（每项先 RED）
+
+1. `PRAGMA journal_mode=WAL` 每库每进程只执行一次（connect 7.94 → 0.95 ms）；
+2. 429 breaker 决策字段指纹不变时跳过 durable 重写（14.83 → **0.49 ms/次，0 次写盘**）；
+   所有 open/probe/close/ramp 转换仍持久化；
+3. `release_batch` 对自己刚创建的新鲜 claim 不再回读 JSON（29.00 → **2.82 ms/批**）；
+   外来/过期 claim 仍校验；并加固“半写 claim 文件不被抢”的 60s fail-closed grace；
+4. 进程级共享 `ssl.SSLContext`（保留 per-thread opener 与 `ProxyHandler({})` 无代理红线）；
+5. 新发现并修复：**Windows 并发 append 同一 audit JSONL 会丢行**（16/30 次丢 1–2 行，
+   无异常）→ 按路径 in-process append lock，30/30 次 32 行完整。
+
+### 9.4 优化后
+
+| 指标 | 优化前 | 优化后 |
+|---|---:|---:|
+| breaker 稳态 `record_success` | 14.83 ms | **0.49 ms** |
+| batch claim 生命周期 | 29.00 ms | **2.82 ms** |
+| 主线程 3 事务序列（batch=1） | 49.90 ms/行 ≈20.0 行/s | **38.22 ms/行 ≈26.2 行/s** |
+| gate+adapter 真实线程吞吐（32 并发/0.25s） | 37.4 calls/s | **104.6 calls/s** |
+| 256 档 / 512 calls / 1.0s | 20–57 errors，14.2 QPS | **0/512 errors，140.5 QPS；Provider 观测在途 256** |
+
+- **50 calls/s 未作为业务 SLO 宣称**：客户端路径已超过；但生产 tick 主线程仍受
+  “每行 claim/renew/complete 3 个事务”限制约 26 行/s。该 3 事务分发点位于
+  `incremental_price_audit.py` 的 MODEL 调度，本轮**刻意未改**（合并事务需要单独的
+  崩溃恢复/多进程回归与独立评审，属下一轮候选，不为了指标破坏持久化）。
+- 保持：并发上限 256、prompt/模型参数/解析/判定/contract hash 不变；
+  DETAIL/招商局行为未改；SQLite 原子性、claim 唯一性、breaker 数学、审计完整性由
+  新增故障测试覆盖（单进程/多进程/进程被杀/半写文件/重复 claim/429 探针/重启恢复）。
+- 未验证：`LIVE_PROVIDER_NOT_VERIFIED`（无授权隔离配额，未对真实 Provider 发压）。
+
+## 10. F2：DETAIL 认证中断不再被逐行吞掉
+
+- 复现（RED 测试实测）：3 行待 DETAIL + 全局认证中断 → tick 发出 **3 次无效请求**、
+  全部持久化为 RETRYABLE_FAILED、tick 结束 `PENDING_RETRY`；closeout 不进入
+  `WAITING_USER`，甚至在认证中断下走到 materialize/FINALIZED；状态显示 `BLOCKED`。
+- 修复：`_stage` 在持久化“退款 + RETRYABLE_FAILED”后**立即终止 DETAIL 阶段并抛出原
+  认证异常**；tick 返回 `FAILED` + 原始诊断；closeout 按 auth 分类首轮停止于
+  `WAITING_USER`；runtime 状态机把 auth FAILED 映射为 `WAITING_USER`（其他 FAILED 仍 `BLOCKED`）；
+  durable counter `detail_auth_unavailable` 记录该 tick。
+- 独立审查后补强：`CnncAuthError`（provider 侧别名，DETAIL 的 refresh/verify 路径可直接抛出）
+  同样按 tick-level 认证中断处理；分类逻辑收敛到单一来源 `app/services/cnnc_auth_outage.py`，
+  workflow/closeout/status 三处不再各写一套。
+- 测试：新增 7 项 RED→GREEN（RED：4 failed/1 guard passed，含真实 publication 复现；
+  `CnncAuthError` 别名用例在同批加入）；相关 auth/detail/closeout 38 passed，
+  completion/status/closeout 69 passed，第二轮审查修复后 171 passed。
+- **DETAIL 请求行为未改**：并发、跨进程锁、0.5 秒间隔、URL、Cookie 获取/刷新、请求头、
+  页面访问方式、重试策略均无 diff；本修复只做分类、传播与状态处理。
+
+## 11. F3 / F4：fail-closed
+
+- F3：`FinalizeReadiness.ready` 纳入 `detail_terminal`。普通 finalize / observe mode /
+  publication 路径均不能在 DETAIL 未终结时收口；review mode 与 force-finalize 保留各自
+  显式门禁；`is_recoverable_finalize_wait` 语义不变；合法已完成的零计数流程、CWX 例外、
+  customer-absent 合法 skip 不受影响。
+- F4：`normalize_counts` 只接受“四计数齐全 + 非负 int”的 proven 形状，不再把缺失/未知
+  计数默认 0；`assess_completeness({})`、缺失键、None、bool、str、float、负数、未知键
+  一律 fail-closed 为 enforced `BLOCKED / COMPLETENESS_COUNTS_UNPROVEN`（observe mode 也
+  不可绕过）；已持久化旧 block 走只读兼容降级（never COMPLETE、不抛异常）；
+  `validate_durable_completeness` 拒绝新写入未证计数。
+- 独立审查后补强：持久化 block 的损坏 sibling 字段（thresholds / unrecorded rows /
+  snapshot id / schema version / business_skips）不再让只读投影抛异常，统一 fail-closed
+  为 BLOCKED。
+- 测试：RED 107 failed / 16 passed（含 observe mode 真实写出并 FINALIZED 的复现）→
+  新文件 123 passed；相关既有 8 文件 167 passed；所有 finalize/completion 消费者
+  475 passed / 5 skipped；store 57 passed。
+
+## 12. 环境与测试基线（独立验证）
+
+- 本机默认 PATH 无 `pwsh`；使用仓库 `TESTING.md` 指定的 E 盘便携 **PowerShell 7.4.6**。
+- 上一轮 7 个失败 **100% 为环境性**：`tests/test_runtime_artifact_retention.py` 的
+  `shutil.which("pwsh")=None` 断言/`TypeError`；PS7 在 PATH 即 21/21 通过
+  （PS7+UTF8 与 PS7-only 均通过；UTF-8 不是这 7 项的决定因素）。
+- `82a8c35` pristine worktree + PS7 7.4.6 + UTF-8 完整 pytest：
+  **`5064 passed, 10 skipped, 1 xfailed, 0 failed in 1641.00s`**（上一轮为 5057 passed/7 failed）。
+- CI：`.github/workflows/critical-safety-tests.yml` 跑在 `windows-latest`（自带 PS7 7.6.10）
+  且用 `shell: pwsh`、`PYTHONUTF8=1`，**CI 环境支持 PowerShell Core**；但
+  `tests/test_runtime_artifact_retention.py` 不在 CI 测试清单内，因此 CI 从未暴露这 7 个
+  环境失败（建议后续单独补入 CI 清单，本轮不改 CI 范围）。
+- 其他门禁（`82a8c35`）：`node tests\js\run_dashboard_js_tests.js` ALL PASS（297 assertions）；
+  PowerShell Parser 23 个 `.ps1` 0 错误；`compileall` exit 0；`git diff --check` exit 0；
+  新增行 secret scan 0 命中。
+
+## 13. 独立审查（Standards / Spec 双轴）
+
+两个审查由**未参与实现的独立上下文**执行（代码审查 skill 的双轴流程），结论与修复：
+
+| 轴 | 结论 | 处理 |
+|---|---|---|
+| Standards | Critical：`AGENTS.md §7` 要求参数/验证变化同步 runbook/TESTING，但本轮提升模型并发 12→256 后 TESTING/三个 runbook 仍写 12，且 `run_capacity.py --profile c256-sensitivity` 已失效；另有两个新 env 仅在 audit 文档；上文 F2/F3/F4 行过期 | **本轮修复**：TESTING.md、STEP_1_PRICE_AUDIT.md、STEP_1_INCREMENTAL_SCHEDULER.md、STEP_1_SAME_PRODUCT_BINARY_POLICY.md、CAPACITY_10K.md 与本报告已同步（§7-§15）；新 env 已入 scheduler runbook |
+| Standards | Important：认证中断分类三处重复且 `CnncAuthError` 别名未按 tick-level 处理（refresh 路径可直抛，导致不退款、不传播） | **已修** `805b48c`：单一 `cnnc_auth_outage` 分类器 + `CnncAuthError` 别名 + RED 测试 |
+| Standards | Minor：持久化损坏字段可让只读投影抛异常；claim 创建 OSError 后残留进程内所有权可能误删他人 claim；profile 工具无回归测试；WAL 缓存/统计竞态等 | **已修** `805b48c`/`e3d860f`（F4 安全解码、claim 所有权、profile contract 测试）；其余（WAL 原地替换未复验、breaker 读未加锁为既有 advisory、late-lane 统计竞态已加 closed 保护）记录为已知边界 |
+| Spec | A/B/C/D/E（只读并发、MODEL、F2、F3、F4）逐项 **PASS**，无 Critical 代码缺陷 | 无需返工；DETAIL diff 证明未改、写路径串行、无新任务系统 |
+| Spec | Important：全天增量 10K 未完成；最终 HEAD 完整回归/双轴审查证据未齐；Issue/PR 文档仍停留在第一轮 | 10K 与最终回归为进行中项（本轮完成）；文档同步与最终报告在本轮收尾（PR/Issue 更新见最终评论） |
+
+## 14. 全天增量 10K
+
+（按真实批次节奏增量进入 + 中途重启恢复；结果与指标表见
+`docs/audits/ISSUE55_INCREMENTAL_10K_20261210.md`。10K/40min 不是验收指标。）
+
+## 15. 第二轮结论
+
+- 招商局只读 ≤3 路并发：已实现、已测、有配置与观测；写路径仍串行。
+- MODEL：已完成逐项测量、256 档错误分类与 4+1 项安全优化；主线程持久化仍是生产 tick
+  的真实剩余瓶颈（诚实记录，不宣称 50 rows/s）。
+- F2/F3/F4：已修复并 fail-closed；独立审查发现的 Important 代码问题已修。
+- 未验证：`LIVE_PROVIDER_NOT_VERIFIED`、`LIVE_REMOTE_NOT_VERIFIED`；
+  真实 Provider / 真实招商局 / 生产库均未发压或写入；PR 保持 Draft、未合并、未部署。
