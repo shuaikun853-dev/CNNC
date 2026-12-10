@@ -204,6 +204,50 @@ class LatencyProfile:
 
 
 @dataclass
+class BoundaryExternalState:
+    """Mutable state of the fake *external world* that outlives the tick process.
+
+    Why this exists (Issue #55 P4 all-day incremental simulation): the tick is a
+    finite process that may be killed/restarted, but the remote crawler system
+    is not.  A task created before the crash still exists remotely, and a job
+    submitted before the crash can still be harvested afterwards.  If a restart
+    also reset the doubles' in-memory view, the simulation would either re-POST
+    already-created tasks (a duplicate the real system must never see) or lose
+    every in-flight remote job (the day could never finish).
+
+    ``BoundaryHarness`` accepts an optional shared instance and aliases its
+    mutable remote containers, so a fresh harness after a simulated process
+    restart observes exactly the same external world as the killed one:
+
+    * ``submitted_task_names`` / ``post_attempts`` -- one POST per task name;
+      a repeated POST is counted as a duplicate attempt and rejected;
+    * ``submitted_crawl_identities`` -- the planner never re-proposes an exact
+      crawl identity that was already created remotely;
+    * ``submit_times`` -- submission happens at virtual time T, so the remote
+      round-trip readiness is still ``T + remote_round_trip_seconds`` after the
+      restart;
+    * ``completed_jobs`` -- a remote job that already completed stays complete;
+    * cumulative counters that must survive a process restart.
+
+    The local durable authority stays the SQLite store; this object models only
+    what the real remote boundary would remember.
+    """
+
+    submitted_task_names: list[str] = field(default_factory=list)
+    submitted_crawl_identities: set[tuple[str, str, str, str, str, str]] = field(default_factory=set)
+    submit_times: dict[str, float] = field(default_factory=dict)
+    identity_by_task: dict[str, str] = field(default_factory=dict)
+    completed_jobs: set[str] = field(default_factory=set)
+    post_attempts: dict[str, int] = field(default_factory=dict)
+    duplicate_task_attempts: int = 0
+    # A completed remote job may be observed again after a restart; the engine
+    # must not record the same harvest result twice.  ``duplicate_harvest_evidence``
+    # proves the simulation would have caught a repeated COMPLETED evidence.
+    harvest_complete_evidence: int = 0
+    duplicate_harvest_evidence: int = 0
+
+
+@dataclass
 class FaultPlan:
     """Explicit fault-injection switches used by the scenario suite."""
 
@@ -252,6 +296,7 @@ class BoundaryHarness:
         faults: FaultPlan | None = None,
         business_date: str = "2026-12-04",
         model_concurrency: int | None = None,
+        external: BoundaryExternalState | None = None,
     ) -> None:
         self.shape = shape
         self.clock = clock
@@ -260,6 +305,10 @@ class BoundaryHarness:
         self.faults = faults or FaultPlan()
         self.business_date = business_date
         self.model_concurrency = int(model_concurrency or self.profile.model_concurrency)
+        # Optional shared external world (see BoundaryExternalState); ``None``
+        # keeps the original fully-instance-local behaviour for every existing
+        # capacity run and fault scenario.
+        self.external = external
 
         self._lock = threading.Lock()
         # fingerprint caches (computed once: 12k rows must not be hashed per tick)
@@ -275,24 +324,41 @@ class BoundaryHarness:
         self.detail_fail_count = 0
         self.model_calls = 0
         self.model_results: list[dict] = []
+        # Real-thread observation of the model boundary's in-flight callbacks.
+        # With the lab's serial projection mode this peaks at 1; it is a real
+        # measurement of this harness boundary, never the C=256 aggregate
+        # throughput projection (which books L/C of virtual time per call).
+        self._inflight_lock = threading.Lock()
+        self._model_inflight = 0
+        self.model_inflight_peak = 0
         self.plan_calls = 0
         self.submit_attempts: list[str] = []
-        self.submitted_task_names: list[str] = []
-        self.submitted_crawl_identities: set[tuple[str, str, str, str, str, str]] = set()
-        self.submit_times: dict[str, float] = {}
-        self.identity_by_task: dict[str, str] = {}
+        if external is None:
+            self.submitted_task_names: list[str] = []
+            self.submitted_crawl_identities: set[tuple[str, str, str, str, str, str]] = set()
+            self.submit_times: dict[str, float] = {}
+            self.identity_by_task: dict[str, str] = {}
+            self.completed_jobs: set[str] = set()
+            self.post_attempts: dict[str, int] = {}
+        else:
+            # Alias the external world's containers: a fresh harness after a
+            # simulated restart sees the remote tasks/jobs it already created.
+            self.submitted_task_names = external.submitted_task_names
+            self.submitted_crawl_identities = external.submitted_crawl_identities
+            self.submit_times = external.submit_times
+            self.identity_by_task = external.identity_by_task
+            self.completed_jobs = external.completed_jobs
+            self.post_attempts = external.post_attempts
         self.duplicate_task_attempts = 0
         self.harvest_calls = 0
         self.harvest_jobs = 0
-        self.completed_jobs: set[str] = set()
-        self.lost_result_emitted = False
         self.harvest_sweeps = 0
+        self.lost_result_emitted = False
         self._submit_failed_once = False
         self._harvest_failed_once = False
         self._detail_failed = 0
         self._model_called_once = False
         self._model_429_emitted = False
-        self.post_attempts: dict[str, int] = {}
 
     # ------------------------------------------------------------------
     # 1/2. snapshot (SaaS + customer)
@@ -356,6 +422,17 @@ class BoundaryHarness:
         return self.model_batch([row], timeout)[0]
 
     def model_batch(self, batch, timeout: float):
+        with self._inflight_lock:
+            self._model_inflight += 1
+            if self._model_inflight > self.model_inflight_peak:
+                self.model_inflight_peak = self._model_inflight
+        try:
+            return self._model_batch(batch, timeout)
+        finally:
+            with self._inflight_lock:
+                self._model_inflight -= 1
+
+    def _model_batch(self, batch, timeout: float):
         count = len(batch)
         self.model_calls += count
         self.metrics.add_stage("model", self.profile.model_seconds * count / max(1, self.model_concurrency))
@@ -495,6 +572,8 @@ class BoundaryHarness:
             self.post_attempts[task_name] = self.post_attempts.get(task_name, 0) + 1
         if task_name in self.submitted_task_names:
             self.duplicate_task_attempts += 1
+            if self.external is not None:
+                self.external.duplicate_task_attempts += 1
             raise RuntimeError("offline lab: duplicate remote create blocked")
         if self.faults.submit_fail_always:
             raise RuntimeError("offline lab: crawler backend unavailable")
@@ -553,6 +632,14 @@ class BoundaryHarness:
                 if omit and position == 0:
                     continue
                 crawl_results[int(crawl["id"])] = crawl_price_result(str(crawl.get("mall_key") or ""))
+            if self.external is not None:
+                # Repeated harvest evidence for an already-completed remote job
+                # would be a duplicate result observation; the engine must only
+                # record the first authoritative one (it stops claiming terminal
+                # jobs), so this stays 0 on a correct run.
+                self.external.harvest_complete_evidence += 1
+                if identity in self.completed_jobs:
+                    self.external.duplicate_harvest_evidence += 1
             self.completed_jobs.add(identity)
             out[job_id] = {
                 "state": "COMPLETED",
