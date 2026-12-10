@@ -398,8 +398,13 @@ E:\Python314\python.exe -B -m pytest tests\test_model_scheduler_gate.py -q
    观测 counters `harvest_read_*`。
 4. **F2/F3/F4 修复**：DETAIL 认证中断传播到 `FAILED`/`WAITING_USER`（DETAIL 请求行为未改）；
    `FinalizeReadiness.ready` 纳入 `detail_terminal`；`normalize_counts` 缺失/未知计数 fail-closed。
-5. **全天增量 10K 模拟**：见 `docs/audits/ISSUE55_INCREMENTAL_10K_20261210.md`
-   （按真实批次节奏增量进入，含中途重启恢复；10K/40min 不是验收指标）。
+5. **全天增量 10K 模拟（已完成）**：见 `docs/audits/ISSUE55_INCREMENTAL_10K_20261210.md`。
+   在生产证据节奏（500 初始 + 80 行/180s）下，真实 tick/closeout/materialize 引擎把
+   10,000 行处理到 `FINALIZED`/`COMPLETE`（四计数全 0、出表 10,000、0 丢行/重复 POST、
+   34 条合法重复保留、日终 backlog 0）；12:00 硬杀重启后最终 artifact identity multiset
+   与 baseline 完全相同（SHA256 一致，仅幂等重放导致 DETAIL 请求 680→681）。
+   增量到达把爬虫建任务碎片化为 385 个（单快照口径约 109 个），submit 成为最大聚合
+   本地阶段（40.1%）——这是增量调度形态的优化重点，不是缺陷。10K/40min 不是验收指标。
 6. 详细证据：`docs/audits/ISSUE55_MODEL_PERSISTENCE_20261210.md`、
    `docs/audits/ISSUE55_HARVEST_CONCURRENCY_20261210.md`、
    `docs/audits/ISSUE55_THROUGHPUT_STABILITY_20261210.md` §7-§15。

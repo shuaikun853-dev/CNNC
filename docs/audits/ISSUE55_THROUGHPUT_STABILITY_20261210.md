@@ -287,12 +287,47 @@ Provider 侧观测的**真实在途并发**（真实线程、真实 socket）：
 | Standards | Important：认证中断分类三处重复且 `CnncAuthError` 别名未按 tick-level 处理（refresh 路径可直抛，导致不退款、不传播） | **已修** `805b48c`：单一 `cnnc_auth_outage` 分类器 + `CnncAuthError` 别名 + RED 测试 |
 | Standards | Minor：持久化损坏字段可让只读投影抛异常；claim 创建 OSError 后残留进程内所有权可能误删他人 claim；profile 工具无回归测试；WAL 缓存/统计竞态等 | **已修** `805b48c`/`e3d860f`（F4 安全解码、claim 所有权、profile contract 测试）；其余（WAL 原地替换未复验、breaker 读未加锁为既有 advisory、late-lane 统计竞态已加 closed 保护）记录为已知边界 |
 | Spec | A/B/C/D/E（只读并发、MODEL、F2、F3、F4）逐项 **PASS**，无 Critical 代码缺陷 | 无需返工；DETAIL diff 证明未改、写路径串行、无新任务系统 |
-| Spec | Important：全天增量 10K 未完成；最终 HEAD 完整回归/双轴审查证据未齐；Issue/PR 文档仍停留在第一轮 | 10K 与最终回归为进行中项（本轮完成）；文档同步与最终报告在本轮收尾（PR/Issue 更新见最终评论） |
+| Spec | Important：全天增量 10K 未完成；最终 HEAD 完整回归/双轴审查证据未齐；Issue/PR 文档仍停留在第一轮 | **已完成**：10K 模拟完成（§14）；文档同步完成（`04348dd`）；最终 HEAD 完整回归在本轮收尾执行（结果见 Issue #55 最终评论与最终提交） |
 
 ## 14. 全天增量 10K
 
-（按真实批次节奏增量进入 + 中途重启恢复；结果与指标表见
-`docs/audits/ISSUE55_INCREMENTAL_10K_20261210.md`。10K/40min 不是验收指标。）
+**结论（离线容量验证，非真实 Provider/招商局/DB）**：在文档化的外部边界上界延迟与健康边界下，
+10,000 行按生产节奏增量到达没有把流水线拖垮——**日终 backlog = 0，`FINALIZED` + `COMPLETE`，
+四计数全 0，冻结/出表 10,000 行，0 丢行 / 0 额外行 / 0 重复 POST，34 条合法重复保留**。
+完整方法与指标见 `docs/audits/ISSUE55_INCREMENTAL_10K_20261210.md`（commit `627b503` + `5986195`），
+驱动 `tools/capacity_lab/incremental_day.py`，命令：
+
+```powershell
+& E:\Python314\python.exe -B -m tools.capacity_lab.incremental_day --rows 10000 --mode both
+```
+
+| 指标 | baseline | 12:00 硬杀后重启 |
+|---|---|---|
+| 行到达 / 冻结 / 出表 | 10,000 / 10,000 / 10,000 | 10,000 / 10,000 / 10,000 |
+| DETAIL 完成 / 失败 / 重试（边界请求） | 9,967 / 0 / 0（680） | 9,967 / 0 / 1（681，幂等重放被杀 claim） |
+| MODEL 完成 / 失败 / 重试（边界调用） | 9,967 / 0 / 0（9,967） | 同左 |
+| 爬虫任务提交 / 重复建任务尝试 | 385 / 0 | 385 / 0 |
+| 远端完成 / 18:00 未完成 / 日终未完成 | 385 / 0 / 0 | 385 / 0 / 0 |
+| harvest sweep / job / 恢复 crawl SUCCESS | 249 / 1,155 / 9,966 | 246 / … / 9,966 |
+| 收口 | `FINALIZED` / `COMPLETE` / 四计数 0 | 同左 |
+| lost / extra / 跨 mall+任务身份错配 | 0 / 0 / 0 | 0 / 0 / 0 |
+| 18:00 → 日终 backlog | 0 / 0 | 0 / 0 |
+| 最终冻结 artifact identity multiset SHA256 | `20cd1164…f40ce` | **完全相同**（与 `shape.generate` 期望一致） |
+
+- 到达模型：09:00 初始 500 行 + 每 180s 80 行（≈1,600 行/h，含确定性 burst），共 120 批，
+  10,000 行在 14:57 全部到达；discover 每次只暴露已到达前缀且 `saas_count/customer_count` 一致。
+- 调度按 `docs/runbooks/STEP_1_INCREMENTAL_SCHEDULER.md`：09:00-16:45 每 15 分钟 tick、
+  17:00-17:57 每 3 分钟、18:00-20:00 每 5 分钟 closeout、20:35 safety，720s/1680s 预算，
+  `IgnoreNew`，18:00 cutoff，600s stability freeze；0 个唤醒被丢弃。
+- 12:00（到达 54%）在 DETAIL 回调内硬杀：durable CLAIMED 遗留、首个 tick
+  `recovered_stage_claims=1`；重建 store/lock/边界替身后与 baseline 最终 artifact
+  identity multiset **完全相同**，仅 DETAIL 请求 680→681（幂等重放）与 harvest sweep 249→246
+  （空闲 sweep 的 tick 边界位移，完成/成功计数不变），均可解释。
+- 容量结论：处理能力跟得上到达（18:00 前 backlog 已为 0）；最大**聚合**本地阶段是
+  **submit（40.1%）**，因为增量到达把 10,000 行碎片化为 **385 个爬虫任务**
+  （单快照口径约 109 个）——增量模式的优化重点应从“单任务延迟”转向“任务碎片化 /
+  提交与回收次数”；DETAIL 单请求最慢（5.22s/doc，仍有约 6.3x 余量）；该数字是
+  fake-boundary + 虚拟时钟 + L/C 聚合投影，**不是真实 Provider/招商局实测**。
 
 ## 15. 第二轮结论
 
