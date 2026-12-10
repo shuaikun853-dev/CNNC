@@ -716,9 +716,12 @@ def _tick_config(clock: VirtualClock, policy, profile: LatencyProfile) -> TickCo
         # virtual time, so N calls cost N*L/C.  This is an aggregate throughput
         # projection, not a real parallel-execution measurement.  Therefore the
         # engine must run exactly one model worker (``model_worker_limit=1``);
-        # leaving 12 real workers in place would advance the same virtual clock
-        # concurrently and count the C=12 concurrency twice.  The policy still
-        # carries the production C=12 bound and is recorded in the result.
+        # leaving 256 real workers in place would advance the same virtual clock
+        # concurrently and count the C=256 concurrency twice.  The policy still
+        # carries the code ceiling as the throughput assumption and is recorded
+        # in the result.  For REAL concurrency evidence use
+        # ``tools/capacity_lab/real_concurrency.py``, which runs actual worker
+        # threads against a loopback provider instead of dividing latency by C.
         model_max_concurrency=1,
         model_worker_limit=1,
         model_timeout_seconds=180.0,

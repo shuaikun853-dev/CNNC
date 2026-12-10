@@ -584,5 +584,5 @@ def test_existing_production_batch_can_retune_concurrency_within_hard_ceiling(tm
 
     with pytest.raises(SameProductPolicyError):
         load_same_product_policy(
-            _write_config(tmp_path / "over_ceiling", max_concurrency=256), day
+            _write_config(tmp_path / "over_ceiling", max_concurrency=257), day
         )

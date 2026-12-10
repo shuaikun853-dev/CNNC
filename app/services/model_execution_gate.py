@@ -1,4 +1,4 @@
-﻿"""Unified model execution gate: one concurrency authority, one breaker, one audit trail.
+"""Unified model execution gate: one concurrency authority, one breaker, one audit trail.
 
 Design (WP2):
 
@@ -53,6 +53,13 @@ from app.services.same_product_match_policy import (
 
 #: The single code hard ceiling for concurrently inflight model HTTP calls.
 HARD_MODEL_MAX_CONCURRENCY = MAX_CONCURRENCY
+
+#: Optional Provider concurrency contract.  When a Provider publishes a lower
+#: concurrent-request quota (or an operator learns it from a 429 pattern), this
+#: knob records it without touching code.  It may only *lower* the code ceiling;
+#: an unparsable or non-positive value fails loudly instead of silently
+#: overloading a Provider whose real quota we cannot observe from here.
+MODEL_PROVIDER_QUOTA_ENV = "TITLE_MATCH_MODEL_PROVIDER_MAX_CONCURRENCY"
 
 #: Durable 429 breaker knobs.
 MODEL_RATE_LIMIT_BACKOFF_BASE_SECONDS = 60.0
@@ -450,6 +457,49 @@ def _clamp_limit(value: object) -> int:
     return max(1, min(integer, HARD_MODEL_MAX_CONCURRENCY))
 
 
+def provider_concurrency_quota(environ: Mapping[str, str] | None = None) -> int | None:
+    """Read the optional Provider concurrency quota; ``None`` means "unknown".
+
+    "Unknown" is not the same as "unlimited": the caller still clamps to the
+    code hard ceiling, and the run report records ``LIVE_PROVIDER_NOT_VERIFIED``
+    because we never measured what the Provider actually sustains.
+    """
+    source = os.environ if environ is None else environ
+    raw = str(source.get(MODEL_PROVIDER_QUOTA_ENV, "") or "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ModelGateError(
+            "%s must be a positive integer (got %r)" % (MODEL_PROVIDER_QUOTA_ENV, raw)
+        ) from exc
+    if value <= 0:
+        raise ModelGateError(
+            "%s must be a positive integer (got %r)" % (MODEL_PROVIDER_QUOTA_ENV, raw)
+        )
+    return min(value, HARD_MODEL_MAX_CONCURRENCY)
+
+
+def resolve_concurrency(
+    configured: object, *, provider_quota: int | None = None
+) -> int:
+    """Resolve the effective concurrency: ``min(requested, Provider quota, ceiling)``.
+
+    One place resolves it so the tick, the runtime loader and the process-wide
+    gate cannot disagree.  ``provider_quota=None`` means "read the env knob";
+    pass an explicit quota in tests to avoid depending on process state.
+    """
+    ceiling = HARD_MODEL_MAX_CONCURRENCY
+    quota = provider_concurrency_quota() if provider_quota is None else provider_quota
+    limit = ceiling if quota is None else max(1, min(int(quota), ceiling))
+    try:
+        requested = int(configured)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        requested = ceiling
+    return max(1, min(requested, limit))
+
+
 # ---------------------------------------------------------------------------
 # Scope
 # ---------------------------------------------------------------------------
@@ -574,7 +624,8 @@ class ModelExecutionGate:
     def __init__(self) -> None:
         self._condition = threading.Condition()
         self._active = 0
-        self._configured_limit = HARD_MODEL_MAX_CONCURRENCY
+        quota = provider_concurrency_quota()
+        self._configured_limit = resolve_concurrency(HARD_MODEL_MAX_CONCURRENCY, provider_quota=quota)
         self._ramp_limit = HARD_MODEL_MAX_CONCURRENCY
         self._batch_claims: dict[str, str] = {}
         self._batch_claims_lock = threading.Lock()
@@ -583,9 +634,11 @@ class ModelExecutionGate:
     # -- configuration ----------------------------------------------------
     def configure(self, *, limit: int | None = None) -> int:
         with self._condition:
-            resolved = HARD_MODEL_MAX_CONCURRENCY
-            if limit is not None:
-                resolved = max(1, min(int(limit), HARD_MODEL_MAX_CONCURRENCY))
+            quota = provider_concurrency_quota()
+            resolved = resolve_concurrency(
+                HARD_MODEL_MAX_CONCURRENCY if limit is None else limit,
+                provider_quota=quota,
+            )
             self._configured_limit = resolved
             self._condition.notify_all()
             return resolved

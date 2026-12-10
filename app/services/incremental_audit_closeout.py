@@ -24,7 +24,7 @@ import re
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable, Mapping
 
 from app.services.daily_audit_store import DailyAuditStore, FrozenSnapshotConflict, ProcessLock
 from app.services.incremental_audit_materializer import (
@@ -248,6 +248,7 @@ def run_closeout(
     *,
     output_path: Path | str,
     materialize: Callable[..., FinalizePublication] = materialize_frozen_daily_run,
+    materialize_kwargs: Mapping[str, Any] | None = None,
     monotonic: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> tuple[TickSummary, FinalizePublication | None, str | None, str | None]:
@@ -257,7 +258,17 @@ def run_closeout(
     materialized, and the publication blocker when a non-waiting blocker
     stopped the closeout.  Every pass reuses ``run_incremental_tick`` so all
     existing idempotency, lease and crash-recovery contracts apply unchanged.
+
+    ``materialize_kwargs`` carries the operator's missing-price exception
+    handoff (``CNNC_MISSING_PRICE_EXCEPTION_FILE`` / ``CNNC_EXPECTED_*`` /
+    ``CNNC_MAX_*``) into the final materializer.  Before Issue #55 the closeout
+    path called ``materialize()`` with no arguments while the one-shot runtime
+    path forwarded ``_integrity_materialize_kwargs()``, so on the scheduled
+    closeout every approved exception was silently ignored and the day could
+    never reach COMPLETE_WITH_EXCEPTIONS.  The caller passes the exact same
+    mapping the one-shot path uses, so both entries take one code path.
     """
+    forward_kwargs: dict[str, Any] = dict(materialize_kwargs or {})
     started = monotonic()
     wall_deadline = started + closeout.wall_budget_seconds
     long_op_deadline = wall_deadline - closeout.final_materialize_reserve_seconds
@@ -452,7 +463,11 @@ def run_closeout(
             return merged("CLOSEOUT_DEADLINE"), None, None, None
         try:
             publication = materialize(
-                store, process_lock, config.business_date, Path(output_path)
+                store,
+                process_lock,
+                config.business_date,
+                Path(output_path),
+                **forward_kwargs,
             )
         except FinalizeAlreadyRunning:
             trace.append("publication_overlap")

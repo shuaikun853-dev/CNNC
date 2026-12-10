@@ -124,6 +124,8 @@ from app.services.model_execution_gate import (
     HARD_MODEL_MAX_CONCURRENCY,
     get_gate,
     model_scope,
+    provider_concurrency_quota,
+    resolve_concurrency,
 )
 from app.workflows.incremental_price_audit import (
     CrawlMember,
@@ -2026,18 +2028,27 @@ def _runtime_model_batch_size(path: Path | None = None) -> int:
     return 1
 
 
-def _runtime_model_max_concurrency(path: Path | None = None) -> int:
-    """Single-target workers; default and hard concurrency ceiling twelve.
+def _runtime_model_max_concurrency_from(tuning: Mapping[str, str]) -> int:
+    """Resolve the effective model concurrency from already-loaded tuning values.
 
-    WP2 single source of truth: ``TITLE_MATCH_MODEL_MAX_CONCURRENCY`` may only
-    LOWER the code hard ceiling (process environment first, then data/model.env).
-    A value above the ceiling is out of range and fails loudly at startup; a
-    non-positive/non-integer value also fails closed.  The effective value is
-    logged once per command by ``run_runtime_command``.
+    Issue #55: the old docstring said "default and hard concurrency ceiling
+    twelve".  That 12 was introduced by the audit-remediation commit itself; the
+    deployed production tree ran 256 and no Provider quota ever justified 12.
+    The code ceiling is now 256 (candidate maximum) and this loader additionally
+    applies the optional Provider quota, so an operator can lower the effective
+    bound without editing code:
+
+        effective = min(TITLE_MATCH_MODEL_MAX_CONCURRENCY, Provider quota, 256)
+
+    A configured value above the code ceiling still fails loudly at startup; a
+    Provider quota below it clamps silently (that is its purpose) and the
+    effective value is logged once per command.
     """
-    raw = _read_model_runtime_tuning(path).get("TITLE_MATCH_MODEL_MAX_CONCURRENCY", "")
+    ceiling = HARD_MODEL_MAX_CONCURRENCY
+    raw = str(tuning.get("TITLE_MATCH_MODEL_MAX_CONCURRENCY", "") or "").strip()
+    quota = provider_concurrency_quota()
     if not raw:
-        return HARD_MODEL_MAX_CONCURRENCY
+        return resolve_concurrency(ceiling, provider_quota=quota)
     try:
         value = int(raw)
     except ValueError as exc:
@@ -2048,12 +2059,25 @@ def _runtime_model_max_concurrency(path: Path | None = None) -> int:
         raise RuntimeConfigurationError(
             "TITLE_MATCH_MODEL_MAX_CONCURRENCY must be a positive integer"
         )
-    if value > HARD_MODEL_MAX_CONCURRENCY:
+    if value > ceiling:
         raise RuntimeConfigurationError(
             "TITLE_MATCH_MODEL_MAX_CONCURRENCY must not exceed the code hard "
-            f"ceiling {HARD_MODEL_MAX_CONCURRENCY} (configured {value}); refusing to start"
+            f"ceiling {ceiling} (configured {value}); refusing to start"
         )
-    return value
+    return resolve_concurrency(value, provider_quota=quota)
+
+
+def _runtime_model_max_concurrency(path: Path | None = None) -> int:
+    """Single source of truth for the effective model concurrency bound.
+
+    WP2 single source of truth: ``TITLE_MATCH_MODEL_MAX_CONCURRENCY`` may lower
+    the code hard ceiling (process environment first, then data/model.env), and
+    the optional Provider quota may lower it further.  A value above the ceiling
+    is out of range and fails loudly at startup; a non-positive/non-integer
+    value also fails closed.  The effective value is logged once per command by
+    ``run_runtime_command``.
+    """
+    return _runtime_model_max_concurrency_from(_read_model_runtime_tuning(path))
 
 
 def _resolve_effective_model_config(
@@ -3960,6 +3984,7 @@ def _run_runtime_command_locked(
             closeout_config,
             output_path=Path(output_path) if output_path else paths.final_output_path,
             materialize=materialize,
+            materialize_kwargs=_integrity_materialize_kwargs(),
             monotonic=monotonic,
             sleep=closeout_sleep,
         )

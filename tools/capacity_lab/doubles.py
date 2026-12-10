@@ -49,7 +49,7 @@ try:
     )
 except Exception:  # pragma: no cover - import-shape fallback
     SameProductPolicy = None  # type: ignore
-    HARD_MODEL_MAX_CONCURRENCY = 12
+    HARD_MODEL_MAX_CONCURRENCY = 256
 
 BINARY_POLICY_VERSION = "attributes_binary_v1"
 SAAS_HEADERS: tuple[str, ...] = (
@@ -167,13 +167,13 @@ class LatencyProfile:
     ``unverified_sensitivity=True`` and is excluded from the candidate verdict.
     """
 
-    label: str = "measured-upper-bound (C=12 aggregate throughput projection)"
+    label: str = "measured-upper-bound (C=256 aggregate throughput projection)"
     snapshot_seconds: float = 6.0
     detail_seconds: float = 5.22  # 4.72 s inferred latency + 0.5 s fixed interval
     submit_seconds: float = 11.35  # 47 submits / 533 s tick upper bound
     harvest_per_job_seconds: float = 2.14  # 15 jobs / 32.05 s harvest-only tick
     model_seconds: float = 4.965  # 4 x 573.475 s / 462 calls (R6 §3.3)
-    model_concurrency: int = 12
+    model_concurrency: int = 256
     model_timing_mode: str = "aggregate_throughput_projection"
     unverified_sensitivity: bool = False
     remote_round_trip_seconds: float = 900.0  # fastest observed remote batch <=15 min

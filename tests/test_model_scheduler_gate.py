@@ -149,7 +149,7 @@ def _clear_tuning(monkeypatch) -> None:
 # --------------------------------------------------------------------------- S01 config authority
 
 
-def test_policy_config_256_fails_loud_at_load(tmp_path):
+def test_policy_config_257_fails_loud_at_load(tmp_path):
     from app.services.same_product_match_policy import SameProductPolicyError, load_same_product_policy
 
     config = tmp_path / "config"
@@ -161,7 +161,7 @@ def test_policy_config_256_fails_loud_at_load(tmp_path):
                 "enabled": True,
                 "policy_version": "attributes_binary_v1",
                 "effective_business_date": "2026-11-24",
-                "max_concurrency": 256,
+                "max_concurrency": 257,
             }
         ),
         encoding="utf-8",
@@ -173,7 +173,7 @@ def test_policy_config_256_fails_loud_at_load(tmp_path):
 def test_env_concurrency_above_hard_ceiling_fails_loud(tmp_path, monkeypatch):
     data = tmp_path / "data"
     data.mkdir()
-    (data / "model.env").write_text("TITLE_MATCH_MODEL_MAX_CONCURRENCY=256\n", encoding="utf-8")
+    (data / "model.env").write_text("TITLE_MATCH_MODEL_MAX_CONCURRENCY=257\n", encoding="utf-8")
     monkeypatch.setattr(runtime_module, "PROJECT_DATA_ROOT", data)
     for key in runtime_module._MODEL_RUNTIME_TUNING_KEYS:
         monkeypatch.delenv(key, raising=False)
@@ -195,7 +195,7 @@ def test_config_for_policy_cannot_exceed_hard_ceiling():
         SameProductPolicy(
             policy_version=BINARY_POLICY_VERSION,
             selected=True,
-            max_concurrency=256,
+            max_concurrency=MAX_CONCURRENCY + 1,
             model_name="offline-model",
         )
 
@@ -799,11 +799,11 @@ def test_gate_ceiling_can_only_be_lowered(tmp_path):
 
     gate.reset_gate_for_tests()
     instance = gate.get_gate()
-    assert instance.configure(limit=256) == 12
-    assert instance.effective_limit() == 12
+    assert instance.configure(limit=256) == 256
+    assert instance.effective_limit() == 256
     assert instance.configure(limit=4) == 4
     assert instance.effective_limit() == 4
-    assert instance.configure(limit=None) == 12
+    assert instance.configure(limit=None) == 256
     gate.reset_gate_for_tests()
 
 
@@ -851,8 +851,8 @@ def test_tick_persists_model_diagnostics_and_effective_config(tmp_path):
     )
     run = store.get_run(BUSINESS_DATE)
     metrics = json.loads(str(run["metrics_json"]))
-    assert metrics["model_effective_config"]["hard_ceiling"] == 12
-    assert metrics["model_effective_config"]["effective_concurrency"] <= 12
+    assert metrics["model_effective_config"]["hard_ceiling"] == 256
+    assert metrics["model_effective_config"]["effective_concurrency"] <= 256
     assert metrics["model_diagnostics"]["model_attempts"] >= 1
     assert summary.outcome in {"WAITING_REMOTE", "COMPLETED", "PENDING_RETRY", "BUDGET_EXHAUSTED"}
 

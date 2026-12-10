@@ -3,6 +3,7 @@ import hashlib
 import math
 import os
 import random
+import threading
 import time
 from urllib import error, request
 
@@ -38,6 +39,10 @@ from app.services.title_match_hard_rules import (
     evaluate_same_hard_rules,
     standard_model_codes_present,
 )
+
+
+#: Per-thread urllib opener cache; see :func:`_model_http_opener`.
+_OPENER_LOCAL = threading.local()
 
 
 class TitleMatchModelRequest(StrictModel):
@@ -516,6 +521,33 @@ def _model_env() -> tuple[str, str, str] | None:
     return api_key, base_url, model_name
 
 
+def _model_http_opener() -> request.OpenerDirector:
+    """Thread-local urllib opener.
+
+    ``build_opener`` costs ~100 ms of CPU per call on this host (measured with
+    ``tools/capacity_lab/real_concurrency.py``).  Under the GIL that alone caps
+    model throughput at ~10 calls/s no matter how many worker threads exist, so
+    every concurrency increase was silently absorbed by the client instead of
+    reaching the Provider.  An ``OpenerDirector`` is not documented thread-safe,
+    so one instance is cached per thread: no cross-thread sharing, and the
+    explicit empty ``ProxyHandler`` (production requirement: always bypass the
+    system proxy) is preserved exactly.
+
+    The cache records which ``build_opener`` produced it and rebuilds when that
+    callable changes.  Without this a cached opener would outlive a swapped
+    factory: tests could not substitute a transport, and a caller could not
+    recover from a broken opener, which is worse than the per-call cost.
+    """
+
+    factory = request.build_opener
+    opener = getattr(_OPENER_LOCAL, "opener", None)
+    if opener is None or getattr(_OPENER_LOCAL, "factory", None) is not factory:
+        opener = factory(request.ProxyHandler({}))
+        _OPENER_LOCAL.opener = opener
+        _OPENER_LOCAL.factory = factory
+    return opener
+
+
 def _post_model_payload(payload: dict, timeout_seconds: float | None = None) -> str:
     model_env = _model_env()
     if model_env is None:
@@ -540,7 +572,7 @@ def _post_model_payload(payload: dict, timeout_seconds: float | None = None) -> 
     gate = get_gate()
     ticket = gate.begin_call(timeout=timeout)
     try:
-        with request.build_opener(request.ProxyHandler({})).open(http_req, timeout=timeout) as resp:
+        with _model_http_opener().open(http_req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
     except error.HTTPError as exc:
         gate.end_call(
