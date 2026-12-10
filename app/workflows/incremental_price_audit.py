@@ -285,6 +285,11 @@ class CrawlMember:
 class TickDependencies:
     discover: Callable[[float], DiscoveredState]
     harvest: Callable[[Sequence[Mapping[str, Any]], float], Mapping[int, Mapping[str, Any]] | None] | None = None
+    # Issue #55 P1: mutable per-pass read-lane statistics written by the batch
+    # harvest bridge (``read_jobs``/``lanes``/``peak_inflight``/``deferred``/
+    # ``errors``/``wall_ms``).  ``_harvest_batch`` copies them into the durable
+    # tick counters after every pass; None means no batch bridge is wired.
+    harvest_read_stats: dict[str, int] | None = None
     # A persisted remote job may outlive the CLI backend selection that
     # created it. Filter before claiming so a foreign backend cannot consume
     # attempts or reinterpret the durable payload.
@@ -781,6 +786,42 @@ def _reconcile_terminal_job_crawl_rows_or_record(
         return 0
 
 
+_HARVEST_READ_STAT_COUNTERS: Mapping[str, str] = {
+    "read_jobs": "harvest_read_jobs",
+    "lanes": "harvest_read_lanes",
+    "peak_inflight": "harvest_read_peak_inflight",
+    "deferred": "harvest_read_deferred",
+    "errors": "harvest_read_errors",
+    "wall_ms": "harvest_read_wall_ms",
+}
+# Additive across the (possibly several) harvest batches of one tick; lane and
+# peak observations keep the maximum seen because they describe in-flight shape.
+_HARVEST_READ_ACCUMULATED = frozenset({"read_jobs", "deferred", "errors", "wall_ms"})
+
+
+def _merge_harvest_read_stats(
+    counters: dict[str, int], deps: TickDependencies
+) -> None:
+    """Copy one batch-harvest pass's read-lane stats into durable tick counters.
+
+    The batch bridge clears and refills ``harvest_read_stats`` for every pass,
+    so a pass with no read work records zeros instead of stale values.  Values
+    are coerced to int because every counter is persisted with ``int()``.
+    """
+    stats = deps.harvest_read_stats
+    if not isinstance(stats, Mapping) or not stats:
+        return
+    for source, counter in _HARVEST_READ_STAT_COUNTERS.items():
+        try:
+            value = max(0, int(stats.get(source, 0)))
+        except (TypeError, ValueError):
+            continue
+        if source in _HARVEST_READ_ACCUMULATED:
+            counters[counter] = int(counters.get(counter, 0)) + value
+        else:
+            counters[counter] = max(int(counters.get(counter, 0)), value)
+
+
 def _harvest_batch(
     store: DailyAuditStore,
     token: LeaseToken,
@@ -821,6 +862,7 @@ def _harvest_batch(
             for job in claimed
         ]
         result = deps.harvest(enriched_claimed, budget.callback_timeout(config.external_timeout_seconds)) or {}
+        _merge_harvest_read_stats(counters, deps)
     except Exception as exc:
         elapsed = budget.monotonic() - started
         for job in claimed:

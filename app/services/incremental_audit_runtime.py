@@ -14,10 +14,13 @@ import sqlite3
 import sys
 import time as monotonic_time
 import time as time_module
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, time
 from pathlib import Path
+from threading import Lock
 from typing import Any, Callable, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
@@ -206,6 +209,18 @@ _MODEL_RUNTIME_TUNING_KEYS = (
     "TITLE_MATCH_MODEL_INCREMENTAL_BATCH_SIZE",
     "TITLE_MATCH_MODEL_MAX_CONCURRENCY",
 )
+# Issue #55 P1: the batch-bridge harvest may fan out ONLY the read-only per-job
+# work (progress query -> materialization probe -> exact SQL result read) over
+# this many lanes.  Everything that can write remotely (SUBMIT_UNKNOWN
+# reconcile, PRIORITY_PENDING priority confirmation) and every shared-state
+# mutation stays strictly serial in original order.  The bound is validated at
+# composition time and fails closed: a typo can never silently widen or disable
+# it.  Small batches (fewer than three jobs) keep the historic single-lane
+# sweep because there is no throughput to win and its deadline distribution is
+# already covered by regression tests.
+BATCH_HARVEST_READ_CONCURRENCY_ENV = "ZHAOSHANG_BATCH_HARVEST_READ_CONCURRENCY"
+BATCH_HARVEST_READ_CONCURRENCY_DEFAULT = 3
+BATCH_HARVEST_READ_CONCURRENCY_MAX = 3
 _BATCH_STATE_START = "<!-- incremental-runtime-state:start -->"
 _BATCH_STATE_END = "<!-- incremental-runtime-state:end -->"
 _BATCH_STATE_SNAPSHOT_DIR = "batch_state_snapshots"
@@ -2080,6 +2095,36 @@ def _runtime_model_max_concurrency(path: Path | None = None) -> int:
     return _runtime_model_max_concurrency_from(_read_model_runtime_tuning(path))
 
 
+def _runtime_batch_harvest_read_concurrency_from(env: Mapping[str, str]) -> int:
+    """Resolve the validated batch-harvest read lane bound (Issue #55 P1).
+
+    Default and hard maximum are both three.  An absent/blank key keeps the
+    default; anything that is not an integer in ``1..3`` raises
+    :class:`RuntimeConfigurationError` so a typo fails the tick loudly instead
+    of silently disabling the bound or oversubscribing the remote system.
+    """
+    raw = str(env.get(BATCH_HARVEST_READ_CONCURRENCY_ENV, "") or "").strip()
+    if not raw:
+        return BATCH_HARVEST_READ_CONCURRENCY_DEFAULT
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise RuntimeConfigurationError(
+            f"{BATCH_HARVEST_READ_CONCURRENCY_ENV} must be an integer between 1 "
+            f"and {BATCH_HARVEST_READ_CONCURRENCY_MAX}"
+        ) from exc
+    if value < 1 or value > BATCH_HARVEST_READ_CONCURRENCY_MAX:
+        raise RuntimeConfigurationError(
+            f"{BATCH_HARVEST_READ_CONCURRENCY_ENV} must be an integer between 1 "
+            f"and {BATCH_HARVEST_READ_CONCURRENCY_MAX} (configured {value})"
+        )
+    return value
+
+
+def _runtime_batch_harvest_read_concurrency() -> int:
+    return _runtime_batch_harvest_read_concurrency_from(os.environ)
+
+
 def _resolve_effective_model_config(
     *, day: str, policy: SameProductPolicy, invocation: str
 ) -> dict[str, Any]:
@@ -2792,10 +2837,34 @@ def batch_zhaoshang_bridge(
     request_resolver: Callable[[Mapping[str, Any]], CrawlRequest | None] | None = None,
     source_id_resolver: Callable[[Mapping[str, Any]], str] | None = None,
     purpose: str = "price-audit",
+    read_concurrency: int = BATCH_HARVEST_READ_CONCURRENCY_DEFAULT,
+    read_stats: dict[str, int] | None = None,
     monotonic: Callable[[], float] = monotonic_time.monotonic,
 ) -> tuple[Callable[[list[Mapping[str, Any]], float], list[CrawlPlan]], Callable[[CrawlPlan, tuple[CrawlMember, ...], float], CrawlPlan], Callable[[Mapping[str, Any], list[Mapping[str, Any]], float], Mapping[str, Any]], Callable[[list[Mapping[str, Any]], float], Mapping[int, Mapping[str, Any]]]]:
     """Wire batch create/progress plus the evidenced exact SQL result path."""
+    try:
+        read_lanes_setting = int(read_concurrency)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeConfigurationError(
+            f"{BATCH_HARVEST_READ_CONCURRENCY_ENV} must be an integer between 1 "
+            f"and {BATCH_HARVEST_READ_CONCURRENCY_MAX}"
+        ) from exc
+    if (
+        isinstance(read_concurrency, bool)
+        or read_lanes_setting < 1
+        or read_lanes_setting > BATCH_HARVEST_READ_CONCURRENCY_MAX
+    ):
+        raise RuntimeConfigurationError(
+            f"{BATCH_HARVEST_READ_CONCURRENCY_ENV} must be an integer between 1 "
+            f"and {BATCH_HARVEST_READ_CONCURRENCY_MAX} "
+            f"(configured {read_concurrency!r})"
+        )
+    read_concurrency = read_lanes_setting
     prepared: dict[str, Any] = {}
+    # `prepared` is a shared durable-job reconstruction cache.  Read lanes
+    # reconstruct unrelated jobs concurrently, so the cache mutation is
+    # serialized; reconstruction is a small local JSON parse, not I/O.
+    prepared_lock = Lock()
 
     def resolve(row: Mapping[str, Any]) -> CrawlRequest | None:
         request = (
@@ -2916,18 +2985,19 @@ def batch_zhaoshang_bridge(
 
     def reconstruct(job: Mapping[str, Any]) -> Any:
         logical_key = str(job["logical_key"])
-        cached = prepared.get(logical_key)
-        if cached is not None:
-            return cached
-        raw = job.get("payload_json") or "{}"
-        payload = json.loads(raw) if isinstance(raw, str) else dict(raw)
-        restored = adapter.restore_job(
-            payload,
-            expected_logical_job_key=logical_key,
-            expected_payload_sha256=str(job.get("payload_hash") or ""),
-        )
-        prepared[logical_key] = restored
-        return restored
+        with prepared_lock:
+            cached = prepared.get(logical_key)
+            if cached is not None:
+                return cached
+            raw = job.get("payload_json") or "{}"
+            payload = json.loads(raw) if isinstance(raw, str) else dict(raw)
+            restored = adapter.restore_job(
+                payload,
+                expected_logical_job_key=logical_key,
+                expected_payload_sha256=str(job.get("payload_hash") or ""),
+            )
+            prepared[logical_key] = restored
+            return restored
 
     def submit(job: Mapping[str, Any], _crawls: list[Mapping[str, Any]], timeout: float) -> Mapping[str, Any]:
         prepared_job = reconstruct(job)
@@ -2944,50 +3014,94 @@ def batch_zhaoshang_bridge(
         raise TimeoutError("batch create outcome is unknown")
 
     def harvest(jobs: list[Mapping[str, Any]], timeout: float) -> Mapping[int, Mapping[str, Any]]:
+        """Harvest every durable job inside ONE absolute deadline (Issue #55 P1).
+
+        Only the read-only per-job work (progress query -> materialization probe
+        -> exact SQL result read) is fanned out, and only when the batch and the
+        configured lane count both allow it.  Both write paths (``SUBMIT_UNKNOWN``
+        reconciliation and the ``PRIORITY_PENDING`` priority confirmation) stay
+        strictly serial and keep their original order; creation/submit are not
+        touched.  ``serial_evidence == concurrent_evidence`` for the same
+        fixtures is a regression invariant.
+        """
         results: dict[int, Mapping[str, Any]] = {}
+        stats = read_stats if read_stats is not None else {}
+        stats.clear()
+        stats.update(
+            {
+                "read_jobs": 0,
+                "lanes": 0,
+                "peak_inflight": 0,
+                "deferred": 0,
+                "errors": 0,
+                "wall_ms": 0,
+            }
+        )
         deadline = monotonic() + max(0.0, timeout)
-        for index, job in enumerate(jobs):
-            remaining = deadline - monotonic()
-            if remaining <= 0:
-                for deferred in jobs[index:]:
-                    results[int(deferred["id"])] = {"deferred": True}
-                break
-            job_deadline = monotonic() + (
-                remaining / max(1, len(jobs) - index)
-            )
+        sweep_started = monotonic()
 
-            def remaining_timeout() -> float:
-                available = min(deadline, job_deadline) - monotonic()
-                if available <= 0:
-                    raise TimeoutError("batch harvest deadline is exhausted")
-                return max(0.001, available)
+        def finish_stats() -> None:
+            stats["wall_ms"] = int(round((monotonic() - sweep_started) * 1000.0))
 
+        def retryable_evidence(
+            job: Mapping[str, Any], exc: BaseException
+        ) -> Mapping[str, Any]:
+            evidence: dict[str, Any] = {
+                "state": str(job.get("state") or "RUNNING"),
+                "retryable_error": (
+                    "batch harvest read failed: " + type(exc).__name__
+                ),
+            }
+            identity = str(job.get("remote_identity") or "").strip()
+            if identity:
+                evidence["remote_identity"] = identity
+            return evidence
+
+        def is_read_only_job(job: Mapping[str, Any]) -> bool:
+            state = str(job.get("state") or "")
+            if state == "SUBMIT_UNKNOWN":
+                return False
+            if state == "PRIORITY_PENDING" and priority_runner is not None:
+                return False
+            return True
+
+        def harvest_job(
+            job: Mapping[str, Any], remaining_timeout: Callable[[], float]
+        ) -> Mapping[str, Any]:
+            """The original per-job pipeline; every branch returns its evidence."""
             try:
                 prepared_job = reconstruct(job)
             except Exception:
-                results[int(job["id"])] = {
-                    "manual_error": "exact batch job reconstruction is unavailable"
-                }
-                continue
+                return {"manual_error": "exact batch job reconstruction is unavailable"}
             try:
                 if str(job.get("state")) == "SUBMIT_UNKNOWN":
                     reconciliation = adapter.reconcile_unknown(
                         prepared_job, timeout_seconds=remaining_timeout()
                     )
                     if reconciliation.status is BatchReconcileStatus.MANUAL:
-                        results[int(job["id"])] = {"manual_error": reconciliation.diagnostic or "batch identity conflict"}
-                    elif reconciliation.status is BatchReconcileStatus.FOUND and reconciliation.remote_identity is not None:
-                        results[int(job["id"])] = {
+                        return {
+                            "manual_error": reconciliation.diagnostic
+                            or "batch identity conflict"
+                        }
+                    if (
+                        reconciliation.status is BatchReconcileStatus.FOUND
+                        and reconciliation.remote_identity is not None
+                    ):
+                        return {
                             "state": "PRIORITY_PENDING",
                             "remote_identity": reconciliation.remote_identity.durable_value(),
                         }
-                    elif reconciliation.status is BatchReconcileStatus.NOT_FOUND:
-                        results[int(job["id"])] = {
+                    if reconciliation.status is BatchReconcileStatus.NOT_FOUND:
+                        return {
                             "state": "SUBMIT_UNKNOWN",
                             "reconcile_status": "NOT_FOUND",
                             "reconcile_diagnostic": reconciliation.diagnostic or "",
                         }
-                    continue
+                    # Historic no-evidence outcome: a recognized status without
+                    # a usable identity used to ``continue`` without recording
+                    # evidence.  An empty mapping preserves that exactly; the
+                    # orchestrators never publish an empty mapping.
+                    return {}
                 if str(job.get("state")) == "PRIORITY_PENDING":
                     identity = str(job.get("remote_identity") or "").strip()
                     try:
@@ -2995,12 +3109,9 @@ def batch_zhaoshang_bridge(
                         if str(job.get("mall_key") or "") != prepared_job.mall_key:
                             raise ValueError("persisted mall differs from durable batch job")
                     except ValueError:
-                        results[int(job["id"])] = {
-                            "manual_error": "batch priority identity conflict"
-                        }
-                        continue
+                        return {"manual_error": "batch priority identity conflict"}
                     if priority_runner is None:
-                        results[int(job["id"])] = {
+                        return {
                             "state": "PRIORITY_PENDING",
                             "remote_identity": identity,
                             "retryable_error": "batch priority writes are disabled",
@@ -3010,17 +3121,16 @@ def batch_zhaoshang_bridge(
                                 "diagnostic": "batch priority writes are disabled",
                             },
                         }
-                        continue
                     priority = priority_runner(
                         prepared_job, remaining_timeout()
                     )
                     if priority.status is BatchPriorityAttemptStatus.CONFLICT:
-                        results[int(job["id"])] = {
+                        return {
                             "manual_error": priority.diagnostic
                             or "batch priority identity conflict"
                         }
-                    elif priority.status is BatchPriorityAttemptStatus.PENDING:
-                        results[int(job["id"])] = {
+                    if priority.status is BatchPriorityAttemptStatus.PENDING:
+                        return {
                             "state": "PRIORITY_PENDING",
                             "remote_identity": identity,
                             "retryable_error": priority.diagnostic
@@ -3036,27 +3146,25 @@ def batch_zhaoshang_bridge(
                                 "diagnostic": priority.diagnostic,
                             },
                         }
-                    elif priority.priority is None:
-                        results[int(job["id"])] = {
+                    if priority.priority is None:
+                        return {
                             "manual_error": "batch priority confirmation has no readback evidence"
                         }
-                    else:
-                        evidence = priority.priority
-                        results[int(job["id"])] = {
-                            "state": "SUBMITTED",
-                            "remote_identity": identity,
-                            "result": {
-                                "priority_status": evidence.status.value,
-                                "schema": evidence.schema,
-                                "expected_count": evidence.expected_count,
-                                "affected_rows": evidence.affected_rows,
-                                "priority_updated": evidence.priority_updated,
-                                "already_highest": evidence.already_highest,
-                                "already_completed": evidence.already_completed,
-                                "already_failed": evidence.already_failed,
-                            },
-                        }
-                    continue
+                    evidence = priority.priority
+                    return {
+                        "state": "SUBMITTED",
+                        "remote_identity": identity,
+                        "result": {
+                            "priority_status": evidence.status.value,
+                            "schema": evidence.schema,
+                            "expected_count": evidence.expected_count,
+                            "affected_rows": evidence.affected_rows,
+                            "priority_updated": evidence.priority_updated,
+                            "already_highest": evidence.already_highest,
+                            "already_completed": evidence.already_completed,
+                            "already_failed": evidence.already_failed,
+                        },
+                    }
                 identity = str(
                     job.get("remote_identity")
                     or prepared_job.remote_identity.durable_value()
@@ -3066,35 +3174,25 @@ def batch_zhaoshang_bridge(
                     if str(job.get("mall_key") or "") != prepared_job.mall_key:
                         raise ValueError("persisted mall differs from durable batch job")
                 except ValueError:
-                    results[int(job["id"])] = {
-                        "manual_error": "batch result identity conflict"
-                    }
-                    continue
+                    return {"manual_error": "batch result identity conflict"}
                 _response, progress = adapter.query_progress(
                     prepared_job, timeout_seconds=remaining_timeout()
                 )
                 if result_adapter is None or materialization_probe_runner is None:
                     if progress.status is BatchProgressStatus.FAILED:
-                        results[int(job["id"])] = {
-                            "manual_error": "batch task reported failed subtasks"
-                        }
-                    elif progress.status is BatchProgressStatus.COMPLETED:
-                        results[int(job["id"])] = {
-                            "manual_error": "batch SQL result reader is not configured"
-                        }
-                    else:
-                        results[int(job["id"])] = {
-                            "state": "RUNNING",
-                            "remote_identity": identity,
-                        }
-                    continue
+                        return {"manual_error": "batch task reported failed subtasks"}
+                    if progress.status is BatchProgressStatus.COMPLETED:
+                        return {"manual_error": "batch SQL result reader is not configured"}
+                    return {
+                        "state": "RUNNING",
+                        "remote_identity": identity,
+                    }
                 try:
                     crawl_by_execute = _exact_batch_crawl_mapping(
                         prepared_job, tuple(job.get("crawl_work") or ())
                     )
                 except RuntimeConfigurationError as exc:
-                    results[int(job["id"])] = {"manual_error": str(exc)}
-                    continue
+                    return {"manual_error": str(exc)}
                 probe = materialization_probe_runner(
                     prepared_job, remaining_timeout()
                 )
@@ -3102,17 +3200,15 @@ def batch_zhaoshang_bridge(
                     BatchMaterializationStatus.IDENTITY_CONFLICT,
                     BatchMaterializationStatus.SCHEMA_CONFLICT,
                 }:
-                    results[int(job["id"])] = {
+                    return {
                         "manual_error": probe.diagnostic
                         or "batch materialization identity conflict"
                     }
-                    continue
                 if probe.status is not BatchMaterializationStatus.MATERIALIZED:
-                    results[int(job["id"])] = {
+                    return {
                         "state": "RUNNING",
                         "remote_identity": identity,
                     }
-                    continue
                 rows_by_execute: dict[str, Mapping[str, Any]] = {}
                 for row in probe.rows:
                     execute_number = normalize_cell_str(row.get("exec_num"))
@@ -3121,10 +3217,9 @@ def batch_zhaoshang_bridge(
                         break
                     rows_by_execute[execute_number] = row
                 if set(rows_by_execute) != set(prepared_job.execute_numbers):
-                    results[int(job["id"])] = {
+                    return {
                         "manual_error": "batch materialization rows are not an exact executeNumber set"
                     }
-                    continue
                 targets = tuple(
                     BatchResultTarget(
                         execute_number=execute_number,
@@ -3154,10 +3249,9 @@ def batch_zhaoshang_bridge(
                     or {value.execute_number for value in sql_results}
                     != set(prepared_job.execute_numbers)
                 ):
-                    results[int(job["id"])] = {
+                    return {
                         "manual_error": "batch SQL results are not an exact executeNumber set"
                     }
-                    continue
                 crawl_results: dict[int, Mapping[str, Any]] = {}
                 identity_evidence: dict[int, Mapping[str, Any]] = {}
                 pending = False
@@ -3204,23 +3298,205 @@ def batch_zhaoshang_bridge(
                             or fallback,
                         }
                 state = "EXPORTED" if manual else "RUNNING" if pending else "COMPLETED"
-                results[int(job["id"])] = {
+                return {
                     "state": state,
                     "remote_identity": identity,
                     "crawl_results": crawl_results,
                     "identity_evidence": identity_evidence,
                 }
             except Exception as exc:
-                retryable: dict[str, Any] = {
-                    "state": str(job.get("state") or "RUNNING"),
-                    "retryable_error": (
-                        "batch harvest read failed: " + type(exc).__name__
-                    ),
-                }
-                identity = str(job.get("remote_identity") or "").strip()
-                if identity:
-                    retryable["remote_identity"] = identity
-                results[int(job["id"])] = retryable
+                return retryable_evidence(job, exc)
+
+        # ------------------------------------------------------------------
+        # Historic single-lane sweep: small batch or operator-pinned C=1.
+        # Behaviorally identical to pre-#55 (including the per-job fair-share
+        # deadline split), so small backlogs and the existing deadline
+        # regression tests keep their exact semantics.
+        # ------------------------------------------------------------------
+        if len(jobs) < 3 or read_concurrency <= 1:
+            for index, job in enumerate(jobs):
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    for deferred in jobs[index:]:
+                        results[int(deferred["id"])] = {"deferred": True}
+                        stats["deferred"] += 1
+                    break
+                job_deadline = monotonic() + (
+                    remaining / max(1, len(jobs) - index)
+                )
+
+                def remaining_timeout(job_deadline: float = job_deadline) -> float:
+                    available = min(deadline, job_deadline) - monotonic()
+                    if available <= 0:
+                        raise TimeoutError("batch harvest deadline is exhausted")
+                    return max(0.001, available)
+
+                evidence = harvest_job(job, remaining_timeout)
+                if evidence:
+                    results[int(job["id"])] = evidence
+                if is_read_only_job(job):
+                    stats["read_jobs"] += 1
+                    if isinstance(evidence, Mapping) and evidence.get(
+                        "retryable_error"
+                    ):
+                        stats["errors"] += 1
+            if stats["read_jobs"]:
+                stats["lanes"] = 1
+                stats["peak_inflight"] = 1
+            finish_stats()
+            return results
+
+        # ------------------------------------------------------------------
+        # Fan-out sweep: every write-capable job first (serial, original
+        # order), then the read-only lanes.
+        # ------------------------------------------------------------------
+        serial_jobs = [job for job in jobs if not is_read_only_job(job)]
+        read_jobs = [job for job in jobs if is_read_only_job(job)]
+        merge_lock = Lock()
+        closed = False
+        started_read_ids: set[int] = set()
+        no_evidence_ids: set[int] = set()
+        in_flight = 0
+        peak_inflight = 0
+        read_started = 0
+        error_count = 0
+        lanes = int(min(read_concurrency, len(read_jobs))) if read_jobs else 0
+
+        def shared_remaining_timeout() -> float:
+            available = deadline - monotonic()
+            if available <= 0:
+                raise TimeoutError("batch harvest deadline is exhausted")
+            return max(0.001, available)
+
+        def note_deferred(job: Mapping[str, Any]) -> None:
+            job_id = int(job["id"])
+            with merge_lock:
+                if closed or job_id in results:
+                    return
+                results[job_id] = {"deferred": True}
+                stats["deferred"] += 1
+
+        # Phase 1: SUBMIT_UNKNOWN reconciliation + PRIORITY_PENDING priority
+        # confirmation, strictly serial in original order.  The write phase
+        # reserves the remaining fair share for the read lanes.
+        for index, job in enumerate(serial_jobs):
+            if deadline - monotonic() <= 0:
+                for pending in serial_jobs[index:] + read_jobs:
+                    note_deferred(pending)
+                stats["lanes"] = lanes
+                finish_stats()
+                return results
+            units = max(1, (len(serial_jobs) - index) + len(read_jobs))
+            share_deadline = monotonic() + ((deadline - monotonic()) / units)
+
+            def serial_remaining_timeout(
+                share_deadline: float = share_deadline,
+            ) -> float:
+                available = min(deadline, share_deadline) - monotonic()
+                if available <= 0:
+                    raise TimeoutError("batch harvest deadline is exhausted")
+                return max(0.001, available)
+
+            results[int(job["id"])] = harvest_job(job, serial_remaining_timeout)
+
+        if not read_jobs:
+            stats["lanes"] = 0
+            finish_stats()
+            return results
+
+        # Phase 2: read-only fan-out.  Worker lanes never touch SQLite/store;
+        # the only shared mutations are the results mapping (locked) and the
+        # per-pass statistics.
+        executor = ThreadPoolExecutor(
+            max_workers=lanes, thread_name_prefix="batch-harvest-read"
+        )
+
+        def run_read_job(job: Mapping[str, Any]) -> None:
+            nonlocal in_flight, peak_inflight, read_started, error_count
+            job_id = int(job["id"])
+            with merge_lock:
+                if closed:
+                    return
+                started_read_ids.add(job_id)
+                in_flight += 1
+                if in_flight > peak_inflight:
+                    peak_inflight = in_flight
+            try:
+                if deadline - monotonic() <= 0:
+                    note_deferred(job)
+                    return
+                evidence = harvest_job(job, shared_remaining_timeout)
+                with merge_lock:
+                    read_started += 1
+                    if isinstance(evidence, Mapping) and evidence.get(
+                        "retryable_error"
+                    ):
+                        error_count += 1
+                    if evidence:
+                        if not closed:
+                            results[job_id] = evidence
+                    else:
+                        no_evidence_ids.add(job_id)
+            except Exception as exc:  # last-resort isolation: one lane can never kill the pass
+                with merge_lock:
+                    error_count += 1
+                    if not closed:
+                        results[job_id] = retryable_evidence(job, exc)
+            finally:
+                with merge_lock:
+                    in_flight -= 1
+
+        timed_out = False
+        futures = [executor.submit(run_read_job, job) for job in read_jobs]
+        try:
+            for future in futures:
+                if future.done():
+                    try:
+                        future.result()
+                    except Exception:  # noqa: BLE001 - already isolated per lane
+                        pass
+                    continue
+                available = deadline - monotonic()
+                if available <= 0:
+                    timed_out = True
+                    break
+                try:
+                    future.result(timeout=available)
+                except FutureTimeoutError:
+                    timed_out = True
+                    break
+                except Exception:  # noqa: BLE001 - already isolated per lane
+                    pass
+        finally:
+            # Never let an executor context manager join a lane that ignores
+            # the absolute deadline; late writes are dropped via ``closed``.
+            with merge_lock:
+                closed = True
+            executor.shutdown(wait=False, cancel_futures=True)
+
+        with merge_lock:
+            started_snapshot = set(started_read_ids)
+            no_evidence_snapshot = set(no_evidence_ids)
+        for job in read_jobs:
+            job_id = int(job["id"])
+            if job_id in results:
+                continue
+            with merge_lock:
+                if job_id in results or job_id in no_evidence_snapshot:
+                    continue
+                if timed_out and job_id not in started_snapshot:
+                    results[job_id] = {"deferred": True}
+                    stats["deferred"] += 1
+                else:
+                    results[job_id] = retryable_evidence(
+                        job, TimeoutError("batch harvest deadline is exhausted")
+                    )
+                    error_count += 1
+        stats["read_jobs"] = read_started
+        stats["lanes"] = lanes
+        stats["peak_inflight"] = peak_inflight
+        stats["errors"] = error_count
+        finish_stats()
         return results
 
     return propose, finalize, submit, harvest
@@ -3296,7 +3572,12 @@ def build_default_dependencies(
     Detail and model use their existing bounded read-only adapters. Zhaoshang
     is wired only under the explicit CLI flag; ordinary ticks have no planner
     or submitter and therefore cannot create a remote task.
+
+    The batch-harvest read-lane bound is resolved and validated before any
+    adapter is constructed, so an invalid ``ZHAOSHANG_BATCH_HARVEST_READ_CONCURRENCY``
+    fails the command closed with no side effects.
     """
+    read_concurrency = _runtime_batch_harvest_read_concurrency()
     snapshot_adapter = CnncSaasSnapshotAdapter(
         PROJECT_DATA_ROOT / "latest_saas_sameAudit_queryAll.curl",
         PROJECT_DATA_ROOT / "latest_cnnc_query.curl",
@@ -3378,6 +3659,9 @@ def build_default_dependencies(
                 )
 
         result_adapter, probe_runner = _batch_sql_runtime_components()
+        # Per-pass observability for the read lanes; the workflow copies this
+        # mapping into durable tick counters after every harvest call.
+        harvest_read_stats: dict[str, int] = {}
         (
             batch_planner,
             batch_finalizer,
@@ -3393,6 +3677,8 @@ def build_default_dependencies(
             priority_runner=batch_priority_runner,
             result_adapter=result_adapter,
             materialization_probe_runner=probe_runner,
+            read_concurrency=read_concurrency,
+            read_stats=harvest_read_stats,
         )
         if zhaoshang_backend == "batch":
             planner, finalizer, submitter = _route_zhaoshang_creation(
@@ -3422,6 +3708,7 @@ def build_default_dependencies(
         # Read-only wait/export and exact unknown-submit reconciliation remain
         # available on ordinary ticks. Only planner+submit are write-capable.
         dependencies.harvest = harvester
+        dependencies.harvest_read_stats = harvest_read_stats
         def job_disposition(job: Mapping[str, Any]) -> str:
             return _remote_job_disposition(
                 job,
@@ -3463,6 +3750,7 @@ def build_drain_dependencies(
     """Compose only the existing-remote lifecycle; no create surface exists."""
     if zhaoshang_backend not in {"legacy", "batch"}:
         raise RuntimeConfigurationError("Zhaoshang backend must be legacy or batch")
+    read_concurrency = _runtime_batch_harvest_read_concurrency()
     adapter = CnncLegacyZhaoshangAdapter()
     _planner, _finalizer, _submitter, legacy_harvester, _probe, _restart = legacy_zhaoshang_bridge(
         adapter,
@@ -3486,6 +3774,7 @@ def build_drain_dependencies(
             timeout_seconds=timeout_seconds,
         )
 
+    harvest_read_stats: dict[str, int] = {}
     _batch_planner, _batch_finalizer, _batch_submitter, batch_harvester = batch_zhaoshang_bridge(
         CnncBatchZhaoshangAdapter(write_enabled=False),
         adapter,
@@ -3494,6 +3783,8 @@ def build_drain_dependencies(
         priority_runner=batch_priority_runner,
         result_adapter=result_adapter,
         materialization_probe_runner=probe_runner,
+        read_concurrency=read_concurrency,
+        read_stats=harvest_read_stats,
     )
     harvester = _route_zhaoshang_harvest(
         legacy_harvester, batch_harvester
@@ -3513,6 +3804,7 @@ def build_drain_dependencies(
         harvest=harvester,
         harvest_accepts=lambda job: disposition(job) == "accept",
         remote_job_disposition=disposition,
+        harvest_read_stats=harvest_read_stats,
     )
 
 
