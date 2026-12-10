@@ -337,6 +337,49 @@ def test_release_batch_never_deletes_a_foreign_claim(tmp_path, monkeypatch):
     assert path.is_file(), "release must not delete a claim owned by another process"
 
 
+def test_claim_oserror_does_not_leave_a_foreign_claim_deletable(tmp_path, monkeypatch):
+    """A claim-creation OSError must not register in-process ownership.
+
+    ``claim_batch`` deliberately swallows a denied/unwritable run-dir OSError so
+    the model path stays available, but the in-process ownership record was
+    registered before the file existed.  ``release_batch`` would then take the
+    fresh-owner fast path and unlink a claim file this gate never created — i.e.
+    another entry's cross-process lock.  Audit finding (Issue #55, Spec review):
+    the failed create must drop the ownership record and leave foreign claims
+    alone.
+    """
+    from app.services import model_execution_gate as gate_module
+
+    gate_module.reset_gate_for_tests()
+    gate = gate_module.get_gate()
+    scope = _scope(tmp_path / "runtime" / BUSINESS_DATE, "oserror-claim")
+    path = gate._batch_claim_path(scope)
+    assert path is not None
+    key = f"{scope.business_date}|{scope.batch_key}"
+
+    def denied_open(*_args, **_kwargs):
+        raise PermissionError("simulated unwritable run dir")
+
+    monkeypatch.setattr(gate_module.os, "open", denied_open)
+    gate.claim_batch(scope)  # must never raise: model execution stays available
+    assert key not in gate._batch_claims, (
+        "a failed claim must not keep in-process ownership"
+    )
+
+    # A concurrent entry owns this path; the failed claim must not delete it.
+    path.parent.mkdir(parents=True, exist_ok=True)
+    foreign = {
+        "batch_key": scope.batch_key,
+        "source": "another-entry",
+        "pid": os.getpid() + 1,
+        "claimed_at": "2026-12-10T00:00:00+00:00",
+        "claimed_monotonic": time.time(),
+    }
+    path.write_text(json.dumps(foreign) + "\n", encoding="utf-8")
+    gate.release_batch(scope)
+    assert path.is_file(), "a failed claim must not delete another entry's claim"
+
+
 def test_half_written_claim_file_is_not_stolen_while_fresh(tmp_path):
     """A crashed/partial claim file must fail closed before the grace window."""
     from app.services import model_execution_gate as gate_module

@@ -706,7 +706,7 @@ class ModelExecutionGate:
         quota = provider_concurrency_quota()
         self._configured_limit = resolve_concurrency(HARD_MODEL_MAX_CONCURRENCY, provider_quota=quota)
         self._ramp_limit = HARD_MODEL_MAX_CONCURRENCY
-        self._batch_claims: dict[str, str] = {}
+        self._batch_claims: dict[str, tuple[str, float]] = {}
         self._batch_claims_lock = threading.Lock()
         self._warned_unscoped = False
 
@@ -954,7 +954,12 @@ class ModelExecutionGate:
                     f"source={existing.get('source')}"
                 )
         except OSError:
-            # A denied/unwritable run dir must not block model execution.
+            # A denied/unwritable run dir must not block model execution.  The
+            # in-process ownership record registered above must be dropped with
+            # the failed create: otherwise a later ``release_batch`` would take
+            # the fresh-owner fast path and unlink a claim file this gate never
+            # created (another entry's cross-process lock).  Fail closed.
+            self._drop_in_process_claim(key)
             return
         try:
             with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
