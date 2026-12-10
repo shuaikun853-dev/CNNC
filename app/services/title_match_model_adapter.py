@@ -3,6 +3,7 @@ import hashlib
 import math
 import os
 import random
+import ssl
 import threading
 import time
 from urllib import error, request
@@ -43,6 +44,27 @@ from app.services.title_match_hard_rules import (
 
 #: Per-thread urllib opener cache; see :func:`_model_http_opener`.
 _OPENER_LOCAL = threading.local()
+
+#: One process-wide default TLS context, created lazily under a lock.
+#: ``urllib.request.build_opener`` builds a fresh default HTTPS context when it
+#: is given no explicit one, and on this host that costs ~100-140 ms of
+#: GIL-bound CPU per call (it loads the Windows certificate store).  With one
+#: opener per model worker thread a 256-thread phase paid tens of seconds of
+#: CPU before its first HTTP request, which both delayed the ramp and starved
+#: every other thread of the GIL.  An ``ssl.SSLContext`` is documented as safe
+#: to share for creating connections, so the openers share one context and
+#: keep everything else (proxy bypass, cookie jar, redirect handling) identical.
+_SSL_CONTEXT_LOCK = threading.Lock()
+_SSL_CONTEXT: "ssl.SSLContext | None" = None
+
+
+def _shared_ssl_context() -> "ssl.SSLContext":
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is None:
+        with _SSL_CONTEXT_LOCK:
+            if _SSL_CONTEXT is None:
+                _SSL_CONTEXT = ssl.create_default_context()
+    return _SSL_CONTEXT
 
 
 class TitleMatchModelRequest(StrictModel):
@@ -542,7 +564,13 @@ def _model_http_opener() -> request.OpenerDirector:
     factory = request.build_opener
     opener = getattr(_OPENER_LOCAL, "opener", None)
     if opener is None or getattr(_OPENER_LOCAL, "factory", None) is not factory:
-        opener = factory(request.ProxyHandler({}))
+        # The explicit empty ProxyHandler keeps the production rule "always
+        # bypass the system proxy"; the explicit shared TLS context avoids the
+        # ~100-140 ms default-context build per worker thread.
+        opener = factory(
+            request.ProxyHandler({}),
+            request.HTTPSHandler(context=_shared_ssl_context()),
+        )
         _OPENER_LOCAL.opener = opener
         _OPENER_LOCAL.factory = factory
     return opener

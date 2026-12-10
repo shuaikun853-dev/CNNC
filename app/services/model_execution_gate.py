@@ -69,9 +69,41 @@ MODEL_AUDIT_FILENAME = "model_call_audit.jsonl"
 MODEL_BREAKER_FILENAME_PREFIX = "model_rate_limit_"
 MODEL_BATCH_DIRNAME = "model_batches"
 MODEL_BATCH_CLAIM_STALE_SECONDS = 900.0
+#: A claim file whose payload is missing/unparsable was interrupted between the
+#: exclusive create and the single short write.  It must not be stolen while a
+#: live writer could still be filling it, but a crashed writer must not block
+#: the batch forever: after this short grace the file is treated as abandoned.
+MODEL_BATCH_CLAIM_INCOMPLETE_GRACE_SECONDS = 60.0
 
 _BREAKER_STATE_CLOSED = "closed"
 _BREAKER_STATE_OPEN = "open"
+
+#: Breaker payload fields that decide whether a model call may start.  Two
+#: payloads with the same fingerprint are decision-equivalent; only diagnostic
+#: timestamps (``updated_at`` / ``last_success_at``) may differ, and no consumer
+#: reads those for control flow.
+_BREAKER_DECISION_KEYS = (
+    "state",
+    "consecutive_429",
+    "ramp_limit",
+    "open_until",
+    "next_probe_at",
+    "probe_lease_until",
+    "last_rate_limited_at",
+    "last_retry_after_seconds",
+)
+_BREAKER_DECISION_DEFAULTS = {
+    "state": _BREAKER_STATE_CLOSED,
+    "consecutive_429": 0,
+    "ramp_limit": HARD_MODEL_MAX_CONCURRENCY,
+}
+
+
+def _breaker_decision_fingerprint(payload: Mapping[str, Any]) -> tuple[Any, ...]:
+    return tuple(
+        payload.get(key, _BREAKER_DECISION_DEFAULTS.get(key))
+        for key in _BREAKER_DECISION_KEYS
+    )
 
 
 class ModelGateError(RuntimeError):
@@ -155,6 +187,27 @@ def _read_json(path: Path) -> dict[str, Any]:
     except (OSError, ValueError):
         return {}
     return dict(document) if isinstance(document, Mapping) else {}
+
+
+#: Process-wide append locks keyed by resolved audit file path.  The audit trail
+#: is appended from every model worker thread and on Windows an ``O_APPEND``
+#: text write is not atomic across separate handles: two threads can both seek
+#: to the same end-of-file and the later write silently overwrites the earlier
+#: line (proved by ``tests/test_issue55_model_persistence.py``: 16/30 runs lost
+#: 1-2 of 32 concurrent lines).  Serializing the append inside one process keeps
+#: every per-call line; the audit remains observability-only and never raises.
+_AUDIT_APPEND_LOCKS: dict[str, threading.Lock] = {}
+_AUDIT_APPEND_LOCKS_GUARD = threading.Lock()
+
+
+def _audit_append_lock(path: Path) -> threading.Lock:
+    key = str(path)
+    with _AUDIT_APPEND_LOCKS_GUARD:
+        lock = _AUDIT_APPEND_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _AUDIT_APPEND_LOCKS[key] = lock
+        return lock
 
 
 @contextlib.contextmanager
@@ -416,6 +469,32 @@ class ModelRateLimitBreaker:
                 }
             )
             return current
+
+        current = self._read()
+        candidate = _close(dict(current))
+        if _breaker_decision_fingerprint(current) == _breaker_decision_fingerprint(
+            candidate
+        ):
+            # A healthy success at the hard ceiling (or any non-probe success
+            # while the breaker is open) cannot change any decision field: only
+            # the diagnostic timestamps would differ.  Rewriting the durable
+            # JSON here used to cost 9-45 ms per model call (ProcessLock + fsync
+            # + atomic replace) and was the dominant per-call persistence cost in
+            # the steady state.  Skipping the no-op write keeps every arithmetic
+            # transition (open, probe claim, close, ramp halving/doubling)
+            # durable: those payloads always differ in a decision field.
+            return BreakerDecision(
+                allowed=True,
+                probe=False,
+                state=_BREAKER_STATE_CLOSED,
+                ramp_limit=_clamp_limit(
+                    candidate.get("ramp_limit", HARD_MODEL_MAX_CONCURRENCY)
+                ),
+                consecutive_429=int(candidate.get("consecutive_429") or 0),
+                open_until=None,
+                retry_after_seconds=None,
+                reason=None,
+            )
 
         payload = self._mutate(_close, now=moment)
         return BreakerDecision(
@@ -795,9 +874,13 @@ class ModelExecutionGate:
         try:
             path = self._audit_path(scope)
             path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("a", encoding="utf-8", newline="\n") as stream:
-                stream.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
-                stream.flush()
+            line = json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+            # Windows append-mode writes are not atomic across separate handles;
+            # serializing the append keeps one complete line per model call.
+            with _audit_append_lock(path):
+                with path.open("a", encoding="utf-8", newline="\n") as stream:
+                    stream.write(line)
+                    stream.flush()
         except OSError:
             pass
 
@@ -818,7 +901,9 @@ class ModelExecutionGate:
                 raise DuplicateModelBatch(
                     f"model batch already running in this process: {scope.batch_key}"
                 )
-            self._batch_claims[key] = scope.source
+            # (owner source, wall-clock claim time) so release_batch can prove
+            # the durable file is still this gate's own fresh claim.
+            self._batch_claims[key] = (scope.source, time.time())
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             payload = {
@@ -831,12 +916,31 @@ class ModelExecutionGate:
             descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
             existing = _read_json(path)
-            claimed_age = time.time() - float(existing.get("claimed_monotonic") or 0.0)
-            stale = claimed_age > MODEL_BATCH_CLAIM_STALE_SECONDS
+            claimed_monotonic = existing.get("claimed_monotonic")
+            if isinstance(claimed_monotonic, (int, float)):
+                stale = (
+                    time.time() - float(claimed_monotonic)
+                    > MODEL_BATCH_CLAIM_STALE_SECONDS
+                )
+            else:
+                # Half-written claim file: the writer was interrupted between
+                # the exclusive create and its single short write.  The file is
+                # the cross-process lock, so it must never be stolen while a
+                # live writer could still be filling it - fall back to the
+                # file's modification time and only recover after the short
+                # incomplete-write grace.  Before this guard a missing
+                # ``claimed_monotonic`` looked infinitely old and a live claim
+                # could be stolen, running the same batch twice.
+                try:
+                    file_age = time.time() - path.stat().st_mtime
+                except OSError:  # pragma: no cover - cannot inspect: fail closed
+                    file_age = 0.0
+                stale = file_age > MODEL_BATCH_CLAIM_INCOMPLETE_GRACE_SECONDS
             if stale:
                 try:
                     path.unlink(missing_ok=True)
                     descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                    payload["claimed_monotonic"] = time.time()
                 except OSError as exc:  # pragma: no cover - race fallback
                     self._drop_in_process_claim(key)
                     raise DuplicateModelBatch(
@@ -865,15 +969,34 @@ class ModelExecutionGate:
 
     def release_batch(self, scope: ModelScope) -> None:
         key = f"{scope.business_date}|{scope.batch_key}"
-        self._drop_in_process_claim(key)
+        with self._batch_claims_lock:
+            owned = self._batch_claims.pop(key, None)
         path = self._batch_claim_path(scope)
-        if path is not None:
+        if path is None:
+            return
+        # The claim file is the cross-process lock, not a re-verification token:
+        # while this gate instance holds a fresh in-process ownership record and
+        # the claim is younger than the stale threshold, the only way another
+        # entry could have replaced the file is the >stale-threshold takeover
+        # branch (excluded here).  Re-reading the JSON right after writing it used
+        # to cost ~12 ms on the production filesystem because of the write-back
+        # cache; foreign/expired claims still take the verification read below.
+        fresh_owned_claim = (
+            owned is not None
+            and (time.time() - owned[1]) < MODEL_BATCH_CLAIM_STALE_SECONDS
+        )
+        if fresh_owned_claim:
             try:
-                payload = _read_json(path)
-                if int(payload.get("pid") or -1) == os.getpid():
-                    path.unlink(missing_ok=True)
+                path.unlink(missing_ok=True)
             except OSError:
                 pass
+            return
+        try:
+            payload = _read_json(path)
+            if int(payload.get("pid") or -1) == os.getpid():
+                path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 _GATE: ModelExecutionGate | None = None

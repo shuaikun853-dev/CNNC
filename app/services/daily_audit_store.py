@@ -12,6 +12,7 @@ import json
 import math
 import os
 import sqlite3
+import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -68,6 +69,22 @@ _IMMUTABLE_COMPLETENESS_METRICS = frozenset(
     | set(COMPLETENESS_THRESHOLD_KEYS)
 )
 FINALIZATION_INTENT_KEY = "_finalization_intent"
+
+#: ``PRAGMA journal_mode = WAL`` is a *persistent property of the database file*,
+#: yet executing it costs several milliseconds on the production host (SQLite
+#: takes a lock and inspects the file header; measured by
+#: ``tools/capacity_lab/persistence_profile.py``).  The store deliberately opens
+#: one short-lived connection per operation (see
+#: ``test_each_store_operation_opens_its_own_connection``), so re-running the
+#: pragma there dominated the MODEL hot path: three stage-work transactions per
+#: row each paid it.  Remember which database files this process already put
+#: into WAL mode and skip the redundant pragma; the mode lives in the file and
+#: is shared by every process/connection.  A database recreated at the same path
+#: inside one process may fall back to SQLite's default journal mode, which is
+#: still correct (only slower) - durable runtime state databases are never
+#: deleted or replaced in place.
+_WAL_DATABASES: set[str] = set()
+_WAL_LOCK = threading.Lock()
 
 
 class LeaseUnavailable(RuntimeError):
@@ -260,6 +277,10 @@ class DailyAuditStore:
 
     def __init__(self, path: str | Path, *, reuse_snapshot_membership: bool | None = None) -> None:
         self.path = Path(path)
+        raw_path = str(self.path)
+        self._wal_identity = (
+            None if raw_path in {":memory:", ""} else str(self.path.resolve())
+        )
         # Shared runtime directories may still have old direct SQL readers.
         # Activate only after every reader understands membership_source_id.
         self.reuse_snapshot_membership = (
@@ -272,16 +293,28 @@ class DailyAuditStore:
 
     # Connections are intentionally never cached: a tick may be interrupted or
     # invoked from another thread, and SQLite connections must not be shared.
+    # Only the (persistent, file-level) WAL mode activation is remembered
+    # per database file; see :data:`_WAL_DATABASES`.
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(str(self.path), timeout=5, isolation_level=None)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
         connection.execute("PRAGMA busy_timeout = 5000")
-        try:
-            connection.execute("PRAGMA journal_mode = WAL")
-        except sqlite3.DatabaseError:
-            pass
+        self._enable_wal_once(connection)
         return connection
+
+    def _enable_wal_once(self, connection: sqlite3.Connection) -> None:
+        identity = self._wal_identity
+        if identity is None or identity in _WAL_DATABASES:
+            return
+        with _WAL_LOCK:
+            if identity in _WAL_DATABASES:
+                return
+            try:
+                connection.execute("PRAGMA journal_mode = WAL")
+            except sqlite3.DatabaseError:
+                return
+            _WAL_DATABASES.add(identity)
 
     @contextmanager
     def _transaction(self, immediate: bool = False) -> Iterator[sqlite3.Connection]:
