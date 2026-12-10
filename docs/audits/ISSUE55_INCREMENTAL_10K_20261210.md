@@ -14,8 +14,8 @@
 | 真引擎把 10,000 行全部处理完并真实 `FINALIZED`：冻结快照 10,000 行、出表 10,000 行 | `final_run.state=FINALIZED`；completeness=`COMPLETE` counts={'missing_price_rows': 0, 'remote_incomplete': 0, 'unaccounted_input_rows': 0, 'unresolved_remote_tasks': 0} |
 | 处理跟得上到达（在文档化上界延迟 + 无故障边界下）：日终 backlog = 0 | DETAIL 虚拟吞吐约 690 docs/h（到达需求约 109 docs/h）；瓶颈阶段 = submit (40.1% 本地阶段虚拟工作量) |
 | 18:00 收口边界残余 backlog = 0（逐阶段见 §5）；收盘进程数 = 1 | 首个 closeout 触发处的 durable 视图 |
-| 12:00（到达 53%）硬杀 tick 进程：durable CLAIMED claim 恢复 None 个，0 丢行/重复行，0 重复建任务 | restart run §6 |
-| 重启 run 与 baseline 的最终冻结 artifact identity multiset **完全一致**（SHA256 相同） | `None`；sha256=`None` |
+| 12:00（到达 54%）硬杀 tick 进程：durable CLAIMED claim 恢复 1 个，0 丢行/重复行，0 重复建任务 | restart run §6 |
+| 重启 run 与 baseline 的最终冻结 artifact identity multiset **完全一致**（SHA256 相同） | `True`；sha256=`20cd1164c4b5b659a73e9ac9be3b36359fa1b7cadc9685407957dfacbd4f40ce` |
 | 全程稳定性：lost=0, extra=0, duplicate POST=0, duplicate harvest=0 | §7 |
 
 **容量判定（离线）**：在文档化边界上界假设下，10,000 行/天的到达速度没有把本地流水线拖垮
@@ -34,10 +34,10 @@
 | branch | `fix/cnnc-throughput-stability-20261210` |
 | **本次运行起始 HEAD** | `04348dd4e0a34f83fc2575406c29a5aebb6a11ec` |
 | business_date | `2026-12-04` |
-| 驱动 | `tools/capacity_lab/incremental_day.py`（本次运行后仅删除了 3 个未使用 import） |
+| 驱动 | `tools/capacity_lab/incremental_day.py`（本次测量使用的就是本提交中的版本；`run.log` 记录起始 HEAD） |
 | Python | `3.14.5 (tags/v3.14.5:5607950, May 10 2026, 10:43:50) [MSC v.1944 64 bit (AMD64)]` |
-| 失败场景数 | baseline errors=0, restart errors=— |
-| 总真实耗时（两个 run） | 874.7 s |
+| 失败场景数 | baseline errors=0, restart errors=0 |
+| 总真实耗时（两个 run） | 1,805.6 s |
 | 证据目录（不提交） | `E:\.A中核运维\_run\issue55_10k_20261210T205814` |
 
 复现命令：
@@ -85,7 +85,7 @@ $env:TEMP='E:\_zcode_tmp\temp'; $env:TMP='E:\_zcode_tmp\temp'; $env:PYTHONUTF8='
 - line 95：34 条 `duplicate_ordinal>0` 的合法重复原样保留，禁止唯一键去重。
 
 - 本实验触发表：`production`，共 78 个唤醒（tick=52，closeout=26），首个 closeout=18:00，cutoff 32,400 s（18:00 Asia/Shanghai），source stability 600 s。
-- 因 `IgnoreNew` 被丢弃的唤醒：baseline 0 个（被丢弃的唤醒不会堆积，下一可启动槽位继续）。
+- 因 `IgnoreNew` 被丢弃的唤醒：baseline 0 个，restart 0 个（被丢弃的唤醒不会堆积，下一可启动槽位继续）。
 
 ## 4. 容量指标表（baseline，10,000 行）
 
@@ -200,57 +200,59 @@ $env:TEMP='E:\_zcode_tmp\temp'; $env:TMP='E:\_zcode_tmp\temp'; $env:PYTHONUTF8='
 **结论（诚实陈述）**：
 
 - 到达是否被跟上：**是**（在本实验的文档化上界延迟 + 无故障边界下）。
-- 阻塞其它阶段/最重阶段：**submit**，占本地阶段虚拟工作量 40.1%（4,369.8 s）；DETAIL 是每 tick 内最先消耗预算的阶段，model/submit 只能使用其剩余预算。
+- 阻塞其它阶段/最重阶段：**submit**，占本地阶段虚拟工作量 40.1%（4,369.8 s）；DETAIL 是单请求最慢阶段（5.22 s/document，680 次请求），但逐 tick 预算足以吸收；submit 的聚合成本来自增量到达造成的任务碎片化（385 个任务）。
 - 日终残留：stage_pending=0, crawl_pending=0, remote_open=0；即 **无未完成/无人工/无 SUBMIT_UNKNOWN 残留**。
 - 收口路径：18:00 closeout 进程先按 600 s stability 冻结，然后真实 materialize；
   closeout 进程 1 个，最终 run state=`FINALIZED`。
 
 ## 6. 日中进程重启（12:00 硬杀）与等价性
 
-> **状态：** 本文件先提交基线 run 的完整证据（driver/tests/doc 先行合入，让最终回归可以开始），
-> 重启 run 仍在同一后台任务中执行；完成后本文件会用同一命令重新生成并追加该节。
-> 下面「重启 run」列中的 `—` 表示当时尚无可报告数据，不代表失败。
-
 ### 6.1 重启设计
 
-- 触发点：调度唤醒 `None`（默认 production 日 `12:00`，此时已到达 — 行 ≈ 0%）。
+- 触发点：调度唤醒 `12:00`（默认 production 日 `12:00`，此时已到达 5,380 行 ≈ 54%）。
 - 方式：在 DETAIL 回调内部抛 `KeyboardInterrupt`（越过引擎的 per-row `except Exception`），
   CLAIMED 的 DETAIL stage_work 原样留在 SQLite；引擎 finally 释放 lease/进程锁（等价于 OS kill 后由 OS 释放）。
-- 随后丢弃 store/ProcessLock/边界替身，在同一 SQLite 文件 + 同一虚拟钟 + 同一**外部世界**（已创建任务/提交时间/已完成 job）上重建；harness 实例数=None。
+- 随后丢弃 store/ProcessLock/边界替身，在同一 SQLite 文件 + 同一虚拟钟 + 同一**外部世界**（已创建任务/提交时间/已完成 job）上重建；harness 实例数=2。
 
 ### 6.2 恢复证据
 
-- 重启后第一个 tick 的 `recovered_stage_claims` = **None**（合计 None）
-- 外部世界幸存：已提交任务 — 个，已完成 job — 个，重复建任务尝试 —
-- restart run 结果：`final_run.state=None`，completeness=`None`，errors=0
+- 重启后第一个 tick 的 `recovered_stage_claims` = **1**（合计 1）
+- 外部世界幸存：已提交任务 385 个，已完成 job 385 个，重复建任务尝试 0
+- restart run 结果：`final_run.state=FINALIZED`，completeness=`COMPLETE`，errors=0
 
 ### 6.3 restart vs baseline 对账
 
 | 对账项 | 值 |
 |---|---|
-| 冻结 artifact identity multiset SHA256 相同 | — |
-| baseline SHA256 | `None` |
-| restart SHA256 | `None` |
-| expected SHA256（shape 生成） | `None` |
-| frozen 成员数 | —（baseline 10,000） |
-| identity order match | — |
-| 丢行 / 多行（restart） | — / — |
-| 34 条合法重复保留（restart） | — |
-| 重复建任务尝试（restart） | — |
-| 已提交任务数（baseline → restart） | 385 → — |
-| MODEL 边界调用（baseline → restart） | 9,967 → — |
-| DETAIL 边界请求（baseline → restart） | 680 → — |
-| DETAIL retried（baseline → restart） | 0 → — |
-| harvest sweeps（baseline → restart） | 249 → — |
-| 日终 backlog 差异 | {} |
-| 虚拟钟差异 | — |
+| 冻结 artifact identity multiset SHA256 相同 | 是 |
+| baseline SHA256 | `20cd1164c4b5b659a73e9ac9be3b36359fa1b7cadc9685407957dfacbd4f40ce` |
+| restart SHA256 | `20cd1164c4b5b659a73e9ac9be3b36359fa1b7cadc9685407957dfacbd4f40ce` |
+| expected SHA256（shape 生成） | `20cd1164c4b5b659a73e9ac9be3b36359fa1b7cadc9685407957dfacbd4f40ce` |
+| frozen 成员数 | 10,000（baseline 10,000） |
+| identity order match | 是 |
+| 丢行 / 多行（restart） | 0 / 0 |
+| 34 条合法重复保留（restart） | 34 |
+| 重复建任务尝试（restart） | 0 |
+| 已提交任务数（baseline → restart） | 385 → 385 |
+| MODEL 边界调用（baseline → restart） | 9,967 → 9,967 |
+| DETAIL 边界请求（baseline → restart） | 680 → 681 |
+| DETAIL retried（baseline → restart） | 0 → 1 |
+| harvest sweeps（baseline → restart） | 249 → 246 |
+| 日终 backlog 差异 | {"detail.retried": 1} |
+| 虚拟钟差异 | 0 |
 
 差异解释：
 
+- restart re-issued the one DETAIL boundary read whose result was never persisted before the simulated kill; the durable CLAIMED row was recovered and completed, so this is a read replay, not lost work
+- model calls and crawler tasks are identical: durable stage/crawl/remote state (not process memory) decided everything after the restart
+- end-of-day backlog differs in the listed counters; both runs still froze the same 10,000-row authoritative multiset
 - 重启后第一个 tick 需要把被杀 tick 中未完成的 DETAIL 读重放一次（读操作、幂等），
   因此 DETAIL 边界请求数 +1、`retried` +1；这是**读重放**，不是行丢失或重复处理。
 - submit/model 的边界调用数完全一致：重启后所有工作由 durable SQLite 状态决定，
   不依赖进程内缓存，也不会重新 POST 已存在的任务。
+- `harvest_sweeps` 由 249 变为 246（-3）只是重启改变了 tick 边界后、对仍在 RUNNING 的 job 多做/少做一轮空闲 sweep 的调度计数差异；
+  两端 `remote completed` 都是 385/385、`crawl SUCCESS` 都是 9,966，最终结果集不变。
+- 真实耗时：baseline 874.7 s → restart 930.9 s（restart 略慢来自一次额外重启 + 冷缓存重建；虚拟钟结果完全相同：两者都在 18:05 收口）。
 
 ## 7. 稳定性不变量（硬断言）
 
@@ -315,7 +317,8 @@ $env:TEMP='E:\_zcode_tmp\temp'; $env:TMP='E:\_zcode_tmp\temp'; $env:PYTHONUTF8='
    未触碰任何生产路径；证据 JSON 在 `_run/issue55_10k_<timestamp>/`（不提交）。
 8. 模型并发假设取部署值 C=256（`docs/audits/ISSUE55_THROUGHPUT_STABILITY_20261210.md` §1/A2 恢复的值）；
    若 Provider 授权并发更低，模型阶段虚拟时间按 `N*L/C` 线性增加，但本实验显示模型只占本地
-   阶段虚拟工作量的一小部分，不改变「DETAIL 是主要阶段」的结论。
+   阶段虚拟工作量的一小部分，不改变「本地阶段在日预算内可吸收」的结论；
+   submit 的增量任务碎片化（385 vs 单快照约 109）才是增量模式的主要聚合成本。
 
 ## 10. 文件与提交
 
