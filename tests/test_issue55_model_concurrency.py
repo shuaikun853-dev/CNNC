@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-WT = r"E:\.A中核运维\cnnc-throughput-stability-20261210"
+WT = str(Path(__file__).resolve().parents[1])
 if WT not in sys.path:
     sys.path.insert(0, WT)
 
@@ -189,10 +189,17 @@ def _drive(concurrency: int, calls: int, latency: float, tmp_path: Path):
     return outcomes, elapsed
 
 
-def test_gate_admits_exactly_the_configured_concurrency():
+def test_gate_admits_exactly_the_configured_concurrency(tmp_path, monkeypatch):
     """The admission gate itself must not cap below the resolved limit."""
     from app.services import model_execution_gate as gate_mod
 
+    # Keep the admission/audit side effects inside the test's tmp dir: an
+    # unscoped call resolves its runtime root from CNNC_MODEL_RUNTIME_ROOT.
+    monkeypatch.setenv("CNNC_MODEL_RUNTIME_ROOT", str(tmp_path / "runtime-root"))
+    # An ambient Provider quota would cap the shared pool below the configured
+    # 32 and make this admission test fail for an unrelated reason.
+    monkeypatch.delenv("TITLE_MATCH_MODEL_PROVIDER_MAX_CONCURRENCY", raising=False)
+    monkeypatch.delenv("CNNC_MODEL_GATE_ROOT", raising=False)
     concurrency = 32
     gate_mod.reset_gate_for_tests()
     gate = gate_mod.get_gate()
@@ -230,6 +237,9 @@ def test_real_parallel_inflight_scales_past_the_old_12_ceiling(tmp_path, monkeyp
         monkeypatch.setenv("TITLE_MATCH_MODEL_BASE_URL", provider.base_url)
         monkeypatch.setenv("TITLE_MATCH_MODEL_NAME", "fake-model")
         monkeypatch.setenv("TITLE_MATCH_MODEL_TIMEOUT", "30")
+        monkeypatch.delenv("TITLE_MATCH_MODEL_PROVIDER_MAX_CONCURRENCY", raising=False)
+        monkeypatch.delenv("CNNC_MODEL_RUNTIME_ROOT", raising=False)
+        monkeypatch.delenv("CNNC_MODEL_GATE_ROOT", raising=False)
         from app.services import model_execution_gate as gate_mod
 
         gate_mod.reset_gate_for_tests()

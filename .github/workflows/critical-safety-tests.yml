@@ -86,6 +86,12 @@ jobs:
       # 精确派发/API+页面 smoke/Round-2 基础设施/跨日生命周期）。注意：本块是 run: >
       # 折叠标量，注释必须写在块外——块内 # 会被折叠进命令行，把后续清单
       # 和 --deselect 全部注释掉（CI run 34813428733 实测踩坑）。
+      # 2026-12-11 Issue #55 最终验收新增 5 个文件（MODEL 持久化成本/调度门/
+      # 并发上限/容量档位契约/跨进程审计与共享槽位）：仅 loopback 假 Provider
+      # 与临时目录（tmp_path/子进程临时目录），无真实 Provider/招商局/生产库；
+      # 本地 Windows Python 3.14 实测 51 用例全绿（5 文件墙钟合计约 77s）。
+      # 2026-12-11 最终收口轮再增 2 个文件（Provider 配额权威/审计锁超时 spill），
+      # 同样只用真实子进程 + loopback/临时目录，不接触生产。
       - name: Run critical safety tests
         env:
           PYTHONIOENCODING: utf-8
@@ -183,5 +189,12 @@ jobs:
           tests/test_prewarm_round2_infra.py
           tests/test_prewarm_cross_day_lifecycle.py
           tests/test_prewarm_cross_day_production_shape.py
+          tests/test_issue55_model_persistence.py
+          tests/test_model_scheduler_gate.py
+          tests/test_issue55_model_concurrency.py
+          tests/capacity/test_persistence_profile_contract.py
+          tests/test_issue55_model_cross_process.py
+          tests/test_issue55_quota_authority.py
+          tests/test_issue55_audit_spill.py
           --deselect "tests/test_remote_running_recovery.py::test_default_dependencies_wire_probe_and_write_gated_restart"
           -q -l --timeout=600 --timeout-method=thread

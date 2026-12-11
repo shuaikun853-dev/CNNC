@@ -335,6 +335,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    # Do not mutate CNNC_MODEL_RUNTIME_ROOT here: this function is also called
+    # in-process by tests/embedded callers, and a permanent process-env write
+    # would leak across callers.  The scheduler wrapper exports the shared root
+    # for child processes; scoped tick/recover-model calls carry run_dir
+    # explicitly, so the gate derives the same root from the scope.
     business_date = args.business_date or business_date_in_shanghai()
     if args.command == "status":
         print(

@@ -126,6 +126,8 @@ from app.services.same_product_match_policy import (
 )
 from app.services.model_execution_gate import (
     HARD_MODEL_MAX_CONCURRENCY,
+    MODEL_PROVIDER_QUOTA_ENV,
+    ModelGateError,
     get_gate,
     model_scope,
     provider_concurrency_quota,
@@ -209,6 +211,7 @@ _MODEL_CONFIGURATION_KEYS = (
 _MODEL_RUNTIME_TUNING_KEYS = (
     "TITLE_MATCH_MODEL_INCREMENTAL_BATCH_SIZE",
     "TITLE_MATCH_MODEL_MAX_CONCURRENCY",
+    MODEL_PROVIDER_QUOTA_ENV,
 )
 # Issue #55 P1: the batch-bridge harvest may fan out ONLY the read-only per-job
 # work (progress query -> materialization probe -> exact SQL result read) over
@@ -480,6 +483,9 @@ def run_model_recovery_command(
     timeout_seconds = float(timeout_seconds)
     reserve_seconds = min(120.0, max(0.0, timeout_seconds) / 2.0)
     effective_timeout = max(1.0, timeout_seconds - reserve_seconds)
+    # recover-model is a first-class model entry: make the same non-secret
+    # Provider quota claim as tick/closeout before touching the gate.
+    _export_provider_quota_environment()
     gate = get_gate()
     gate.configure(limit=HARD_MODEL_MAX_CONCURRENCY)
     batch_key = "recover-model:" + ",".join(
@@ -2067,6 +2073,14 @@ def _runtime_model_batch_size(path: Path | None = None) -> int:
     return 1
 
 
+def _runtime_provider_quota(tuning: Mapping[str, str]) -> int | None:
+    """Provider quota from one tuning snapshot, classified as a config error."""
+    try:
+        return provider_concurrency_quota(tuning)
+    except ModelGateError as exc:
+        raise RuntimeConfigurationError(str(exc)) from exc
+
+
 def _runtime_model_max_concurrency_from(tuning: Mapping[str, str]) -> int:
     """Resolve the effective model concurrency from already-loaded tuning values.
 
@@ -2085,7 +2099,10 @@ def _runtime_model_max_concurrency_from(tuning: Mapping[str, str]) -> int:
     """
     ceiling = HARD_MODEL_MAX_CONCURRENCY
     raw = str(tuning.get("TITLE_MATCH_MODEL_MAX_CONCURRENCY", "") or "").strip()
-    quota = provider_concurrency_quota()
+    # The Provider quota may come from the process environment or data/model.env
+    # (the shared deployment file).  Resolve it from the same tuning snapshot so
+    # the startup log and the gate cannot disagree.
+    quota = _runtime_provider_quota(tuning)
     if not raw:
         return resolve_concurrency(ceiling, provider_quota=quota)
     try:
@@ -2149,6 +2166,27 @@ def _runtime_batch_harvest_read_concurrency() -> int:
     return _runtime_batch_harvest_read_concurrency_from(os.environ)
 
 
+def _export_provider_quota_environment(
+    tuning: Mapping[str, str] | None = None,
+) -> int | None:
+    """Export the non-secret Provider quota from model.env for the gate.
+
+    The gate reads the process environment (never the secrets file).  tick,
+    closeout, recover-model and the one-shot Excel entry must all make the same
+    explicit claim so the first one creates the authoritative document and the
+    others either match it or adopt it when they truly have no claim.
+    """
+    if tuning is None:
+        tuning = _read_model_runtime_tuning()
+    raw = str(tuning.get(MODEL_PROVIDER_QUOTA_ENV, "") or "").strip()
+    if not raw:
+        return None
+    quota = _runtime_provider_quota(tuning)
+    if not os.environ.get(MODEL_PROVIDER_QUOTA_ENV, "").strip():
+        os.environ[MODEL_PROVIDER_QUOTA_ENV] = str(quota)
+    return quota
+
+
 def _resolve_effective_model_config(
     *, day: str, policy: SameProductPolicy, invocation: str
 ) -> dict[str, Any]:
@@ -2162,6 +2200,13 @@ def _resolve_effective_model_config(
     tuning = _read_model_runtime_tuning()
     env_raw = tuning.get("TITLE_MATCH_MODEL_MAX_CONCURRENCY", "")
     env_source = "env-or-model-env" if env_raw else "default"
+    # Export the Provider quota resolved from data/model.env into the process
+    # environment before any model dependency is built.  The gate reads the
+    # process environment (not data/model.env) so it never needs the secrets
+    # file; exporting here makes the tick/closeout claim identical to the one
+    # work_01 and the scheduler-backed entries see.
+    quota_raw = str(tuning.get(MODEL_PROVIDER_QUOTA_ENV, "") or "").strip()
+    provider_quota = _export_provider_quota_environment(tuning)
     # The batch-size key remains validated but is forced to one target per
     # request; its historical value cannot re-enable multi-target payloads.
     batch_size = _runtime_model_batch_size()
@@ -2171,6 +2216,10 @@ def _resolve_effective_model_config(
         "hard_ceiling": int(HARD_MODEL_MAX_CONCURRENCY),
         "configured": int(env_raw) if env_raw and env_raw.isdigit() else None,
         "configured_source": env_source,
+        "provider_quota": (
+            int(provider_quota) if provider_quota is not None else None
+        ),
+        "provider_quota_source": "env-or-model-env" if quota_raw else "unset",
         "batch_size": int(batch_size),
         "request_timeout_seconds": float(
             policy.request_timeout_seconds if policy.is_binary else 60.0

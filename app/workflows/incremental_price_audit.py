@@ -47,9 +47,14 @@ from app.services.model_execution_gate import (
     HARD_MODEL_MAX_CONCURRENCY,
     DuplicateModelBatch,
     ModelBudgetExhausted,
+    ModelGateConfigurationError,
     ModelRateLimitedError,
     ModelScope,
     ModelSlotTimeout,
+    ProviderQuotaMismatch,
+    ProviderQuotaStateError,
+    ProviderQuotaUnavailable,
+    ProviderQuotaUpdateBusy,
     get_gate,
     model_scope,
 )
@@ -144,9 +149,9 @@ class TickConfig:
     # Optional execution cap for the model worker fan-out, independent of the
     # policy's throughput bound.  ``None`` (production) lets the policy choose
     # up to the hard ceiling.  The offline capacity lab sets this to 1 because
-    # its virtual clock books the *aggregate* C=12 throughput projection
-    # (each call charges L/C) rather than running 12 real concurrent requests;
-    # leaving the engine at 12 workers there would count the concurrency twice.
+    # its virtual clock books the *aggregate* C=256 throughput projection
+    # (each call charges L/C) rather than running C real concurrent requests;
+    # leaving the engine at C workers there would count the concurrency twice.
     model_worker_limit: int | None = None
     # Model-only request ceiling.  Kept separate from external_timeout_seconds
     # so raising it for the attributes binary policy can never widen the
@@ -1190,7 +1195,24 @@ def _is_retryable_model_failure(exc: BaseException) -> bool:
         return True
     # WP2: gate refusals are transient by construction (a slot will free up /
     # the deadline is the durable budget's own bound), never business failures.
-    if isinstance(cause, (ModelSlotTimeout, ModelBudgetExhausted, ModelRateLimitedError)):
+    # Quota-authority failures are also kept retryable: a runtime-root mismatch,
+    # a shared-document read error or a quota mismatch is an operator/config
+    # condition that must not convert every claimed row of a 10K tick into a
+    # durable terminal failure.  The error text names the concrete cause, and
+    # the operator restarts the entries with one consistent quota.
+    if isinstance(
+        cause,
+        (
+            ModelSlotTimeout,
+            ModelBudgetExhausted,
+            ModelRateLimitedError,
+            ModelGateConfigurationError,
+            ProviderQuotaMismatch,
+            ProviderQuotaStateError,
+            ProviderQuotaUnavailable,
+            ProviderQuotaUpdateBusy,
+        ),
+    ):
         return True
     if isinstance(cause, error.HTTPError):
         return cause.code in {408, 429} or 500 <= cause.code <= 599

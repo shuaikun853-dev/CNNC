@@ -2069,6 +2069,9 @@ def _load_env_file(path: Path) -> dict[str, str]:
         "TITLE_MATCH_MODEL_API_KEY",
         "TITLE_MATCH_MODEL_BASE_URL",
         "TITLE_MATCH_MODEL_NAME",
+        # Provider quota is non-secret and must agree across every entry; the
+        # gate's authoritative shared document is seeded from this value.
+        "TITLE_MATCH_MODEL_PROVIDER_MAX_CONCURRENCY",
     }
     status: dict[str, str] = {}
     if not path.exists() or not path.is_file():
