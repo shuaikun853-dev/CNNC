@@ -3,12 +3,30 @@ import hashlib
 import math
 import os
 import random
+import ssl
+import threading
 import time
 from urllib import error, request
 
 from pydantic import Field
+from typing import Any
 
 from app.schemas.workflow import StrictModel
+from app.services.model_execution_gate import (
+    ModelRateLimitedError,
+    get_gate,
+    retry_after_from_http_error,
+)
+from app.services.same_product_match_policy import (
+    BINARY_INSTRUCTION_SHA256,
+    BINARY_OUTPUT_LABELS,
+    BINARY_POLICY_VERSION,
+    BINARY_PROMPT_HASH,
+    BINARY_REQUIRED_FIELDS,
+    BINARY_RESPONSE_PROTOCOL_VERSION,
+    MAX_REQUEST_TIMEOUT_SECONDS,
+    build_binary_prompt_text,
+)
 from app.services.title_match_calibration import (
     CALIBRATED_MODEL,
     CALIBRATION_VERSION,
@@ -18,9 +36,35 @@ from app.services.title_match_calibration import (
     validate_calibrated_result,
 )
 from app.services.title_match_hard_rules import (
+    evaluate_binary_contract_guard,
     evaluate_same_hard_rules,
     standard_model_codes_present,
 )
+
+
+#: Per-thread urllib opener cache; see :func:`_model_http_opener`.
+_OPENER_LOCAL = threading.local()
+
+#: One process-wide default TLS context, created lazily under a lock.
+#: ``urllib.request.build_opener`` builds a fresh default HTTPS context when it
+#: is given no explicit one, and on this host that costs ~100-140 ms of
+#: GIL-bound CPU per call (it loads the Windows certificate store).  With one
+#: opener per model worker thread a 256-thread phase paid tens of seconds of
+#: CPU before its first HTTP request, which both delayed the ramp and starved
+#: every other thread of the GIL.  An ``ssl.SSLContext`` is documented as safe
+#: to share for creating connections, so the openers share one context and
+#: keep everything else (proxy bypass, cookie jar, redirect handling) identical.
+_SSL_CONTEXT_LOCK = threading.Lock()
+_SSL_CONTEXT: "ssl.SSLContext | None" = None
+
+
+def _shared_ssl_context() -> "ssl.SSLContext":
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is None:
+        with _SSL_CONTEXT_LOCK:
+            if _SSL_CONTEXT is None:
+                _SSL_CONTEXT = ssl.create_default_context()
+    return _SSL_CONTEXT
 
 
 class TitleMatchModelRequest(StrictModel):
@@ -28,6 +72,17 @@ class TitleMatchModelRequest(StrictModel):
     sku_name: str
     model_audit_result: str = ""
     is_match: str = ""
+    #: Program-grouped CNNC attributes (exact-name rules).  Empty keeps the
+    #: calibrated legacy path unchanged.
+    customer_attributes: list[dict[str, Any]] = Field(default_factory=list)
+    #: Strategy selector.  ``legacy`` keeps every existing caller on the
+    #: calibrated prompt; only the formal STEP-1 entry that already pinned the
+    #: new contract passes ``attributes_binary_v1``.
+    policy_version: str = "legacy"
+
+    @property
+    def uses_binary_policy(self) -> bool:
+        return self.policy_version == BINARY_POLICY_VERSION
 
 
 class TitleMatchModelResult(StrictModel):
@@ -44,6 +99,10 @@ class TitleMatchModelResult(StrictModel):
     quantity_note: str = ""
     request_sha256: str = ""
     calibration_version: str = ""
+    #: Marker proving the deterministic packaging guard ran for a binary
+    #: (``attributes_binary_v1``) verdict.  Persisted with the stage result so an
+    #: auditor can tell a guarded verdict from a pre-guard historical row.
+    binary_guard_version: str = ""
 
 
 ALLOWED_RESULTS = frozenset({"SAME", "NOT_SAME", "MANUAL_REVIEW", "MODEL_UNAVAILABLE"})
@@ -365,12 +424,19 @@ def _retry_model_call(
                 last_cause,
             )
         attempt += 1
+        retry_after_override: float | None = None
         try:
             return call(remaining_seconds)
         except error.HTTPError as exc:
             if not _retryable_model_failure(exc):
                 raise
             last_cause = exc
+            # WP2: a 429's Retry-After is authoritative for the wait.  If it
+            # cannot fit in the remaining attempt budget, fail fast with the
+            # typed rate-limit error instead of sleeping pointlessly - the
+            # durable breaker (written by the gate at the HTTP boundary) owns
+            # the cross-tick backoff.
+            retry_after_override = retry_after_from_http_error(exc)
         except CalibrationConfigurationError:
             raise
         except (error.URLError, TimeoutError, OSError, ValueError, KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
@@ -385,14 +451,24 @@ def _retry_model_call(
                 max(now - started_at, 0.0),
                 last_cause,
             ) from None
-        sleep_seconds = min(retry_sleep, remaining_seconds)
-        if sleep_seconds > 0:
+        if retry_after_override is not None:
+            if retry_after_override > remaining_seconds:
+                raise ModelRateLimitedError(
+                    f"{operation_name}: rate limited; Retry-After="
+                    f"{retry_after_override:.1f}s exceeds the remaining attempt budget",
+                    retry_after_seconds=retry_after_override,
+                )
+            sleep_seconds = max(0.0, float(retry_after_override))
+            jittered = min(sleep_seconds, remaining_seconds)
+        else:
+            sleep_seconds = min(retry_sleep, remaining_seconds)
             # Jittered spacing: under bounded concurrent batch calls a 429 or
             # 5xx burst must not retry in lockstep and amplify into a retry
             # storm against the provider.
             jittered = min(
                 sleep_seconds * (0.75 + 0.5 * random.random()), remaining_seconds
             )
+        if jittered > 0:
             print(
                 f"[model] {operation_name} failed attempt={attempt}, retry after {jittered:.3f}s: "
                 f"{_safe_failure_label(last_cause)}",
@@ -467,9 +543,44 @@ def _model_env() -> tuple[str, str, str] | None:
     return api_key, base_url, model_name
 
 
+def _model_http_opener() -> request.OpenerDirector:
+    """Thread-local urllib opener.
+
+    ``build_opener`` costs ~100 ms of CPU per call on this host (measured with
+    ``tools/capacity_lab/real_concurrency.py``).  Under the GIL that alone caps
+    model throughput at ~10 calls/s no matter how many worker threads exist, so
+    every concurrency increase was silently absorbed by the client instead of
+    reaching the Provider.  An ``OpenerDirector`` is not documented thread-safe,
+    so one instance is cached per thread: no cross-thread sharing, and the
+    explicit empty ``ProxyHandler`` (production requirement: always bypass the
+    system proxy) is preserved exactly.
+
+    The cache records which ``build_opener`` produced it and rebuilds when that
+    callable changes.  Without this a cached opener would outlive a swapped
+    factory: tests could not substitute a transport, and a caller could not
+    recover from a broken opener, which is worse than the per-call cost.
+    """
+
+    factory = request.build_opener
+    opener = getattr(_OPENER_LOCAL, "opener", None)
+    if opener is None or getattr(_OPENER_LOCAL, "factory", None) is not factory:
+        # The explicit empty ProxyHandler keeps the production rule "always
+        # bypass the system proxy"; the explicit shared TLS context avoids the
+        # ~100-140 ms default-context build per worker thread.
+        opener = factory(
+            request.ProxyHandler({}),
+            request.HTTPSHandler(context=_shared_ssl_context()),
+        )
+        _OPENER_LOCAL.opener = opener
+        _OPENER_LOCAL.factory = factory
+    return opener
+
+
 def _post_model_payload(payload: dict, timeout_seconds: float | None = None) -> str:
     model_env = _model_env()
     if model_env is None:
+        # Fail before taking a gate slot: a configuration error is not a model
+        # call and must not consume concurrency/breaker budget.
         raise RuntimeError("TITLE_MATCH_MODEL_API_KEY 或 TITLE_MATCH_MODEL_BASE_URL 未配置")
     api_key, base_url, _model_name = model_env
     http_req = request.Request(
@@ -482,8 +593,28 @@ def _post_model_payload(payload: dict, timeout_seconds: float | None = None) -> 
         method="POST",
     )
     timeout = _model_timeout_seconds() if timeout_seconds is None else timeout_seconds
-    with request.build_opener(request.ProxyHandler({})).open(http_req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8")
+    # WP2 single model execution chokepoint: every entry point (incremental
+    # tick, recover-model, one-shot STEP_1 file entry, work_01, any CLI that
+    # imports this adapter) passes through the same hard concurrency ceiling,
+    # durable 429 breaker, idempotent batch claim and audit trail.
+    gate = get_gate()
+    ticket = gate.begin_call(timeout=timeout)
+    try:
+        with _model_http_opener().open(http_req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+    except error.HTTPError as exc:
+        gate.end_call(
+            ticket,
+            outcome="rate_limited" if exc.code == 429 else "http_error",
+            http_status=exc.code,
+            retry_after_seconds=retry_after_from_http_error(exc),
+        )
+        raise
+    except BaseException:
+        gate.end_call(ticket, outcome="error")
+        raise
+    gate.end_call(ticket, outcome="ok", http_status=200)
+    return raw
 
 
 def _apply_hard_rule_veto(req: TitleMatchModelRequest, result: TitleMatchModelResult) -> TitleMatchModelResult:
@@ -555,6 +686,232 @@ def _apply_shared_post_validation(req: TitleMatchModelRequest, result: TitleMatc
     """
     result = _apply_hard_rule_veto(req, result)
     return _apply_substitute_risk_guard(req, result)
+
+
+#: Provenance marker for the binary-path packaging guard (see
+#: :func:`evaluate_binary_contract_guard`).  The guard is deterministic and is
+#: not part of the model input, so it never changes the frozen prompt hash or
+#: the response contract; it only fails a model SAME closed when the customer
+#: requires a packaging quantity and the candidate title does not express it.
+BINARY_CONTRACT_GUARD_VERSION = "packaging-guard-v1"
+
+
+def _apply_binary_contract_guard(
+    req: TitleMatchModelRequest, result: TitleMatchModelResult
+) -> TitleMatchModelResult:
+    """Deterministic packaging veto for the ``attributes_binary_v1`` path.
+
+    The frozen binary instruction already lists 包装规格/销售单位 as mandatory
+    identity evidence, but the binary call historically had no legacy
+    post-validation hook, so a model SAME could ignore packaging entirely.
+    This applies exactly the frozen clause (never the legacy R1/substitute
+    guards): a SAME verdict is downgraded to NOT_SAME when the customer side
+    requires a packaging quantity and the candidate title does not express it.
+    Every non-SAME verdict stands unchanged and the guard never manufactures a
+    SAME.
+    """
+    if result.match_result != "SAME":
+        return result
+    veto_reason = evaluate_binary_contract_guard(
+        req.query_str, req.sku_name, req.customer_attributes
+    )
+    if veto_reason is None:
+        return result.model_copy(update={"binary_guard_version": BINARY_CONTRACT_GUARD_VERSION})
+    return result.model_copy(update={
+        "match_result": "NOT_SAME",
+        "reason": f"{result.reason};包装规格硬规则否决({veto_reason})",
+        "risk_points": [*result.risk_points, f"binary-contract guard: {veto_reason}"],
+        "binary_guard_version": BINARY_CONTRACT_GUARD_VERSION,
+    })
+
+
+class ModelConfigurationError(RuntimeError):
+    """The binary policy cannot build a request (technical, never NOT_SAME).
+
+    Raised instead of returning a ``MODEL_UNAVAILABLE`` business result: under
+    the new policy a missing model configuration is a technical failure that
+    must stay FAILED/retryable-or-terminal, never a successful third label.
+    """
+
+
+# ---------------------------------------------------------------------------
+# attributes_binary_v1: frozen short prompt + strict two-label protocol
+# ---------------------------------------------------------------------------
+#: Cache/provenance identity of the new policy's prompt and result contract.
+BINARY_PROMPT_VERSION = BINARY_PROMPT_HASH
+BINARY_SCHEMA_VERSION = "sha256:" + hashlib.sha256(
+    json.dumps(
+        {
+            "predicate": "same_product_binary_json",
+            "response_protocol": BINARY_RESPONSE_PROTOCOL_VERSION,
+            "instruction_sha256": BINARY_INSTRUCTION_SHA256,
+            "labels": sorted(BINARY_OUTPUT_LABELS),
+            "required_fields": list(BINARY_REQUIRED_FIELDS),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+).hexdigest()
+
+
+def build_binary_prompt(req: TitleMatchModelRequest) -> str:
+    """The frozen ``attributes_binary_v1`` prompt for one candidate.
+
+    Byte-for-byte the payload of the final 366-row live run: the frozen
+    instruction, a newline, then the compact JSON with the program-grouped
+    attributes.  Never appends the legacy long rules, examples or upstream
+    match fields.
+    """
+    return build_binary_prompt_text(req.query_str, req.sku_name, req.customer_attributes)
+
+
+def parse_binary_result(data: dict, raw_response: str = "") -> TitleMatchModelResult:
+    """Map the two allowed labels to ``SAME``/``NOT_SAME`` or fail closed.
+
+    Anything outside the frozen protocol - a missing field, a blank reason,
+    ``无法确认``, an unknown label - raises :class:`ModelResponseContractError`
+    so the caller treats it as a *technical* failure.  It is never coerced to
+    ``NOT_SAME`` and never becomes ``MANUAL_REVIEW``.
+
+    Provider-noise keys beyond the two contract fields are ignored (the
+    business contract is the label plus the reason); the model's own
+    confidence is not invented and stays at the documented unknown default.
+    """
+    if not isinstance(data, dict):
+        raise ModelResponseContractError("binary model response must be a JSON object")
+    for field in BINARY_REQUIRED_FIELDS:
+        if field not in data:
+            raise ModelResponseContractError(f"binary model response is missing {field!r}")
+    label = data["是否同款"]
+    reason = data["原因"]
+    if not isinstance(label, str):
+        raise ModelResponseContractError("binary model response label must be a string")
+    normalised = label.strip()
+    if normalised not in BINARY_OUTPUT_LABELS:
+        raise ModelResponseContractError(
+            "binary model response label must be exactly 是同款 or 不是同款"
+        )
+    if not isinstance(reason, str) or not reason.strip():
+        raise ModelResponseContractError("binary model response needs a nonempty 原因")
+    return TitleMatchModelResult(
+        match_result=BINARY_OUTPUT_LABELS[normalised],
+        confidence=0.0,
+        model_match="unknown",
+        reason=reason.strip(),
+        raw_response=raw_response,
+    )
+
+
+def _parse_binary_response(raw: str) -> TitleMatchModelResult:
+    data = _decode_model_json(raw)
+    if "choices" in data:
+        data = _decode_model_choices(data)
+    return parse_binary_result(data, raw)
+
+
+def _binary_model_payload(req: TitleMatchModelRequest, model_name: str) -> dict:
+    return {
+        "model": model_name,
+        "messages": [{"role": "user", "content": build_binary_prompt(req)}],
+        "temperature": 0,
+        "response_format": {"type": "json_object"},
+    }
+
+
+def _binary_timeout_seconds(timeout_seconds: float | None, remaining_seconds: float) -> float:
+    """min(configured 180s ceiling, caller value, remaining budget)."""
+    configured = MAX_REQUEST_TIMEOUT_SECONDS if timeout_seconds is None else float(timeout_seconds)
+    if not math.isfinite(configured) or configured <= 0:
+        configured = MAX_REQUEST_TIMEOUT_SECONDS
+    return max(0.0, min(configured, MAX_REQUEST_TIMEOUT_SECONDS, remaining_seconds))
+
+
+def _call_binary_title_match_model(
+    req: TitleMatchModelRequest,
+    timeout_seconds: float | None = None,
+    *,
+    max_attempts: int | None = None,
+    max_elapsed_seconds: float | None = None,
+) -> TitleMatchModelResult:
+    """One candidate per HTTP request under the frozen binary contract.
+
+    Deliberate differences from the calibrated legacy path: a missing model
+    configuration raises instead of returning a business label, and the
+    response is parsed by :func:`parse_binary_result` only - no
+    ``MANUAL_REVIEW`` downgrade, no ``is_same`` coercion, no hard-rule veto,
+    no substitute-risk guard.
+    """
+    model_env = _model_env()
+    if model_env is None:
+        raise ModelConfigurationError(
+            "TITLE_MATCH_MODEL_API_KEY 或 TITLE_MATCH_MODEL_BASE_URL 未配置"
+        )
+    _api_key, _base_url, model_name = model_env
+    payload = _binary_model_payload(req, model_name)
+    # Exactly one HTTP request per scheduled attempt unless a caller explicitly
+    # asks for more (audit fix 3).  The durable scheduler owns the total budget.
+    attempts = 1 if max_attempts is None else max(1, int(max_attempts))
+
+    def _call_and_parse(effective_timeout_seconds: float) -> TitleMatchModelResult:
+        deadline = time.monotonic() + effective_timeout_seconds
+        raw = _post_model_payload(payload, timeout_seconds=effective_timeout_seconds)
+        if time.monotonic() > deadline:
+            # A response that arrives after its granted deadline is a technical
+            # failure even if the transport returned it happily.
+            raise TimeoutError("binary model response arrived after its deadline")
+        request_sha = hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode("utf-8")).hexdigest()
+        parsed = _parse_binary_response(raw).model_copy(update={"request_sha256": request_sha})
+        return _apply_binary_contract_guard(req, parsed)
+
+    return _retry_model_call(
+        "binary title match model call",
+        lambda remaining_seconds: _call_and_parse(
+            _binary_timeout_seconds(timeout_seconds, remaining_seconds)
+        ),
+        max_attempts=attempts,
+        max_elapsed_seconds=max_elapsed_seconds,
+    )
+
+
+def _call_binary_title_match_model_batch(
+    requests: list[TitleMatchModelRequest],
+    timeout_seconds: float | None = None,
+    *,
+    max_attempts: int | None = None,
+    max_elapsed_seconds: float | None = None,
+) -> dict[int, TitleMatchModelResult]:
+    """Send one short request per candidate and keep the caller's indexes.
+
+    The formal batch size is 1, so the scheduler's bounded worker pool - not
+    this function - provides concurrency.  A shared elapsed deadline keeps the
+    documented ``min(180s, tick budget, remaining input budget)`` per call from
+    multiplying into ``N x 180s``.
+    """
+    if not requests:
+        return {}
+    started = time.monotonic()
+    elapsed_limit = (
+        _model_retry_elapsed_limit_seconds()
+        if max_elapsed_seconds is None
+        else float(max_elapsed_seconds)
+    )
+    if not math.isfinite(elapsed_limit) or elapsed_limit <= 0:
+        elapsed_limit = DEFAULT_MODEL_MAX_ELAPSED_SECONDS
+    elapsed_limit = min(elapsed_limit, MAX_REQUEST_TIMEOUT_SECONDS * DEFAULT_MODEL_MAX_ATTEMPTS)
+    attempts = 1 if max_attempts is None else max(1, int(max_attempts))
+    results: dict[int, TitleMatchModelResult] = {}
+    for index, req in enumerate(requests):
+        remaining = elapsed_limit - (time.monotonic() - started)
+        if remaining <= 0:
+            raise ModelCallRetryExhaustedError("binary logical batch", index, elapsed_limit, None)
+        results[index] = _call_binary_title_match_model(
+            req,
+            timeout_seconds=timeout_seconds,
+            max_attempts=attempts,
+            max_elapsed_seconds=remaining,
+        )
+    return results
 
 
 def _legacy_call_title_match_model(
@@ -676,6 +1033,13 @@ def call_title_match_model(
     max_elapsed_seconds: float | None = None,
 ) -> TitleMatchModelResult:
     """Production binary calibration; never fall back to legacy title vetoes."""
+    if req.uses_binary_policy:
+        return _call_binary_title_match_model(
+            req,
+            timeout_seconds,
+            max_attempts=max_attempts,
+            max_elapsed_seconds=max_elapsed_seconds,
+        )
     model_env = _model_env()
     if model_env is None:
         raise CalibrationConfigurationError("Title model credentials are not configured")
@@ -717,6 +1081,18 @@ def call_title_match_model_batch(
     max_elapsed_seconds: float | None = None,
 ) -> dict[int, TitleMatchModelResult]:
     """Keep caller indexes while sending one target per actual HTTP request."""
+    binary_indexes = [index for index, item in enumerate(requests) if item.uses_binary_policy]
+    if binary_indexes:
+        if len(binary_indexes) != len(requests):
+            raise ValueError(
+                "cannot mix attributes_binary_v1 and legacy requests in one batch"
+            )
+        return _call_binary_title_match_model_batch(
+            requests,
+            timeout_seconds,
+            max_attempts=max_attempts,
+            max_elapsed_seconds=max_elapsed_seconds,
+        )
     if not requests:
         return {}
     started = time.monotonic()

@@ -244,6 +244,16 @@ class _CloseoutBody(BaseModel):
 class _ForceCloseoutBody(_CloseoutBody):
     confirm: bool = False
     expected_missing_page_price_rows: int = Field(ge=0)
+    # WP6: the four frozen-count limits (default 0; never used to legalise a gap)
+    # and the operator missing-price exception authorisation.
+    max_missing_price_rows: int = Field(default=0, ge=0)
+    max_remote_incomplete: int = Field(default=0, ge=0)
+    max_unresolved_remote_tasks: int = Field(default=0, ge=0)
+    max_unaccounted_input_rows: int = Field(default=0, ge=0)
+    exception_path: str | None = None
+    exception_id: str | None = None
+    expected_exception_sha256: str | None = None
+    expected_exception_count: int | None = Field(default=None, ge=0)
 
 
 class _ReexportBody(BaseModel):
@@ -262,13 +272,24 @@ class _RefreshProgressBody(BaseModel):
     business_date: str | None = None
 
 
-def _guard_operator_action(request: Request, expected_action_type: str) -> None:
+class _ImportTokenBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # 不设 max_length：Pydantic 422 会把超长输入回显到 detail.input，
+    # token 属于敏感凭证；长度在端点内手动校验并以 400 返回。
+    token: str = ""
+
+
+def _guard_operator_action(
+    request: Request, expected_action_type: str, *,
+    extra_allowed_origins: frozenset[str] = frozenset(),
+) -> None:
     """Local-only, token-bearing guard; must be the first line of every POST.
 
     1. Host header 的 host 名必须属于本机(端口任意;TestClient 的
        testserver/testclient 供本机进程测试)。
     2. Origin 若存在必须同源(scheme http/https 且 host 同上);缺失 Origin
-       的非浏览器本机调用仍放行。
+       的非浏览器本机调用仍放行。少数本机专用入口可显式放行特定
+       chrome-extension:// Origin（如 CNNC token bridge 扩展）。
     3. X-Dashboard-Action-Token 必须等于进程启动时生成的 _ACTION_TOKEN。
     """
     host = urlsplit("//" + (request.headers.get("host") or "")).hostname
@@ -277,7 +298,7 @@ def _guard_operator_action(request: Request, expected_action_type: str) -> None:
             "error_code": "NON_LOCAL_HOST",
             "message": "驾驶舱操作仅允许本机(127.0.0.1/localhost)访问"})
     origin = request.headers.get("origin")
-    if origin:
+    if origin and origin not in extra_allowed_origins:
         parsed = urlsplit(origin)
         if parsed.scheme not in ("http", "https") or \
                 str(parsed.hostname or "").lower() not in _LOOPBACK_HOSTS:
@@ -415,17 +436,46 @@ def dashboard_action_force_closeout(
             "expected": body.expected_missing_page_price_rows,
             "actual": actual,
             "message": "未爬到价格的业务行数已变化,请刷新页面后重新确认"})
-    if actual > FORCE_CLOSEOUT_MISSING_PRICE_LIMIT:
+    if actual > 0 and not body.exception_path:
+        # WP6: any missing-price gap needs an explicit operator-authored
+        # exception; the old hard-coded 30-row cap is gone (it was an arbitrary
+        # business limit that silently accepted gaps).
         raise HTTPException(status_code=409, detail={
-            "error_code": "MISSING_PRICE_LIMIT_EXCEEDED",
+            "error_code": "EXCEPTION_REQUIRED",
             "actual": actual,
-            "limit": FORCE_CLOSEOUT_MISSING_PRICE_LIMIT,
-            "message": "未爬到价格的业务行超过强制收口上限"})
+            "message": "存在缺价行:必须提供业务批准的缺价例外清单(exception_path)后才能强制收口"})
+    if body.exception_path:
+        # The operator must have reviewed the exact exception manifest before
+        # this write action: the previewed SHA-256 (and row count) are locks, not
+        # optional metadata.  Without them the exception could be swapped after
+        # the operator confirmed it.  The CLI validates coverage/snapshot
+        # consistency of the same file; the API refuses to start it unlocked.
+        if not (body.expected_exception_sha256 or body.exception_id):
+            raise HTTPException(status_code=409, detail={
+                "error_code": "EXCEPTION_SHA_REQUIRED",
+                "actual": actual,
+                "message": "提供缺价例外清单时必须同时锁定预览的 SHA-256"})
+        if body.expected_exception_count is None:
+            raise HTTPException(status_code=409, detail={
+                "error_code": "EXCEPTION_COUNT_REQUIRED",
+                "actual": actual,
+                "message": "提供缺价例外清单时必须同时锁定预览的例外条数"})
     handle = _start_action_or_http_error(
         action_type="force-closeout",
         business_date=business_date,
-        max_incomplete=FORCE_CLOSEOUT_MISSING_PRICE_LIMIT,
         expected_missing_page_price_rows=actual,
+        integrity_options={
+            "max_incomplete": 10,
+            "max_remote_incomplete": body.max_remote_incomplete,
+            "max_unresolved_remote_tasks": body.max_unresolved_remote_tasks,
+            "max_unaccounted_input_rows": body.max_unaccounted_input_rows,
+            "max_missing_price_rows": body.max_missing_price_rows,
+            "exception_path": body.exception_path,
+            "expected_exception_sha256": (
+                body.expected_exception_sha256 or body.exception_id
+            ),
+            "expected_exception_count": body.expected_exception_count,
+        },
     )
     return _accepted_action_response(handle)
 
@@ -541,6 +591,11 @@ def dashboard_job_refresh_progress(
 # ======================================================================
 
 _CNNC_LOGIN_THROTTLE_SECONDS = 60.0
+# 本机 CNNC token bridge 扩展（tools/cnnc_token_bridge_extension）的稳定
+# unpacked ID；只对 import-token 入口放行这个 Origin，其他 POST 仍严格同源。
+_TOKEN_IMPORT_EXTENSION_ORIGINS = frozenset({
+    "chrome-extension://igjcjfglbjgdgcgnmcncajdnpnnjiikb",
+})
 # 进程内单例节流:60 秒内只允许启动一次登录浏览器(monotonic 时间戳)。
 _cnnc_login_launched_at: float | None = None
 # 手动 cURL 刷新的独立 60 秒节流计时(与 login 节流互不影响)。
@@ -573,6 +628,22 @@ def _load_curl_refresh_result() -> dict | None:
     return _load_result_artifact(_CURL_REFRESH_RESULT_PATH)
 
 
+def _load_auth_curl_guard() -> dict | None:
+    """Read the persisted daily-cURL-guard business status (explicit, typed).
+
+    The runtime writes ``<run_dir>/auth_curl_guard.json`` (status, needs_attention,
+    checked_at) before tick/finalize/closeout.  Read-only; absent/corrupt -> None.
+    """
+    try:
+        artifact = runtime_paths(_today()).run_dir / "auth_curl_guard.json"
+        if not artifact.is_file():
+            return None
+        loaded = json.loads(artifact.read_text(encoding="utf-8"))
+        return loaded if isinstance(loaded, dict) else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
 @router.get("/api/cnnc-auth/status")
 def dashboard_cnnc_auth_status() -> JSONResponse:
     """CNNC 认证只读状态;get_status 纯本地读(state/cURL 文件),无网络副作用。"""
@@ -590,6 +661,7 @@ def dashboard_cnnc_auth_status() -> JSONResponse:
     curl_refresh = _load_curl_refresh_result()
     if curl_refresh is not None:
         payload["last_curl_refresh"] = curl_refresh
+    payload["daily_curl_guard"] = _load_auth_curl_guard()
     return JSONResponse(payload, headers=_NO_STORE)
 
 
@@ -637,7 +709,7 @@ def dashboard_cnnc_auth_login(request: Request) -> JSONResponse:
     try:
         subprocess.Popen(
             [sys.executable, str(_ROOT_DIR / "scripts" / "cnnc_auth_refresh.py"),
-             "--login-and-recover"],
+             "--login-and-recover", "--persistent"],
             cwd=str(_ROOT_DIR), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             **popen_kwargs)
     except OSError as exc:  # FileNotFoundError 等:简讯返回,不暴露堆栈
@@ -647,7 +719,7 @@ def dashboard_cnnc_auth_login(request: Request) -> JSONResponse:
     _cnnc_login_launched_at = now
     return JSONResponse(
         {"started": True,
-         "note": "登录浏览器已启动；完成滑块/短信后系统将自动续签并恢复（无需其他操作）"},
+         "note": "登录窗口会保持打开；完成滑块/短信后自动捕获并恢复，之后可直接在该窗口使用门户"},
         status_code=202, headers=_NO_STORE)
 
 
@@ -697,6 +769,73 @@ def dashboard_cnnc_auth_refresh_curl(request: Request) -> JSONResponse:
         {"started": True,
          "note": "正在强制刷新认证并同步 cURL，完成后此处显示结果"},
         status_code=202, headers=_NO_STORE)
+
+
+@router.post("/api/cnnc-auth/import-token")
+def dashboard_cnnc_auth_import_token(
+    request: Request, body: _ImportTokenBody
+) -> JSONResponse:
+    """从用户当前已登录浏览器手动导入 token（不新登录、不弹新窗口）。
+
+    用户在中核门户页 F12 Console 复制 ``document.cookie`` 里的 ``token``，
+    粘贴到 Dashboard；本端点只读验证后发布认证并同步 cURL。token 绝不回显、
+    不写日志。
+    """
+    _guard_operator_action(
+        request, "cnnc-auth-import-token",
+        extra_allowed_origins=_TOKEN_IMPORT_EXTENSION_ORIGINS)
+    token = str(body.token or "").strip()
+    if not token:
+        raise HTTPException(status_code=400, detail={
+            "error_code": "CNNC_TOKEN_EMPTY",
+            "message": "请粘贴当前浏览器里的 token"})
+    if len(token) > 512:
+        raise HTTPException(status_code=400, detail={
+            "error_code": "CNNC_TOKEN_INVALID",
+            "message": "token 过长，请确认粘贴的是当前门户 token"})
+    from app.services.daily_audit_store import ProcessLock
+    if ProcessLock.inspect(_AUTH_MAINTENANCE_LOCK_PATH)["active"]:
+        return JSONResponse(
+            {"error": "CNNC 认证维护正在进行，请先完成当前操作",
+             "error_code": "AUTH_MAINTENANCE_BUSY",
+             "status_name": "AUTH_MAINTENANCE_BUSY"},
+            status_code=409, headers=_NO_STORE)
+    from scripts.cnnc_auth_core import (
+        CnncAuthError, CnncAuthProvider, CnncAuthStatus, is_access_token,
+    )
+    if not is_access_token(token):
+        raise HTTPException(status_code=400, detail={
+            "error_code": "CNNC_TOKEN_INVALID",
+            "message": "token 形态不合法，请确认复制的是当前门户的 token"})
+    provider = CnncAuthProvider()
+    try:
+        provider.publish_manual_token(token, source="browser-import")
+    except CnncAuthError as exc:
+        if exc.status == CnncAuthStatus.CURL_SYNC_FAILED:
+            # Token verified + state published; only cURL is stale.  This is a
+            # partial success, NOT a "token 只读验证失败", and it resumes the
+            # normal flow (the operator only needs to补齐 cURL).
+            return JSONResponse(
+                {"imported": True,
+                 "partial": True,
+                 "curl_sync_status": "CURL_SYNC_FAILED",
+                 "note": "Token 已导入并生效；cURL 未全部同步，请点击“刷新 cURL”补齐，无需重新登录"},
+                headers=_NO_STORE)
+        # 只报受控文案，绝不把 token 或底层细节回显到页面/日志。
+        raise HTTPException(status_code=400, detail={
+            "error_code": "CNNC_TOKEN_IMPORT_FAILED",
+            "message": "token 只读验证失败；请确认它仍有效且来自当前已登录门户"}) from exc
+    except Exception as exc:  # noqa: BLE001 — 读取/写入异常只降级本端点
+        raise HTTPException(status_code=503, detail={
+            "error_code": "CNNC_TOKEN_IMPORT_UNAVAILABLE",
+            "message": "认证导入暂时不可用，请稍后重试",
+            "type": type(exc).__name__}) from exc
+    return JSONResponse(
+        {"imported": True,
+         "partial": False,
+         "curl_sync_status": getattr(provider, "last_curl_sync_status", "") or "OK",
+         "note": "已导入当前浏览器登录态；cURL 已同步，无需新登录"},
+        headers=_NO_STORE)
 
 
 # ======================================================================

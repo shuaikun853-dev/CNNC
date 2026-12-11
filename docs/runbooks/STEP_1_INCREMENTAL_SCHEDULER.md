@@ -8,6 +8,10 @@
 
 ## 当前入口与状态
 
+完整快照拉取后，同款二元策略为模型保留最多 180 秒的执行时间，上限还受本轮可用时间的一半约束。详情证据已验证的行当轮可以进入模型，其余详情和模型工作从生产检查点继续。开场招商局回收最多使用 90 秒，且不超过本轮可用时间的一半。已回收的任务保持去重，剩余任务在模型之后按剩余预算处理。
+
+增量第一步的 SaaS 待审 queryAll 每页上限为 100,000 条。中核客户侧每页上限同为 100,000 条，并继续校验文档 ID 唯一性。独立预爬扫描沿用默认分页。两侧都须核对分页总数。任一页总数变化时继续作废该轮并从第一页重拉，不能将不完整数据写入快照。
+
 从仓库根目录运行。直接脚本与模块形式等价；Windows Task Scheduler 可采用前者：
 
 ```powershell
@@ -84,12 +88,20 @@ IgnoreNew 丢弃重叠 trigger）。不再保留 17:55 harvest-only 特例。18:
 
 closeout 在一个进程内持续推进，不为下一个 5 分钟唤醒等待：SaaS 稳定观察最快每 300 秒一次，
 招商局 full sweep 最快每 600 秒一次（单批最多 6 个，一轮覆盖全部 eligible remote jobs）。18:00 后只要
-最近 authoritative 观测的 `row_count` 与 `ordered_hash` 连续 600 秒一致且本次分页完整，即可 freeze
+最近 authoritative 观测的 `(row_count, ordered_hash, content_hash)` 连续 600 秒一致、双侧观测时间偏移在
+`max_cross_side_offset_seconds`（默认 120s）内且 `snapshot_observation_provable=true`，即可 freeze
 最新 snapshot（17:45 与 18:00 相同则 18:00 直接 freeze，无需等到 18:10；期间变化则窗口重新计时）。
+分页完整性现在同时校验 count 漂移、整页/非相邻重放（digest set）、跨页边界重叠和每页 payload digest；
+34 条 `duplicate_ordinal>0` 的合法重复原样保留，禁止唯一键去重。检测到漂移时 closeout 有界重试
+（同一签名最多 3 pass，retryable 总预算 8 pass），重试耗尽以 `FAILED`（exit 2）与
+`retry_exhausted=true` 明确报告；不得静默 `CLOSEOUT_DEADLINE` 成功。无法证明完整性
+（coherent truncation 等上游不提供 total/cursor 的形态）必须在 evidence 标 `unverifiable_total=true`
+并禁止 freeze/发布。
 `customer_count` 只作为独立观测指标，不参与 freeze equality gate。已 frozen 后不再 discover，
 只继续 Detail/Model/Submit/Priority/Harvest/backfill/readiness/materialize；blocker 清零后同一进程立即
 materialize final.xlsx。`state=FINALIZED` 后任何 Scheduler 或手工 tick/closeout/finalize 都在发出
-SaaS/招商局/remote submit 请求前直接 `ALREADY_FINALIZED` NOOP。
+SaaS/招商局/remote submit 请求前直接 `ALREADY_FINALIZED` NOOP，并从 durable metrics 复用原始
+completeness 状态（不得按实时 readiness 重算成 COMPLETE）。
 
 高频窗口只提高空闲后的响应速度，不改变并发语义：任务级 `IgnoreNew` 保证任意时刻至多一个生产
 writer。例如 17:30 的 tick 运行 9 分钟时，17:35 的 trigger 被自动丢弃，17:40 正常启动；18:00 的
@@ -105,12 +117,16 @@ Scheduler 默认仅周一至周五运行。周六、周日中核不产生业务�
 按 `runtime_root + business_date` 建立的非阻塞 OS file lock 是手工 CLI 与 Scheduler 共用的第一层
 生产互斥；它在 SQLite、priority、export、download、harvest、backfill、readiness/freeze 和正式物化前取得，
 并覆盖整个命令生命周期。`tick`、`closeout`、`finalize`、`drain-only`、`harvest-only` 竞争同一把锁；拿不到时立即输出
-`SKIPPED_ALREADY_RUNNING` 并以 0 正常退出，不等待也不进入 lifecycle。Windows Task Scheduler 的
+`SKIPPED_ALREADY_RUNNING` 并以 0 正常退出，不等待也不进入 lifecycle。**整轮跳过不再是无痕的**：
+runtime root 下持久化 `skip_state.json`（连续跳过次数、最近原因、最近 skipped_at、next_action），
+`status` 暴露 `scheduler_overlap` 与自上次成功以来的跳过次数；被跳过的工作由下一次调度唤醒继续，
+运维可据此判断是否需要人工补跑。Windows Task Scheduler 的
 `IgnoreNew` 是额外的 no-overlap 防护，内部 fenced DB lease 继续保留。预算接近末尾
 reserve 时不会领取新重工作，下一次调度唤醒继续 backlog（白天最多 15 分钟、17 点高峰与
-closeout 窗口最多 5 分钟）。Python wall-clock budget 无法强行中断卡在
-操作系统或第三方库里的单次调用，所以 Scheduler 在 32 分钟作硬兜底。若硬停止恰逢 POST，
-已落库的 immutable intent 会在下一 tick 进入精确对账，而不是重发。调度日志按业务日写入
+closeout 窗口最多 5 分钟）。每个 worker 有单任务 deadline、全局 tick deadline 和 join deadline；
+超时 worker 的结果被隔离为不可发布（abandoned tombstone），并持久化诊断，绝不静默发布。
+Python wall-clock budget 无法强行中断卡在操作系统或第三方库里的单次调用，所以 Scheduler 在 32 分钟作硬兜底。
+若硬停止恰逢 POST，已落库的 immutable intent 会在下一 tick 进入精确对账，而不是重发。调度日志按业务日写入
 `runtime\incremental_price_audit\scheduler_logs\YYYY-MM-DD.log`。
 
 注册脚本默认只打印计划，下面第一条命令不会修改系统。本阶段验证通过且获得启用确认后，才执行
@@ -131,20 +147,62 @@ powershell -NoProfile -File scripts\register_incremental_price_audit_tasks.ps1 `
 
 ### 模型吞吐调参(可选,2026-08-28 Review Round 2 收口;Round 3 拆分两世界键名)
 
-增量 STEP_1 有界并发模型批处理(tick 内 MODEL 阶段)支持两个可选调参键:
+增量 STEP_1 有界并发模型批处理(tick 内 MODEL 阶段)支持以下可选调参键:
 
 | 键 | 默认 | 生效位置与优先级 |
 |---|---|---|
-| `TITLE_MATCH_MODEL_MAX_CONCURRENCY` | 6 | 进程环境变量 > `data/model.env` > 默认;只作用于增量流水线 |
-| `TITLE_MATCH_MODEL_INCREMENTAL_BATCH_SIZE` | 10 | 进程环境变量 > `data/model.env` > 默认;增量专属键,work_01 不识别 |
+| `TITLE_MATCH_MODEL_MAX_CONCURRENCY` | 未设置时默认 256（代码硬上限；受 Provider 配额约束） | 进程环境变量 > `data/model.env` > 默认;只作用于增量流水线；配置值 >256/≤0/非整数启动即失败。注意：该值先写入 `TickConfig` 并出现在 `model_config_effective`，但生产 `attributes_binary_v1` 路径在 MODEL 阶段前由 `_config_for_policy` 改用批次策略的 `max_concurrency`（`config/same_product_match.json`，当前 256），本键不能单独把 binary tick 降并发（既有行为，见 `docs/architecture/MODEL_CONCURRENCY_BOUNDARY.md` 剩余风险） |
+| `TITLE_MATCH_MODEL_PROVIDER_MAX_CONCURRENCY` | 未设置（不限额） | 进程环境变量 > `data/model.env`（tick/closeout/`audit_saas_excel_file.py` 会读取并导出）；Provider 契约配额，只降不升；有效并发 = `min(配置值, Provider 配额, 256)`。首次显式值成为该 Provider scope 的权威 `provider_quota.json`；其他入口显式值不一致时 fail closed，未显式设置则采用共享值。变更须停入口、无在途槽位后走 `set_provider_quota()` |
+| `ZHAOSHANG_BATCH_HARVEST_READ_CONCURRENCY` | 3 | 进程环境变量 > 默认；只允许 1..3；非法值启动即失败；只作用于 batch-bridge harvest 的**只读**段（progress/probe/SQL 结果读取），创建/提交/priority 写保持串行 |
+| `TITLE_MATCH_MODEL_INCREMENTAL_BATCH_SIZE` | 未设置（无论取值，实际派发都强制单 target=1） | 进程环境变量 > `data/model.env` > 默认;仅校验正整数、不改变批大小;增量专属键,work_01 不识别 |
 
 要点:
 
-* 这两个键是 **optional runtime tuning**,不属于"API_KEY/BASE_URL/MODEL_NAME 三键必须齐"的 required 配置门;缺省完全合法。
+* 这些调参键是 **optional runtime tuning**,不属于"API_KEY/BASE_URL/MODEL_NAME 三键必须齐"的 required 配置门;缺省完全合法。
 * 无效值(非数字、0、负数)一律 **fail closed**:tick 构建 `TickConfig` 时直接抛 `RuntimeConfigurationError`,不会静默回退。
-* **批大小键名两世界隔离(Round 3)**:work_01 旧路径的批大小键是 `TITLE_MATCH_MODEL_BATCH_SIZE`(仅进程环境变量,默认 30),增量流水线**不读该键**——历史 `data/model.env` 里为 work_01 写入的旧值不会在增量代码升级后被静默激活(增量批大小不会从 10 意外变成 30)。增量只认 `TITLE_MATCH_MODEL_INCREMENTAL_BATCH_SIZE`。
-* work_01 旧批量路径不读 `data/model.env`,其并发变量为 `TITLE_MATCH_MODEL_CONCURRENCY` / `TITLE_MATCH_MODEL_BATCH_CONCURRENCY`(仅进程环境变量),与增量的 `MAX_CONCURRENCY` 是不同键,互不影响。
-* scheduler 生产可操作路径:修改 `data/model.env`(或注册任务的 runner 环境)后,下一轮 tick 自动以新值构建 `TickConfig`;无需重新注册任务。默认 6 经离线饱和基准验证(observed max_inflight=6,500 行 12s/批延迟设计投影 ≤120s),调大前先确认模型侧限流能力。
+* **模型并发硬上限 256（Issue #55）**:代码硬上限是 256（部署中的生产快照 `380ec48` 即 256）；旧文档中的 12 来自 `ca1f8f7` 整改提交自造，没有任何 Provider 配额/RPM 证据，已作废。`config/same_product_match.json` 的 `max_concurrency` 与
+  进程环境/`data/model.env` 的并发解析统一经过同一个 gate loader：显式配置超过 256、非整数或 ≤0 时**启动即失败**
+  （在创建 run_dir/BATCH_STATE 之前），不得静默降级或 clamp 后继续；可选 Provider 配额
+  `TITLE_MATCH_MODEL_PROVIDER_MAX_CONCURRENCY` 只降不升，有效并发 = `min(配置, Provider 配额, 256)`。
+  **二进制策略的两段解析**：生产 `attributes_binary_v1` 下，`run_incremental_tick` 在 MODEL 阶段前调用
+  `_config_for_policy`，把 `config.model_max_concurrency` 改为 `min(policy.max_concurrency（config 文件 256）,
+  256, model_worker_limit 或 256)`。因此 tick 模型阶段实际 bound 由策略契约决定；启动日志
+  `model_config_effective` 中的 `effective_concurrency` 是该覆盖前的初始值，二者要一起核对。
+  所有模型入口（tick、`recover-model`、文件/人工入口、任何导入 adapter 的 CLI）共用同一并发门禁、429 熔断、
+  幂等批次 claim 和审计 JSONL。每轮启动在 stderr 打印一行 `model_config_effective {...}`（stdout 仍只输出单个 JSON 结果），供审计实际生效值。
+  该门禁的**进程内** bound 之外还有**跨进程共享槽位**（`<coordination root>/_model_gate/<provider-scope>/`，既有
+  `ProcessLock`，槽位数由该 scope 的权威配额文档决定，默认 256）：tick 与人工一次性文件入口、`recover-model`
+  等不同进程并发时合计受同一共享上限约束，不同业务日期也共享同一池；进程崩溃/被终止时操作系统自动释放
+  槽位/控制锁；多槽位允许真实并行，不是把所有模型请求串行的单一文件锁。协调根优先级为
+  `CNNC_MODEL_GATE_ROOT` > `CNNC_MODEL_RUNTIME_ROOT` > run dir 部署根（business date 取父目录）；env 与
+  scoped root 冲突时 fail closed。Provider 配额只在**显式值**参与校验：首进程原子创建权威文档，后续显式值
+  必须一致，未显式设置则采用共享值；不一致 `ProviderQuotaMismatch`，不会自动扩大。
+  审计 JSONL 正常路径仍是 `<audit>.lock` 跨进程串行；**锁超时/不可用时不再写共享 JSONL**，改写入
+  `<audit>.spill/spill_<pid>_<token>_<ns>.jsonl`（可解析、含 `audit_spill`/`audit_spill_reason`），锁恢复后由
+  下一次成功追加或 `recover_spilled_audit(audit_path)` 合并。
+  详见 `docs/architecture/MODEL_CONCURRENCY_BOUNDARY.md`；数据库级互斥（同业务日 tick/closeout/recover-model）
+  仍由 `incremental_price_audit.lock` 保证，但**不覆盖**人工文件入口。
+* **部署调参观测（2026-12-10，非产品硬上限）**:生产运行时 `data/model.env` 观测到
+  `TITLE_MATCH_MODEL_MAX_CONCURRENCY=12`。这是**部署调参数据**，不是产品模型硬上限，也不是本文历史
+  capacity-lab 的 C=12 实验。在当前代码的 binary policy 路径下它只进入启动日志/TickConfig 初始值，
+  随后被批次策略 `max_concurrency`（config 文件 256）覆盖，所以该部署 tick 的模型阶段 bound 实际为
+  256（未设置 Provider 配额时），而不是 12；任何时刻的权威有效值必须同时核对启动 stderr 的
+  `model_config_effective {...}` 行与实际批次策略（`data/model.env` 被 gitignore，本仓库工作树不含该文件，
+  本轮未离线复核该观测）。
+* **招商局只读并发（Issue #55）**:batch-bridge harvest 仅对身份独立的只读 job（progress 查询 / materialization probe /
+  精确 SQL 结果读取）最多 3 路扇出；`SUBMIT_UNKNOWN` 对账、`crawlTaskManage/add`、Priority 数据库更新和其他远端写
+  保持原有串行与顺序。整次 sweep 共享单一绝对 deadline，未开始时返回 `{"deferred": true}` 并退还 claim。
+  durable tick counters `harvest_read_jobs/lanes/peak_inflight/deferred/errors/wall_ms` 可在 BATCH_STATE/日志核对；
+  可用 `ZHAOSHANG_BATCH_HARVEST_READ_CONCURRENCY=1` 即时回到旧单路行为（无需改代码）。
+* **HTTP 429 持久熔断**:收到 429 后立即停止新增派发，记录 Retry-After，按指数退避（上限 300s）写入
+  runtime root 下按 business_date+model 键控的持久熔断文件；已提交请求正常结算，不得重复消费；
+  熔断期满先单探针，成功后再渐进放量；下一 tick 不得以旧并发全速重来。
+* **预算硬预留**:所有模型路径（含 legacy/恢复路径）在派发前扣除 `pre_model_budget`，单请求授予超时不得吃掉全部剩余预算。
+* **迟到成功可恢复**:响应晚于授予 deadline 的结果不发布，记 `TERMINAL_FAILED` 前必须落为可重试
+  （`MODEL_LATE_RESPONSE`/`retryable=1`），下一次 punctual 重试可幂等转 SUCCESS，不得永久人工失败。
+* **批大小键名两世界隔离(Round 3)**:work_01 旧路径的批大小键是 `TITLE_MATCH_MODEL_BATCH_SIZE`(历史默认 30,当前 work_01 每次 HTTP 仍只判断一对标题),增量流水线**不读该键**——历史 `data/model.env` 里为 work_01 写入的旧值不会在增量代码升级后被静默激活。增量只认 `TITLE_MATCH_MODEL_INCREMENTAL_BATCH_SIZE`,且实际派发固定单 target(见上表)。
+* work_01 一次性文件入口不读 `data/model.env`,其线程上限由 `TITLE_MATCH_MODEL_CONCURRENCY` 控制(`TITLE_MODEL_CONCURRENCY_MAX=4`,env 只能下调 1..4,默认 4;旧批量键 `TITLE_MATCH_MODEL_BATCH_CONCURRENCY` 只属于当前不被单 target 路径使用的旧批量分支),与增量 resolver 的 `MAX_CONCURRENCY` 是不同键、互不影响;每个 HTTP 调用仍经过进程级 `ModelExecutionGate`(见 `STEP_1_PRICE_AUDIT.md` 审计入口)。
+* scheduler 生产可操作路径:修改 `data/model.env`(或注册任务的 runner 环境)后,下一轮 tick 自动以新值构建 `TickConfig` 初始并发;无需重新注册任务。但在生产 `attributes_binary_v1` 路径下,模型阶段并发会再被批次策略 `config/same_product_match.json` 的 `max_concurrency`（当前 256）覆盖——要真正降低 binary tick 并发,必须改批次策略契约（受审查的 tracked config）或设置 `TITLE_MATCH_MODEL_PROVIDER_MAX_CONCURRENCY` 全局配额;仅改 `TITLE_MATCH_MODEL_MAX_CONCURRENCY` 不会降低 binary 运行。任何调参都必须与代码硬上限一致并在启动日志与批次策略处核对；优先修正确性/恢复性，不得只靠提高并发宣称扩容（10,000 条容量结论见 `docs/runbooks/CAPACITY_10K.md`）。
 
 ### Deployment gate:注册脚本修改后必须重新 Apply（2026-08-28 Review Round 1）
 
@@ -229,6 +287,30 @@ mandatory crawl 的 remote job 通常必须全部为 `COMPLETED`；唯一例外�
 `NO_RESULT`。该状态保留原错误和导出证据，正式表显示“无采集结果”且价格留空，绝不能写成 0；
 没有建立 crawl work 的 frozen 记录仍是 finalize blocker，不能借此批量放行。
 
+## COMPLETE 完整性状态机（普通 finalize 与 force-finalize 共用）
+
+业务例外清单的生成/校验/普通收口环境变量/强制收口命令与回滚细节见
+[MISSING_PRICE_EXCEPTION.md](MISSING_PRICE_EXCEPTION.md)。
+
+两个最终路径必须共用 `app/services/completion_integrity.py::assess_completeness`，禁止一边改门禁另一边绕过：
+
+| 计数（冻结快照） | 默认阈值 | 说明 |
+|---|---:|---|
+| `remote_incomplete` | 0 | 与冻结行相关、仍 INFLIGHT（SUBMITTED/RUNNING/EXPORTED）的远端任务 |
+| `unresolved_remote_tasks` | 0 | intent/SUBMIT_UNKNOWN/priority_pending/manual/invalid 的未决任务 |
+| `unaccounted_input_rows` | 0 | 源行→快照→发布对不上的行（含 `input_scope_proven=false`） |
+| `missing_price_rows` | 0 | 投影后应爬行无有效页面价（含追加失败链接行） |
+
+- `COMPLETE` 硬条件：四计数全 0。阈值不是“把 COMPLETE 放宽”的工具。
+- `COMPLETE_WITH_EXCEPTIONS`：**仅缺价**且逐条例外完整覆盖（`record_id`、`reason`、`approved_by`、`approved_at`、`frozen_snapshot_id`、清单 SHA-256）；代码不得自动批准；remote/unaccounted 永不可例外。
+- `BLOCKED`：无合法例外的缺价、远端未完成/未决、输入未入账、证据冲突、`FORCE_FINALIZE_RECOVERY_EVIDENCE_DRIFT`。
+- `WAITING_USER` / `ACTIVE`：沿用既有 MANUAL/可重试语义；`COMPLETE_LEGACY_UNVERIFIED`：部署前已 FINALIZED、metrics 无 completeness 的历史批次，仅显示“已出表但完整性未验证”，**不得计入 COMPLETE**。
+- `ALREADY_FINALIZED` 与 `recovering_published` 只复用 durable 原始判定：前者不得重算成 COMPLETE；后者发布前校验本次计数与 intent 一致，不一致即 BLOCKED。
+- 持久化：metrics `completeness`（绑定 `frozen_snapshot_id`/`counts_snapshot_id`）、manifest schema v2 additive、BATCH_STATE 托管块 `integrity:`/`exception:`、daily_status/dashboard 分色；`FINALIZED` 后 completeness 不可变，旧 manifest v1 仍可读/复用。
+- `CNNC_COMPLETE_INTEGRITY_MODE=enforce`（默认）；紧急回退可设 `observe`，但必须大声告警并在报告中标注，不得把 observe 结果当作已完成修复。
+- force-finalize CLI/API 的 `--max-*` 默认全 0；缺价 >0 且无 `--missing-price-exception` 时 API 返回 409 `EXCEPTION_REQUIRED`，不允许旧 `--max-incomplete/--accept-unresolved-crawl` 放宽远端检查。
+- Dashboard：COMPLETE 绿、CWX amber、BLOCKED 红、legacy 灰+attention；禁止 finalized 一律绿色。历史 2026-12-04/07/08/09 批次不改 DB/workbook，只按 metrics 重算显示为 legacy/CWX 语义。
+
 ## 20 点以后的人工 closeout
 
 20:35 Safety Closeout 是当天最后一次自动 closeout。之后仍未 `FINALIZED` 时不再有任何自动 SaaS/招商局请求，
@@ -299,6 +381,8 @@ python scripts\incremental_price_audit.py recover-model `
   --stage-work-id 42 `
   --stage-work-id 43
 ```
+
+`attributes_binary_v1` 下，成功的 Detail 证据表明客户侧权威快照本轮缺席，且该行尚未建立 MODEL 工作时，按“模型跳过”处理。调度待办和最终收口不计这类缺失阶段，最终表保留原行，标记“客户侧无此单据，本轮无需处理”。普通 Detail 异常、缺属性和已存在的 MODEL 工作照常按原规则处理。
 
 人工检查这些结果后，只有已明确授权它们在未来正常 tick 中进入 crawl/remote submit，才可使用
 `release-model-recovery`。确认参数是必填安全栓；release 本身不调模型、不建任务、不 harvest，但已注册的
@@ -440,8 +524,17 @@ task name 使用业务日和 immutable 请求集生成同日稳定、跨日不�
   和 `PRIORITY_PENDING -> SUBMITTED` 都在一个 SQLite transaction 内同时推进 `remote_jobs` 与 linked
   `crawl_work`；identity 必须由 durable payload 与 JSON remote identity 联合验证 exact contract、
   logical key、payload hash、batch、mall 和无重复 executeNumber 集，任一漂移 fail closed。
-- 增量 Tick 的模型批次基线是 10、并发为 1，与第一步生产稳定口径一致；不要把
-  `.env.example` 中的 30 当作本项目生产基线。adapter 的默认上限是 3 attempts / 300 秒，
+- 增量 Tick 的模型请求基线是**每个工作项/每次 HTTP 只判断一对标题**（`_runtime_model_batch_size()` 恒返回 1，
+  `TickConfig.model_batch_size = effective_model_config["batch_size"]` = 1）；模型并发先由启动时 resolver
+  解析为 `TickConfig.model_max_concurrency = effective_model_config["effective_concurrency"]`，即
+  `min(TITLE_MATCH_MODEL_MAX_CONCURRENCY（进程环境 > data/model.env > 默认 256）, Provider 配额, 256)`；
+  Provider 配额同样可来自进程环境或 `data/model.env`，并成为该 Provider scope 的权威共享文档；
+  随后 `run_incremental_tick` 在 MODEL 阶段前调用 `_config_for_policy`，二进制策略（生产
+  `attributes_binary_v1`）把它改写为 `min(policy.max_concurrency（config/same_product_match.json 当前 256）,
+  256, model_worker_limit 或 256)`。所以**实际模型阶段 bound 看批次策略 + Provider 配额 + 256**；
+  `model_config_effective` 只是覆盖前的初始值，两者要一起核对。`effective_concurrency=1 / effective_batch_size=10`
+  只出现在 `drain-only` / `harvest-only` lifecycle-only 分支（只收既有远端任务、从不调用模型），不是生产
+  tick 的模型基线，更不是产品硬上限。adapter 的默认上限是 3 attempts / 300 秒，
   但 tick 传入单次 callback 的 external cap 默认 60 秒，故每个批次实际最多 3 次 HTTP，
   总 wall time 不超过 `min(60 秒, stage 剩余, tick 剩余)`。adapter 内部重试耗尽后，只有
   `TimeoutError`、429、5xx、connection reset/timeout 等 transport/infrastructure failure 会进入
@@ -496,11 +589,12 @@ python -m pytest tests\test_incremental_audit_runtime.py tests\test_incremental_
   任何异常只计数,绝不改变 tick 结果、trace、审批或收口。
 - 中核认证收割超时在认证 provider 记录失败时就写入
   `runtime\incremental_price_audit\customer_prewarm_auth_pause.json` 持久暂停标记；认证状态缺失或损坏时
-  扫描器也持久暂停。普通 401/`rspCode=3333` 只停止本轮预爬网络查询，不持久锁死正常的外部续期。
+  扫描器也持久暂停。**普通 401/`rspCode=3333` 同样武装持久暂停闩锁**（含 `.armed` 墓碑），不再只是
+  “停止本轮网络查询”；暂停按事件时间/凭证版本/业务日 fenced，旧事件或同瞬刻 `Z`/`+00:00` 不得重新暂停。
   预爬自身始终不自动刷新认证、不从旧 cURL 初始化认证状态，也不打开浏览器；本地 intake 和缓存刷新继续。
-  认证状态的 `last_status` 后续变化不能自动解除暂停。仅 Dashboard 人工重新登录并完成认证恢复，
-  或人工 cURL 刷新且核验成功后，清除暂停标记；下一次自然扫描恢复网络查询。失败或定时预检不清除。
-  不修改中核认证状态文件，也不清理已有浏览器 Profile。
+  认证状态的 `last_status` 后续变化不能自动解除暂停；删除 pause JSON 也不会静默解除（墓碑 fail-closed）。
+  仅 Dashboard 人工重新登录并完成认证恢复，或人工 cURL 刷新且核验成功后，清除暂停标记；下一次自然扫描恢复网络查询。
+  失败或定时预检不清除。不修改中核认证状态文件，也不清理已有浏览器 Profile。
 - dry-run 一行用法:`python scripts\customer_prewarm_scan.py --dry-run`(prewarm 状态与缓存写入全部落在
   `--sandbox-root`,默认 `<runtime_root>\prewarm_dry_run`)。dry-run 会先把生产共享缓存以只读快照
   (SQLite `mode=ro` + backup API,零写入生产)复制进 sandbox,当日 daily internet 成功行真实写入 sandbox

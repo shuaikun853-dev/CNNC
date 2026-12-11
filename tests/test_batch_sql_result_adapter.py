@@ -550,6 +550,10 @@ def test_positive_price_and_title_convert_to_valid_normal_crawl_result():
         "page_title": "Exact title",
         "comment_count": 8,
         "page_price_source": "batch_sql:jd",
+        # WP5 A-01: price-audit provenance is persisted for every purpose.
+        "page_sku_id": "sku-1",
+        "page_goods_no": "sku-1",
+        "returned_url": "https://example.test/product/1",
     }
     assert valid_page_price_result(crawl_result)
 
@@ -569,6 +573,10 @@ def test_zero_price_normalizes_every_title_to_delisted(title):
         "page_title": "已下架",
         "comment_count": 8,
         "page_price_source": "batch_sql:nbdeli",
+        # WP5 A-01: price-audit provenance is persisted for every purpose.
+        "page_sku_id": "sku-1",
+        "page_goods_no": "sku-1",
+        "returned_url": "https://example.test/product/1",
     }
     assert valid_page_price_result(crawl_result)
 
@@ -939,3 +947,45 @@ def test_query_failure_preserves_identity_and_can_be_retried_next_tick():
     assert captured.value.execute_numbers == (target.execute_number,)
     assert adapter.fetch_batch_results("jd", [target])[0].status == BatchResultStatus.FOUND
     assert len(factory.connections) == 2
+
+
+# ---------------------------------------------------------------------------
+# WP5: price-audit provenance is never dropped (recon R4 A-01/A-02)
+# ---------------------------------------------------------------------------
+
+
+def test_price_audit_results_preserve_sku_goods_no_and_returned_url():
+    """A price-audit crawl result must keep the mall-row provenance so an
+    anomalous page price can be re-audited against the row that produced it."""
+    result = BatchSqlResultAdapter(
+        _Factory(lambda _sql, _params: [_row()])
+    ).fetch_batch_results("jd", [_target(purpose="price-audit")])[0]
+
+    crawl_result = batch_sql_result_to_crawl_result(
+        "jd", result, purpose="price-audit"
+    )
+
+    assert crawl_result["page_sku_id"] == "sku-1"
+    assert crawl_result["page_goods_no"] == "sku-1"
+    assert crawl_result["returned_url"] == "https://example.test/product/1"
+
+
+def test_price_audit_provenance_is_additive_for_existing_keys():
+    result = BatchSqlResultAdapter(
+        _Factory(lambda _sql, _params: [_row()])
+    ).fetch_batch_results("jd", [_target(purpose="price-audit")])[0]
+
+    crawl_result = batch_sql_result_to_crawl_result(
+        "jd", result, purpose="price-audit"
+    )
+
+    for key in (
+        "page_price_status",
+        "page_price_value",
+        "page_title",
+        "comment_count",
+        "page_price_source",
+    ):
+        assert key in crawl_result
+    assert crawl_result["page_price_source"] == "batch_sql:jd"
+    assert valid_page_price_result(crawl_result) is True

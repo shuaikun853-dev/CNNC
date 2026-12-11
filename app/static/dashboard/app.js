@@ -1273,6 +1273,8 @@
     if (cnncLoginBtn) cnncLoginBtn.addEventListener("click", cnncAuthLogin);
     const cnncRefreshCurlBtn = $("#cnnc-auth-refresh-curl");
     if (cnncRefreshCurlBtn) cnncRefreshCurlBtn.addEventListener("click", cnncRefreshCurl);
+    const cnncImportBtn = $("#cnnc-auth-import");
+    if (cnncImportBtn) cnncImportBtn.addEventListener("click", cnncImportToken);
   }
   function renderTech(status) {
     $("#tech pre").textContent = JSON.stringify(status, null, 2);
@@ -1594,11 +1596,14 @@
   const CNNC_STATUS_LABELS = {
     CNNC_AUTH_OK: "正常",
     CNNC_AUTH_REFRESHED: "正常（已自动续签）",
-    SSO_LOGIN_REQUIRED: "⚠ 中核 SSO 已失效，需要重新登录",
+    SSO_LOGIN_REQUIRED: "⚠ 中核登录态已失效，需要重新登录",
     CNNC_AUTH_REFRESH_IN_PROGRESS: "正在续签",
     AUTH_REFRESH_DEADLINE_EXCEEDED: "续签超时（业务预算内未完成）",
     CNNC_WAF_CONTEXT_STALE: "WAF 安全层拦截（非登录失效）",
     LOGIN_RECOVERY_FAILED: "恢复失败（查看错误信息）",
+    OC_NOT_CAPTURED: "⚠ 登录态失效（旧刷新失败），需要重新登录",
+    AT_VERIFY_FAILED: "⚠ 登录态验证失败，需要重新登录",
+    AUTH_RETRY_FAILED: "⚠ 认证请求失败，请重试或重新登录",
   };
   function cnncStatusText(p) {
     return CNNC_STATUS_LABELS[p.status] || ("异常：" + p.status);
@@ -1792,6 +1797,44 @@
       setBtnLoading(btn, false, null, "刷新 cURL");
     }
   }
+
+  // 从用户当前已登录浏览器导入 token（不新登录、不弹新窗口）。
+  // 只把用户粘贴的值原样 POST 给本机受控端点；不写 console、不回显。
+  async function cnncImportToken() {
+    const btn = $("#cnnc-auth-import");
+    const input = $("#cnnc-auth-token-input");
+    const notice = $("#cnnc-auth-notice");
+    if (!btn || btn.disabled) return;
+    const token = String((input && input.value) || "").trim();
+    if (!token) {
+      if (notice) notice.textContent = "请先粘贴当前浏览器里的 token。";
+      return;
+    }
+    const client = getActionClient();
+    if (!client) {
+      if (notice) notice.textContent = "操作台不可用，无法导入登录态。";
+      return;
+    }
+    setBtnLoading(btn, true, "正在验证…");
+    if (notice) notice.textContent = "";
+    try {
+      const res = await client.refresh(
+        "/dashboard/api/cnnc-auth/import-token", { token });
+      if (res.error) {
+        if (notice) notice.textContent =
+          "token 导入失败；请确认它来自当前已登录门户且仍有效。";
+        return;
+      }
+      if (input) input.value = "";
+      if (notice) notice.textContent = (res && res.note) || "当前浏览器登录态已导入。";
+      cnncAuthFetcher.run();
+    } catch (e) {
+      if (notice) notice.textContent = "token 导入请求失败，请稍后重试。";
+    } finally {
+      setBtnLoading(btn, false, null, "导入当前登录态");
+    }
+  }
+
 
   // ---- 生产运行版本(Production Deployment Identity;只读 60s 轮询,与主看板解耦) ----
   const PI_POLL_INTERVAL_MS = 60000;

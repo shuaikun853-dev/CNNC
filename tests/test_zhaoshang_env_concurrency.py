@@ -10,6 +10,7 @@ never re-reads the environment) so their HTTP calls stay concurrent.
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time
@@ -281,9 +282,24 @@ def test_progress_http_runs_outside_the_lock():
             max_concurrency=2,
             background_refresh=False,
         )
+        # 9d7931e 起 durable 任务必须携带 payload_json requests 证据才能通过
+        # classify_durable_job_backend；旧夹具缺该字段会让校验先行失败、HTTP
+        # 根本不发出。本用例要测的是 HTTP 是否在锁外并发执行，故补齐最小合法
+        # legacy payload（与 tests/test_zhaoshang_progress_probe.py 的夹具一致）。
+        legacy_payload = json.dumps({"requests": [{"backend_version": "legacy-v1"}]})
         jobs = [
-            {"id": "j1", "task_name": "t-one", "remote_identity": "mall|1269501|RW-1"},
-            {"id": "j2", "task_name": "t-two", "remote_identity": "mall|1269502|RW-2"},
+            {
+                "id": "j1",
+                "task_name": "t-one",
+                "remote_identity": "mall|1269501|RW-1",
+                "payload_json": legacy_payload,
+            },
+            {
+                "id": "j2",
+                "task_name": "t-two",
+                "remote_identity": "mall|1269502|RW-2",
+                "payload_json": legacy_payload,
+            },
         ]
         results: dict[str, dict] = {}
 

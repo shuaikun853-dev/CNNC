@@ -56,7 +56,7 @@ def _seed_successful_crawl_with_running_remote_job(tmp_path: Path):
         [row],
         observed_at=f"{BUSINESS_DATE}T10:01:00+00:00",
         headers=[name for name in row if not name.startswith("__")],
-        evidence={"observed_count": 1},
+        evidence={"observed_count": 1, "saas_count": 1},
     )["snapshot"]
     store.freeze_snapshot(lease, int(snapshot["id"]))
     item = store.ordered_snapshot_items(int(snapshot["id"]))[0]

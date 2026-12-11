@@ -1022,3 +1022,72 @@ def test_cnnc_auth_status_bad_json_curl_refresh_artifact_ignored(
     r = client.get("/dashboard/api/cnnc-auth/status")
     assert r.status_code == 200
     assert "last_curl_refresh" not in r.json()
+
+def test_cnnc_auth_import_token_publishes_without_echo(client, monkeypatch):
+    """从当前浏览器手动导入 token：受控端点发布、响应/日志不回显 token。"""
+    from app import dashboard_api
+    import scripts.cnnc_auth_core as core
+
+    calls = []
+
+    def fake_publish(self, token, *, source="manual-portal"):
+        calls.append((token, source))
+        return token
+
+    monkeypatch.setattr(core.CnncAuthProvider, "publish_manual_token", fake_publish)
+    token = "AT-{WEB}:TEST-0123456789ABCDEF0123456789ABCDEF"
+    r = client.post(
+        "/dashboard/api/cnnc-auth/import-token",
+        headers={"X-Dashboard-Action-Token": dashboard_api._ACTION_TOKEN},
+        json={"token": token},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["imported"] is True
+    assert calls == [(token, "browser-import")]
+    assert token not in r.text
+
+
+def test_cnnc_auth_import_token_rejects_bad_shape(client, monkeypatch):
+    from app import dashboard_api
+
+    r = client.post(
+        "/dashboard/api/cnnc-auth/import-token",
+        headers={"X-Dashboard-Action-Token": dashboard_api._ACTION_TOKEN},
+        json={"token": "not-a-token"},
+    )
+    assert r.status_code == 400
+    assert r.json()["detail"]["error_code"] == "CNNC_TOKEN_INVALID"
+
+def test_cnnc_auth_import_token_accepts_known_extension_origin(client, monkeypatch):
+    from app import dashboard_api
+    import scripts.cnnc_auth_core as core
+
+    monkeypatch.setattr(
+        core.CnncAuthProvider, "publish_manual_token",
+        lambda self, token, *, source="manual-portal": token)
+    token = "AT-{WEB}:TEST-0123456789ABCDEF0123456789ABCDEF"
+    r = client.post(
+        "/dashboard/api/cnnc-auth/import-token",
+        headers={
+            "X-Dashboard-Action-Token": dashboard_api._ACTION_TOKEN,
+            "Origin": "chrome-extension://igjcjfglbjgdgcgnmcncajdnpnnjiikb",
+        },
+        json={"token": token},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["imported"] is True
+
+
+def test_extension_origin_rejected_for_other_operator_actions(client):
+    from app import dashboard_api
+
+    r = client.post(
+        "/dashboard/api/cnnc-auth/refresh-curl",
+        headers={
+            "X-Dashboard-Action-Token": dashboard_api._ACTION_TOKEN,
+            "Origin": "chrome-extension://igjcjfglbjgdgcgnmcncajdnpnnjiikb",
+        },
+        json={},
+    )
+    assert r.status_code == 403
+    assert r.json()["detail"]["error_code"] == "FOREIGN_ORIGIN"

@@ -108,6 +108,10 @@ STORAGE_STATE = DATA_DIR / "cnnc_auth_storage_state.json"
 # 长期累积占用系统 TEMP 所在磁盘；2026-09-15 事故排查发现系统 TEMP 下存在
 # Chrome Profile 残留并伴随 C 盘空间不足。根目录不可用时必须停止，禁止回退 TEMP。
 BROWSER_TMP_ROOT = ROOT / "runtime" / "browser_tmp"
+# 门户专用持久 Profile：用户可在该窗口持续使用门户，脚本只抓取同一个
+# token，不做新登录、不自动关闭。放在 E 盘 runtime（git 忽略），绝不落 C 盘。
+PERSISTENT_PROFILE_DIR = ROOT / "runtime" / "cnnc_portal_browser"
+PERSISTENT_PORT_META = "cdp_port.json"
 # login 可能等待人工操作，保留 6 小时陈旧窗口；harvest 无人工交互且有界，
 # 单独使用 10 分钟窗口。两者都明显长于各自正常运行时间，避免误删活动 Profile。
 STALE_BROWSER_TMP_MAX_AGE_SECONDS = 6 * 3600
@@ -279,6 +283,8 @@ def _launch_chrome_cdp(url=None, headless=False, *, user_data_dir):
         "--user-data-dir=%s" % user_data_dir,
         "--no-first-run",
         "--no-default-browser-check",
+        # 中核请求必须直连；Veee 等系统代理会让新门户返回 ERR_EMPTY_RESPONSE。
+        "--no-proxy-server",
     ]
     if headless:
         chrome_args.append("--headless=new")
@@ -319,6 +325,10 @@ def _launch_chrome_cdp(url=None, headless=False, *, user_data_dir):
             except Exception:
                 pass
             raise
+        try:
+            proc._cnnc_cdp_port = port
+        except Exception:
+            pass
         return proc, browser, pw
     except BaseException:
         _kill_chrome(proc)
@@ -490,89 +500,215 @@ def _remove_browser_profile(path, *, orphan=False):
         return False
 
 
+def _port_meta_path(profile) -> Path:
+    return Path(profile) / PERSISTENT_PORT_META
+
+
+def _cdp_alive(port: int) -> bool:
+    try:
+        with urllib.request.urlopen(
+                "http://127.0.0.1:%d/json/version" % port, timeout=1) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def _read_port_meta(profile) -> int | None:
+    try:
+        payload = json.loads(_port_meta_path(profile).read_text(encoding="utf-8"))
+        port = int(payload.get("port") or 0)
+        return port if 1 <= port <= 65535 else None
+    except Exception:
+        return None
+
+
+def _write_port_meta(profile, port: int | None) -> None:
+    if not port:
+        return
+    try:
+        path = _port_meta_path(profile)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".%s.tmp" % uuid.uuid4().hex)
+        tmp.write_text(json.dumps({"port": int(port)}, ensure_ascii=False),
+                       encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _attach_persistent_browser(profile):
+    """若持久 Profile 的 Chrome 仍在 CDP 端口上，返回 (browser, pw, port)。
+
+    返回 None 表示没有可复用的浏览器，需要调用方启动新 Chrome。
+    """
+    port = _read_port_meta(profile)
+    if not port or not _cdp_alive(port):
+        return None
+    from playwright.sync_api import sync_playwright
+
+    pw = sync_playwright().start()
+    try:
+        browser = pw.chromium.connect_over_cdp("http://127.0.0.1:%d" % port)
+        return browser, pw, port
+    except Exception:
+        try:
+            pw.stop()
+        except Exception:
+            pass
+        return None
+
+
+def _pick_portal_page(browser):
+    """只返回已存在的 one.cnncecp.com 页面；不劫持用户的其它 tab。"""
+    for context in browser.contexts:
+        for page in (getattr(context, "pages", []) or []):
+            try:
+                if "one.cnncecp.com" in (page.url or ""):
+                    return page
+            except Exception:
+                continue
+    return None
+
+
+def _find_new_portal_token(ctx):
+    """新门户登录成功信号：cookie/localStorage 中的 ``AT-`` token。
+
+    只返回 (token, source)，不打印值。旧 SSO 的 TGC 不再作为判定依据。
+    """
+    try:
+        for cookie in ctx.cookies():
+            name = str(cookie.get("name") or "")
+            domain = str(cookie.get("domain") or "")
+            value = str(cookie.get("value") or "")
+            if (name == "token" and "cnncecp" in domain and value
+                    and not value.startswith("TEMP-")):
+                return value, "cookie:%s%s" % (domain, cookie.get("path") or "/")
+    except Exception:
+        return None, ""
+    for page in list(getattr(ctx, "pages", []) or []):
+        try:
+            entries = page.evaluate(
+                "() => Object.entries(localStorage).map(([k,v]) => [k, String(v)])")
+        except Exception:
+            continue
+        for key, value in entries or []:
+            if (str(value).startswith("AT-") and 20 <= len(str(value)) <= 200
+                    and not re.search(r"[\s'\";]", str(value))):
+                return str(value), "localStorage:%s" % key
+    return None, ""
+
+
 def cmd_login(args):
-    """人工一次性登录：纯净 Chrome 以一次性临时 Profile（空 cookie）打开
-    真窗口完成登录，检测到本次登录新签发的 SSO 根凭证 TGC 后只导出 SSO
-    会话白名单 cookie 到 storage_state。"""
+    """打开/接管门户 Chrome，捕获 ``AT-`` token 并以 stdout 单行交接。
+
+    默认一次性临时 Profile；``--persistent`` 使用门户专用持久 Profile：
+    - 已有 CDP 窗口则直接接管，不新登录；
+    - 没有则启动一个普通 Chrome 窗口；
+    - 捕获 token 后**不关闭**该窗口，用户可继续使用门户。
+    """
+    persistent = bool(getattr(args, "persistent", False))
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    print("正在启动纯净 Chrome…请在窗口中完成 CNNC 登录（账号+滑块+短信）",
-          flush=True)
-    # 一次性临时 Profile（仓库 runtime/browser_tmp，用后即删），空 cookie 启动：
-    # 持久 Profile 里物理残留的陈旧 TGC 会被"崩溃恢复"还原（_close_cdp 硬杀
-    # Chrome 从不优雅关闭），启动 ~2 秒即误判"登录成功"秒关窗，用户永远没
-    # 机会输密码（2026-09-03 实锤 bug）。改空 Profile 后，TGC 出现只可能来自
-    # 本次真人登录新签发，窗口保持打开直到用户真正完成登录。落仓库
-    # runtime/browser_tmp 而非系统 %TEMP%（生产 checkout 在 E 盘）：异常终止
-    # 导致的泄漏残留由陈旧清扫自愈，不再长期堆积在系统 TEMP
-    # （2026-09-15 C 盘空间不足事故）。
-    login_dir = _make_browser_profile_dir("cnnc_login_")
+    if persistent:
+        login_dir = _e_path(PERSISTENT_PROFILE_DIR)
+        login_dir.mkdir(parents=True, exist_ok=True)
+        print("正在连接/启动门户专用 Chrome（窗口会保持打开）…", flush=True)
+    else:
+        print("正在启动纯净 Chrome…请在窗口中完成 CNNC 登录（账号+滑块+短信）",
+              flush=True)
+        login_dir = _make_browser_profile_dir("cnnc_login_")
     proc = browser = pw = None
     try:
-        # URL 作为启动参数直接打开，不用 page.goto
-        proc, browser, pw = _launch_chrome_cdp(url=LOGIN_ENTRY,
-                                               user_data_dir=login_dir)
+        if persistent:
+            existing = _attach_persistent_browser(login_dir)
+            if existing is not None:
+                browser, pw, port = existing
+                print("PERSISTENT_ATTACHED port=%d" % port, flush=True)
+            else:
+                proc, browser, pw = _launch_chrome_cdp(
+                    url=LOGIN_ENTRY, user_data_dir=login_dir)
+                _write_port_meta(login_dir, getattr(proc, "_cnnc_cdp_port", None))
+                print("PERSISTENT_LAUNCHED profile=%s" % login_dir, flush=True)
+        else:
+            proc, browser, pw = _launch_chrome_cdp(
+                url=LOGIN_ENTRY, user_data_dir=login_dir)
         ctx = browser.contexts[0] if browser.contexts else None
         if ctx is None:
             print("CDP_NO_CONTEXT：CDP 接管后未找到浏览器上下文", file=sys.stderr)
             return 1
+        page = _pick_portal_page(browser)
+        if persistent and page is None:
+            try:
+                page = ctx.new_page()
+            except Exception:
+                page = None
+        if page is not None:
+            try:
+                page.bring_to_front()
+            except Exception:
+                pass
+            if persistent:
+                try:
+                    if "one.cnncecp.com" not in (page.url or ""):
+                        page.goto(LOGIN_ENTRY, wait_until="commit", timeout=30000)
+                except Exception as exc:
+                    print("WARN persistent goto: %s" % type(exc).__name__,
+                          file=sys.stderr)
         deadline = time.time() + LOGIN_TIMEOUT_SEC
-        cookie_err_count = 0
-        # 登录表单自动填充（主线程内联，零线程）：循环外创建一次；凭证缺失
-        # 时 create_login_autofiller 打一行 AUTO_FILL_OFF 并返回 None，保持
-        # 原有纯手动行为。限速/幂等/精确 Origin 门禁/异常吞噬全部内聚在
-        # autofiller.tick 内。TGC 检测到后自然退出循环即停止填充。
         autofiller = create_login_autofiller()
         while time.time() < deadline:
+            closed = False
             try:
-                # 注意：CDP 接管的浏览器上，带 URL 过滤的 ctx.cookies(url)
-                # 拿不到 cookie（会一直空转），必须无参数全量拉取后按
-                # domain 字段过滤
-                all_cookies = ctx.cookies()
+                if proc is not None and proc.poll() is not None:
+                    closed = True
+                if browser is not None and hasattr(browser, "is_connected") \
+                        and not browser.is_connected():
+                    closed = True
+            except Exception:
+                pass
+            if closed:
+                print("BROWSER_CLOSED：浏览器已被关闭，退出登录等待",
+                      file=sys.stderr)
+                return 130
+            try:
+                token, source = _find_new_portal_token(ctx)
             except Exception as exc:
-                cookie_err_count += 1
-                # 浏览器被用户手动关闭时 cookies() 会抛错，直接退出，
-                # 不要傻等 15 分钟
-                if (proc is None or proc.poll() is not None
-                        or "closed" in str(exc).lower()):
-                    print("BROWSER_CLOSED：浏览器已被用户关闭，退出登录等待",
-                          file=sys.stderr)
-                    return 130
-                print("WARN：第 %d 次读取 cookie 失败（继续轮询）: %s"
-                      % (cookie_err_count, exc), file=sys.stderr)
-                time.sleep(2)
-                continue
-            cookie_err_count = 0
-            cnn = [c for c in all_cookies if "cnncecp" in (c.get("domain") or "")]
-            names = {c["name"] for c in cnn}
-            # 只认 TGC（SSO 根凭证）：SESSION 单独出现不足以证明登录完成
-            if "TGC" in names:
-                time.sleep(3)  # 让 cookie 稳定
-                # 只落白名单 cookie，不全量导出（陈旧 K5/SF/UqZ 不落盘）
-                saved = save_session_state(ctx.cookies(), STORAGE_STATE)
-                cnn = [c for c in ctx.cookies()
-                       if "cnncecp" in (c.get("domain") or "")]
-                print("LOGIN_OK 已导出 storage_state -> %s" % STORAGE_STATE)
-                print("session_state_saved: %s" % ", ".join(saved))
-                # 只打名字和长度，不打值，防泄漏
-                print("sso 域 cookie: %s" % ", ".join(
-                    "%s(len=%d)" % (c["name"], len(c.get("value") or ""))
-                    for c in cnn))
+                print("WARN：读取登录态失败（继续轮询）: %s" % exc,
+                      file=sys.stderr)
+                token, source = None, ""
+            if token:
+                # 持久窗口停在 login 页时，旧 token cookie 可能是失效残留；
+                # 等用户完成登录、URL 离开 /login 后再捕获。
+                if persistent and page is not None and "/login" in (page.url or ""):
+                    token = None
+            if token:
+                print("LOGIN_OK 已捕获新门户 token source=%s" % source, flush=True)
+                # 单行交接：父进程 capture stdout 后只放内存，不写日志/文件。
+                print("AT=%s" % token, flush=True)
+                if persistent:
+                    print("BROWSER_KEPT_OPEN profile=%s" % login_dir, flush=True)
                 return 0
-            # 登录表单自动填充：限速尝试（不点击不提交；异常已在内
-            # 部吞掉，绝不影响下面的 TGC 轮询节奏）
+            # 登录表单自动填充：限速尝试（不点击不提交；异常已内部吞掉）
             if autofiller is not None:
                 autofiller.tick(ctx)
             time.sleep(2)
         print("LOGIN_TIMEOUT：请人工完成登录后重试", file=sys.stderr)
+        if persistent:
+            print("BROWSER_KEPT_OPEN_ON_TIMEOUT profile=%s" % login_dir, flush=True)
         return 3
     except KeyboardInterrupt:
         print("LOGIN_CANCELLED：用户中断", file=sys.stderr)
         return 130
     finally:
-        # Windows 下临时目录被 Chrome 进程占用时删不掉：必须先断开 CDP 并
-        # 杀掉 Chrome 子进程，再删除临时 Profile 目录（同 harvest）
-        _close_cdp(proc, browser, pw)
-        _remove_browser_profile(login_dir)
+        if persistent:
+            # 只断开 Playwright/驱动；绝不关 Chrome、绝不清 Profile。
+            if pw is not None:
+                try:
+                    pw.stop()
+                except Exception:
+                    pass
+        else:
+            _close_cdp(proc, browser, pw)
+            _remove_browser_profile(login_dir)
 
 
 def cmd_harvest(args):
@@ -860,7 +996,12 @@ def main():
                     "（子进程纯净 Chrome + Playwright CDP 接管，绕过 WAF 自动化检测）")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("login", help="人工一次性登录并保存 SSO 会话（storage_state）")
+    lp = sub.add_parser(
+        "login",
+        help="打开/接管门户 Chrome 并捕获 token（默认一次性临时 Profile）")
+    lp.add_argument(
+        "--persistent", action="store_true",
+        help="使用门户专用持久 Profile：已有窗口则接管；捕获后不关闭，用户可继续使用")
 
     hp = sub.add_parser(
         "harvest",

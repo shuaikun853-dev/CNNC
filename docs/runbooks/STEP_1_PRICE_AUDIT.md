@@ -43,11 +43,11 @@
 
 1. **建立批次**：使用新时间戳创建 `runtime/price_audit_<时间戳>/`，并立即在其中创建状态为 `ACTIVE / STEP_1` 的 `BATCH_STATE.md`。记录授权范围和目标输出，不写认证值；其他步骤或同一步其他批次的状态不得阻塞本批次。
 2. **本地预检**：用 `scripts/curl_utils.py` 解析全部 cURL；由 `scripts/auth_manager.py` 在状态不存在时一次性初始化两组 Token，之后仅从状态刷新并原子保存；确认租户和商品池；确认模型配置键；使用 `scripts.monitor_stb_fallback.load_zhaoshang_db_env` 从 `data/ZHAOSHANG_DB.env` 加载并确认四个 `ZHAOSHANG_DB_*` 键齐全，不显示值。禁止用 `/add` 做健康检查。
-3. **拉完整快照**：SaaS 与中核 query 都按接口 `count` 分页到结束，使用无代理请求。分别验证 `实际行数 == count`；任何一侧不等立即停止。
+3. **拉完整快照**：SaaS 与中核 query 都按接口 `count` 分页到结束，使用无代理请求。分别验证 `实际行数 == count`；任何一侧不等立即停止。快照 evidence 必须记录双侧观测时间、每页 payload digest 与内容哈希；检测到 count 漂移、整页/非相邻重放、跨页边界重叠或无法证明完整性（`snapshot_observation_provable=false`）时禁止 freeze 与发布，漂移在 closeout 预算内有界重试，重试耗尽必须以明确 `FAILED`（exit 2）报告并保留诊断 reason，不得静默 `CLOSEOUT_DEADLINE` 成功。34 条 `duplicate_ordinal>0` 的合法重复必须原样保留，不得用唯一键去重。
 4. **保存快照**：只写本批次目录中的 `saas_json.json`、`customer_json.json`、`fetch_summary.json` 和脱敏日志，不覆盖 `data/` 输入。
 5. **关联记录**：按现有主脚本规则匹配 SaaS 与中核记录，保留全部原字段；不得放宽租户、类目或商品边界来提高命中率。
 6. **补客户最高价**：每条使用自身 `documentId + fourCategoryId`。同一键只请求一次并复用缓存；有效参考价取最大值。接口失败、单参考价、无参考价分别保留状态，不用列表价或 0 冒充。
-7. **模型标题校验**：先去重，每次 HTTP 只判断一对标题，并发上限 4；固定使用现有 `doubao-seed-2-0-mini-260428`（原 `260215` 接入点已被服务端关闭，2026-10-26 切换）。仅输出“同款 / 非同款”，不产生人工复核；共同身份不足时模型须说明缺失身份，明确冲突须引用双方标题原文。HTTP、超时、解析失败、第三标签或模型身份不符属于技术失败，限次重试或暂停，不伪造业务结论。新路径不使用旧 R1/R2/替代词正则否决模型结果。
+7. **模型标题校验**：先去重，每次 HTTP 只判断一对标题；代码硬上限 **256**，有效并发 = `min(配置, Provider 配额, 256)`（策略/部署配置超过 256 或非法值在启动时直接失败，并在 stderr 打印一行 `model_config_effective` 生效值；Provider 配额只降不升；历史批大小变量不放大单请求）。固定使用现有 `doubao-seed-2-0-mini-260428`（原 `260215` 接入点已被服务端关闭，2026-10-26 切换）。仅输出“同款 / 非同款”，不产生人工复核；共同身份不足时模型须说明缺失身份，明确冲突须引用双方标题原文。HTTP、超时、解析失败、第三标签或模型身份不符属于技术失败，限次重试或暂停，不伪造业务结论。新路径不使用旧 R1/R2/替代词正则否决模型结果。**包装规格是必须核验的身份维度**：客户侧记录多件包装（如 12支/盒、销售单位=盒）而商城标题未表达时，模型 SAME 必须被 `evaluate_binary_contract_guard` 确定性否决；单件/基本单位（1片/片、换算 1:1）不构成包装要求。收到 HTTP 429 后立即停止新增派发、按 Retry-After 退避并写入跨 tick 持久熔断，恢复时单探针渐进放量；已提交请求正常结算，不得以旧并发全速重来。
    校准案例来自用户确认表，先排除目标规范化 query 或 SKU 相同的案例再检索；不向模型提供目标颜色、行号、历史预测或答案。包装/计价差异保留 `quantity_note`，不增加第三答案；价格、链接等独立审计门不变。prompt、schema、案例和检索策略共同决定缓存版本；旧缓存不作为新策略结果复用。发布前持维护锁归档既有 MODEL stage 证据，旧输出不改；未终结批次的下一次自然 tick 按现有 fingerprint 机制使旧 stage 失效并重判，不等于人工重跑历史 final。增量生产默认走新策略；人工 Excel 入口须带 `--use-model`。显式 no-model 调试、历史已冻结结果及其旧标签不属于新校准验收，不擅自转换旧标签。
    人工 Excel 入口在模型阶段开始前独占创建本轮 checkpoint，每个去重结果完成后立即落盘并 `flush/fsync`，不等待招商局或最终 Excel。证据绑定完整输入、实际请求和当前 policy/schema，并保留可验证的原始响应；写盘失败必须报错。严格读回拒绝截断、重复、输入或版本漂移及缺失结果，不提供自动 resume 或历史结果复用。后续采集失败只影响采集与最终表门禁，不删除已完成的模型证据；没有真实 checkpoint 的历史占位表不能重建模型结论。
 8. **生成招商局模板**：按商城/sourceId 拆分，有 URL 时优先按域名确定商城，仅 URL 空时才使用供应商关键词；商品编码必填，URL 可空，仅 URL 而无商品编码的行禁止建任务。按商城内商品编码+URL 去重，模板写到 `爬取模板/<日期>/`，不得覆盖原输入。
@@ -56,7 +56,11 @@
     人工 Batch 的 `priority_confirmed` 只认可持久化的 `priority_status=CONFIRMED`，未知提交仍阻断；不得用后续采集 `MANUAL_REQUIRED` 抹掉已确认的提优，也不得用成功采集状态冒充缺失提优证据。部分链接身份校验失败仍保留失败、缺价和原有授权门，不伪造采集成功。
 11. **回填并复算**：所有首次或后补结果都走同一回填逻辑，重新计算 `page_vs_customer_check`、`price_changed`、`over_30pct`、`final_decision`。数值 0 标记“价格为0”并整行高亮；商城爬虫明确确认商品不存在/已下架的 `NOT_FOUND`（无认证、风控或网络错误）也记为 0 和 `PRICE_IS_ZERO`，来源保留 `NOT_FOUND:原因`，按有效价格完成，不阻塞收口。超时、登录限制、401/403/405、`FAILED`/`UNKNOWN` 不得借下架文字转为 0。SaaS JSON 价与本次页面价不同必须标记价格变动。
 12. **缺价门与 multi-site 兜底**：汇总招商局未覆盖、采集等待失败、导出无价格和未回填 URL；大江 URL 因不支持招商局而直接进入这个候选阶段。脚本先生成不得当作 formal final 的 review Excel 和 `multi_site_fallback/manifest.xlsx`，锁定候选数、清单 SHA-256、manifest/review SHA-256、规范化的批次目录和唯一预定 final 路径；计划生成时验证已审查爬虫提交 `1d9c91c50815af9fbd305339d88ae277e387409a` 且其工作区干净，把 `BATCH_STATE.md` 设为 `WAITING_USER` 后暂停，零本地爬取。用户对该批次准确数量、SHA-256 和 manifest 二次授权后，只能用 `--resume-multi-site-manifest` + `--resume-review-xlsx` + `--expected-fallback-count` + `--expected-fallback-sha256` 独立续跑；该入口不重跑快照、模型或招商局 add/启用/提优。候选计划准备若失败，只能对已有 review 使用 `--recover-multi-site-plan-from-review`，不得重跑原第一步命令，也不得更改原预定 final。兜底只处理 `nbdeli / guangbo / ofs / lxwlmall / qstbg / ycw / comix / tima / zdet` 的严格 host allowlist；续跑再次验证 manifest/review/hash、固定 crawler revision、干净工作区、站点/链接、final 路径和批次状态。全部预检通过后以独占创建 `execution.claim.json` 取得一次性执行权，并从已验证的内存计划和 review 字节生成只供本次 worker/backfill 使用的执行快照；claim 一经创建即视为可能已发送请求，崩溃或 worker 启动失败也不得自动删除或重跑。子进程只继承 Windows/Playwright 运行所需白名单环境变量，不继承认证、模型或数据库密钥。输出必须与锁定输入逐项一致；`SUCCESS` 价格必须是有限且非负 Decimal，0 为 `PRICE_IS_ZERO`。exit 2、全局风控 exit 3、部分/外来/重复输出均停止并保留证据，不生成 formal final，也不自动重跑。回填后必须从整张 final 的 `record_results` 检查未决状态，`PENDING_CRAWL`、`FAILED`、`CRAWLER_PROCESS_FAILED` 等不能标记批次 `COMPLETE`；既有 `NO_RESULT` 仍按原终态语义保留。完整 STEP_1 的 `WAITING_USER + count + SHA-256` 人工授权门不因增量自动兜底而改变。
-13. **最终验收**：最终 Excel 行数必须等于本轮 SaaS 总数，文件可打开，所有阶段均有状态证据。完成后把本批次 `BATCH_STATE.md` 改为 `COMPLETE`；不得修改其他批次状态。
+13. **最终验收**：最终 Excel 行数必须等于本轮 SaaS 总数，文件可打开，所有阶段均有状态证据。`BATCH_STATE.md` 与 manifest 必须记录冻结快照上的四个完整性计数（`remote_incomplete`、`unresolved_remote_tasks`、`unaccounted_input_rows`、`missing_price_rows`，默认阈值全 0）：
+    - 四计数全 0 → `COMPLETE`；
+    - 仅缺价且逐条业务例外（`record_id + approved_by/at + frozen_snapshot_id + 清单 SHA-256`）完整覆盖 → `COMPLETE_WITH_EXCEPTIONS`；
+    - 远端未完成/未决、输入未入账、无例外缺价 → `BLOCKED`；不得由代码自动批准例外，也不得用实时 readiness 替代冻结计数。
+    普通 finalize 与 force-finalize 共用同一 `assess_completeness` 判定；`ALREADY_FINALIZED` 必须保留原降级状态，历史无 completeness 的批次显示 `COMPLETE_LEGACY_UNVERIFIED`（不得显示绿色 COMPLETE）；发布后完整性数据不可变。完成后把本批次 `BATCH_STATE.md` 改为真实状态；不得修改其他批次状态。
 
 ## Batch SQL 结果契约
 
@@ -87,6 +91,26 @@ python scripts\audit_saas_excel_file.py `
   --zhaoshang-wait-timeout 1800 `
   --zhaoshang-progress-interval 30
 ```
+
+以上模型变量在当前代码中的含义（2026-12-11 按代码核对；属于独立文件入口/进程级 adapter 配置，不是增量流水线的并发键）：
+
+- `TITLE_MATCH_MODEL_CONCURRENCY='4'`：一次性文件入口（`scripts\audit_saas_excel_file.py --use-model` →
+  `app/workflows/work_01_saas_approval_json_audit.py::_precompute_title_model_results`）自己的**线程上限**，
+  不是产品模型硬上限。代码硬上限 `TITLE_MODEL_CONCURRENCY_MAX = 4`，env 只能把它往下调（1..4），默认 4；
+  实际并发 = `min(该值, 待判标题对数)`。
+- `TITLE_MATCH_MODEL_BATCH_SIZE='1'`：历史 work_01 批大小键；当前路径不再读取该键：`_title_model_batch_size()`
+  恒返回 1，每次 HTTP 只判断一对标题，保留 `1` 与现行契约一致。
+- `TITLE_MATCH_MODEL_TIMEOUT='180'` / `TITLE_MATCH_MODEL_RETRY_SLEEP='5'`：仍是有效配置（单次调用超时秒数、
+  可重试失败含 429 的退避间隔秒数），保持原值。
+- 每个 HTTP 调用仍经过 `ModelExecutionGate`：进程内门禁上限由 `resolve_concurrency()` =
+  `min(请求, Provider 配额, 256)` 解析，429 持久熔断/ramp 后实际在途可能更低；跨进程还有
+  `<coordination root>/_model_gate/<provider-scope>/` 共享槽位（槽位数由该 scope 的权威配额文档决定，
+  默认 256），与计划任务 tick/`recover-model` 并发时合计受同一上限约束；不同业务日期也共享同一池。
+  Provider 配额可来自进程环境或 `data/model.env`（本入口会加载并导出），首个显式值成为权威
+  `provider_quota.json`，其他入口显式值不一致时 fail closed，未显式设置则采用共享值。因此“文件入口
+  4 线程”只是独立入口的线程上限，不等于产品模型硬上限，也不与增量的
+  `TITLE_MATCH_MODEL_MAX_CONCURRENCY` 共享键；它和 tick 的并发是**共享同一硬上限**的关系，不能相加成
+  “4+12”。详见 `docs/architecture/MODEL_CONCURRENCY_BOUNDARY.md`。
 
 当前仓库没有“拉快照 + 审计”的单一总入口，不能假装审计脚本会自动拉取最新数据。拉取阶段必须使用现有 cURL 解析/无代理工具并留下 `fetch_summary.json`；不要为每个批次新增永久临时脚本。
 
@@ -121,14 +145,17 @@ python scripts\audit_saas_excel_file.py `
 
 ## 必须暂停
 
-- SaaS 或中核实际分页行数与 `count` 不一致。
-- 中核 query/detail 认证、代理或请求头大小写异常。
-- 模型配置存在但持续失败。
+- SaaS 或中核实际分页行数与 `count` 不一致；快照无法证明完整性或被标记不可证明。
+- 中核 query/detail 认证、代理或请求头大小写异常；认证中断（`CnncAuthUnavailable`）按 auth-paused/`WAITING_USER` 处理，不重试到终态、不烧 DETAIL attempt。
+- 模型配置存在但持续失败；并发/超时参数无效或超过硬上限（启动即失败）。
+- 收到 HTTP 429 且持久熔断未恢复；不得自行放量绕过。
 - 招商局 `/add` 认证失败、payload/模板错误、任务创建或启用失败。
 - 优先级复合身份或主键范围异常、存在待更新行但实际更新 `affected_rows=0`、回读未全部为 `-1`、需要放宽 SQL 才能继续。
 - 招商局未覆盖、导出无价格或仍有未回填链接，且用户尚未授权脚本兜底。
+- 价格异常待复核（比值 >50×、同文档分布异常、单位口径不一致）未经人工确认；不得自动驳回或放宽。
 - multi-site manifest/输入错误、worker 异常，或任一站触发全局风控停止。
 - 最终 Excel 行数、价格回填数或决策统计无法对账。
+- 完整性评估为 `BLOCKED` 或 `COMPLETE_WITH_EXCEPTIONS` 例外不完整/SHA 不一致/快照不一致。
 
 ## 完成汇报
 

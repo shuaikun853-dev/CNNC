@@ -131,6 +131,19 @@
       <div class="sf-actions"><button class="btn" id="cnnc-auth-refresh-curl">刷新 cURL</button><button class="btn" id="cnnc-auth-login">重新登录</button>
         <span class="sf-meta">可随时重新登录并刷新认证及 cURL</span>
         <span class="sf-meta" id="cnnc-auth-meta"></span></div>
+      <details class="saasflow" id="cnnc-auth-import-help" style="margin-top:8px">
+        <summary style="cursor:pointer"><span class="lab">从当前浏览器导入登录态</span>
+          <span class="sf-hint">不新登录、不弹新窗口</span></summary>
+        <div class="sf-body">
+          <p class="sf-meta">在已登录中核门户的浏览器里打开 F12 Console，执行下面一行复制 token，然后粘贴到此处：</p>
+          <pre style="white-space:pre-wrap;user-select:text"><code>copy(document.cookie.split('; ').find(x =&gt; x.startsWith('token=')).slice(6))</code></pre>
+          <div class="sf-actions">
+            <input type="password" id="cnnc-auth-token-input" autocomplete="off"
+                   placeholder="粘贴当前浏览器 token（AT-...）" style="min-width:300px">
+            <button class="btn" id="cnnc-auth-import">导入当前登录态</button>
+          </div>
+        </div>
+      </details>
     </div>
   </details>
 </section>
