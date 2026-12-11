@@ -322,7 +322,9 @@ def test_customer_recovery_failure_pauses_detail_in_same_pass(tmp_path, monkeypa
     with pytest.raises(cli.CnncAuthError):
         recovery_fetch()
     assert pause.active()
-    assert not PrewarmAuthPause(pause.path).active()  # read budget is not a harvest failure
+    # WP7: a plain auth rejection now arms the DURABLE latch (survives process
+    # exit); the read budget alone is not a harvest failure.
+    assert PrewarmAuthPause(pause.path).active()
     assert adapter_options[0]["cnnc_allow_refresh"] is False
 
     detail_fetch = cli._build_detail_fetcher(
@@ -356,7 +358,8 @@ def test_detail_auth_rejection_never_refreshes_browser(tmp_path, monkeypatch, re
     assert result["ok"] is False
     assert result["error"] == "CNNC authentication rejected"
     assert pause.active()
-    assert not PrewarmAuthPause(pause.path).active()
+    # WP7: the durable latch must arm on a plain 401/3333 as well.
+    assert PrewarmAuthPause(pause.path).active()
 
 
 # ---- (b) dry-run:生产路径零写入,生产缓存只读快照,sandbox 内真实当日同步 -----

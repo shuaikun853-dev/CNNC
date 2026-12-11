@@ -308,3 +308,47 @@ def test_customer_price_required_is_true_for_every_row():
     assert customer_price_required({}) is True
     assert customer_price_required({"customerPrice": None}) is True
     assert customer_price_required(None) is True
+
+
+# ---- WP5: page-price plausibility is a separate dimension ------------------
+
+
+def test_valid_page_price_result_is_format_only_and_has_no_global_price_cap():
+    """Plausibility (100x unit/scale anomalies) is a separate review dimension.
+    This gate only proves the value is a usable positive price, so it must never
+    grow a global price ceiling (constraint: no global price cap)."""
+    from app.services.page_price_semantics import valid_page_price_result
+
+    assert valid_page_price_result(
+        {"page_price_status": "OK", "page_price_value": "3271.43"}
+    ) is True
+    assert valid_page_price_result(
+        {"page_price_status": "OK", "page_price_value": "100000"}
+    ) is True
+    assert valid_page_price_result(
+        {"page_price_status": "OK", "page_price_value": "-1"}
+    ) is False
+    assert valid_page_price_result(
+        {"page_price_status": "OK", "page_price_value": "0"}
+    ) is False
+
+
+def test_anomalous_page_price_still_counts_as_present_for_missing_price_projection():
+    """An anomalous-but-present price must not move back into 缺价 counting:
+    the review state is an independent dimension (T23 diagnostic parity)."""
+    from app.services.page_price_semantics import build_final_page_price_projection
+
+    projection = build_final_page_price_projection(
+        [
+            {
+                "vCommodityId": "doc-1",
+                "extLink": "https://example.com/1",
+                "__crawl_required": True,
+                "__page_price_status": "OK",
+                "__page_price_value": "3271.43",
+            }
+        ],
+        [],
+    )
+    assert projection.missing_page_price_rows == 0
+    assert projection.page_price_required_rows == 1

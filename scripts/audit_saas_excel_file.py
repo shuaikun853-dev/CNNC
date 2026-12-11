@@ -59,7 +59,15 @@ from app.services.manual_zhaoshang_batch import (
 )
 from app.services.batch_zhaoshang_adapter import PURPOSE_LEGACY_STEP1_MANUAL
 from app.services.batch_sql_result_adapter import ALLOWED_MALLS
-from app.workflows.work_01_saas_approval_json_audit import audit_saas_approval_records
+from app.services.customer_match_attributes import collect_customer_attributes
+from app.services.price_review import (
+    build_document_price_distributions,
+    compute_price_columns,
+)
+from app.workflows.work_01_saas_approval_json_audit import (
+    audit_saas_approval_records,
+    recompute_audit_result_price_columns,
+)
 from scripts.auth_manager import AuthManager, SYSTEM_CONFIG
 from scripts.curl_utils import apply_curl_headers, internal_direct_opener, load_curl_command, parse_curl_command
 from scripts.zhaoshang_mall_mapping import is_zhaoshang_domain
@@ -222,6 +230,35 @@ RESULT_APPENDED_COLUMNS = [
     "priceIndexControlled",
     "priceIndexControlNote",
 ]
+
+#: Only the verdict and its reason are marked.  The F column (互联网标题) and the
+#: rest of the formal layout keep their original fill: the approval scripts read
+#: that cell, so repainting it would change the controlled boundary.
+NOT_SAME_HIGHLIGHT_COLUMNS = frozenset({"title_match_result", "title_match_reason"})
+
+#: The controlled approval boundary reads the 互联网标题 fill; these two colours
+#: decide reject/approve eligibility and must never be produced by the NOT_SAME
+#: marking.  Kept in sync with ``reject_saas_audit_excel.REJECT_FILL_COLORS``.
+RESERVED_APPROVAL_FILL_COLORS = frozenset({"FFFFC7CE", "FFFFFF00"})
+_NOT_SAME_FILL_CACHE: dict[str, PatternFill] = {}
+
+
+def _not_same_highlight_fill(highlight: Any | None) -> PatternFill | None:
+    """Build the validated NOT_SAME fill, refusing reserved approval colours."""
+    if highlight is None or not getattr(highlight, "fill_color", ""):
+        return None
+    color = str(getattr(highlight, "fill_color", "")).strip().upper()
+    argb = color if len(color) == 8 else f"FF{color}"
+    if argb in RESERVED_APPROVAL_FILL_COLORS:
+        raise ValueError(
+            f"NOT_SAME highlight colour {argb} is reserved by the controlled approval boundary"
+        )
+    cached = _NOT_SAME_FILL_CACHE.get(argb)
+    if cached is None:
+        cached = PatternFill(start_color=argb, end_color=argb, fill_type="solid")
+        _NOT_SAME_FILL_CACHE[argb] = cached
+    return cached
+
 
 HIGHLIGHTED_RESULT_COLUMNS = {
     "customerPrice",
@@ -566,23 +603,55 @@ def enrich_rows_with_customer_price(
     category_id_field: str,
     opener: Any | None = None,
     request_interval: float = 0.0,
+    include_attributes: bool | None = None,
     sleep_func: Any | None = None,
     progress_func: Any | None = None,
 ) -> list[dict[str, Any]]:
     """对每一行计算客户价信息，返回追加列字典列表。
 
+    ``include_attributes``：新策略（``attributes_binary_v1``）要求按行核验详情
+    属性；``None`` 表示按行上的 ``matchingPolicy`` 自动判断，``True`` 强制、
+    ``False`` 保持原样。
+
     request_interval：每次成功/失败请求后等待秒数，避免被风控。
     sleep_func：测试可注入。
     progress_func(index, total, document_id, status)：测试或 CLI 可观察。
     """
+    from app.services.customer_match_attributes import (
+        AttributeEvidenceError,
+        attribute_evidence_is_verified,
+        merge_verified_detail_attributes,
+        unverified_attribute_evidence,
+        verify_detail_attribute_evidence,
+    )
+
+    def _is_binary_row(candidate: dict[str, Any]) -> bool:
+        if include_attributes is True:
+            return True
+        if include_attributes is False:
+            return False
+        return normalize_cell_str(candidate.get("matchingPolicy") or "legacy") != "legacy"
+
+    def _keep_existing_price(
+        info: dict[str, Any], price: Any, *, note: str
+    ) -> dict[str, Any]:
+        """Preserve this row's own Excel price; never inherit another row's."""
+        info["customerPrice"] = price
+        info["customerPriceStatus"] = "EXISTS"
+        info["customerPriceSource"] = "EXCEL_INPUT"
+        info["customerPriceEvidence"] = f"已提供客户价={price}；{note}"
+        info["customerPricePreserved"] = True
+        return info
+
     enriched: list[dict[str, Any]] = []
     sleep = sleep_func if sleep_func is not None else time.sleep
     total = len(rows)
     request_count = 0
     detail_cache: dict[tuple[str, str], dict[str, Any]] = {}
     for index, row in enumerate(rows, start=1):
+        binary_row = _is_binary_row(row)
         existing_customer_price = parse_decimal(row.get("customerPrice"))
-        if is_valid_reference_price(existing_customer_price):
+        if is_valid_reference_price(existing_customer_price) and not binary_row:
             enriched.append({
                 "customerPrice": existing_customer_price,
                 "customerPriceStatus": "EXISTS",
@@ -593,44 +662,60 @@ def enrich_rows_with_customer_price(
             if progress_func is not None:
                 progress_func(index, total, normalize_cell_str(row.get(document_id_field)), "EXISTS")
             continue
+        keep_price = is_valid_reference_price(existing_customer_price)
 
         document_id = normalize_cell_str(row.get(document_id_field))
         four_category_id = normalize_cell_str(row.get(category_id_field))
         lookup_status = normalize_cell_str(row.get("customer_lookup_status"))
         if lookup_status == "NOT_FOUND":
-            enriched.append({
+            info = {
                 "customerPrice": None,
                 "customerPriceStatus": "LOOKUP_FAILED",
                 "customerPriceSource": "",
                 "customerPriceWarning": "客户导出 JSON 中未找到该 documentId，已跳过详情请求",
                 "customerPriceEvidence": "",
-            })
+            }
+            if binary_row:
+                info.update(unverified_attribute_evidence("customer lookup NOT_FOUND"))
+                if keep_price:
+                    _keep_existing_price(info, existing_customer_price, note="客户导出未命中，详情未取属性")
+            enriched.append(info)
             if progress_func is not None:
                 progress_func(index, total, document_id, "LOOKUP_FAILED")
             continue
 
-        if curl_template is None:
-            enriched.append({
-                "customerPrice": None,
-                "customerPriceStatus": "NOT_PROVIDED",
-                "customerPriceSource": "",
-                "customerPriceWarning": "未提供 --curl-file 且输入未填写 customerPrice",
-                "customerPriceEvidence": "",
-            })
-            if progress_func is not None:
-                progress_func(index, total, document_id, "NOT_PROVIDED")
-            continue
-
         if not document_id or not four_category_id:
-            enriched.append({
+            info = {
                 "customerPrice": None,
                 "customerPriceStatus": "DETAIL_REQUEST_SKIPPED",
                 "customerPriceSource": "",
                 "customerPriceWarning": "缺少 documentId 或 fourCategoryId，跳过详情请求",
                 "customerPriceEvidence": "",
-            })
+            }
+            if binary_row:
+                info.update(unverified_attribute_evidence("missing documentId or fourCategoryId"))
+                if keep_price:
+                    _keep_existing_price(info, existing_customer_price, note="缺少详情身份，未取属性")
+            enriched.append(info)
             if progress_func is not None:
                 progress_func(index, total, document_id, "DETAIL_REQUEST_SKIPPED")
+            continue
+
+        if curl_template is None:
+            info = {
+                "customerPrice": None,
+                "customerPriceStatus": "NOT_PROVIDED",
+                "customerPriceSource": "",
+                "customerPriceWarning": "未提供 --curl-file 且输入未填写 customerPrice",
+                "customerPriceEvidence": "",
+            }
+            if binary_row:
+                info.update(unverified_attribute_evidence("no curl template for detail"))
+                if keep_price:
+                    _keep_existing_price(info, existing_customer_price, note="未提供详情 cURL，未取属性")
+            enriched.append(info)
+            if progress_func is not None:
+                progress_func(index, total, document_id, "NOT_PROVIDED")
             continue
 
         cache_key = (document_id, four_category_id)
@@ -640,6 +725,14 @@ def enrich_rows_with_customer_price(
             evidence = cached_copy.get("customerPriceEvidence", "")
             if evidence and "（detail 缓存命中）" not in evidence:
                 cached_copy["customerPriceEvidence"] = evidence + "（detail 缓存命中）"
+            if binary_row and attribute_evidence_is_verified(cached_copy):
+                cached_copy = merge_verified_detail_attributes(cached_copy, row)
+            if binary_row and keep_price:
+                _keep_existing_price(
+                    cached_copy,
+                    existing_customer_price,
+                    note="共享详情缓存命中；保留本行 Excel 客户价",
+                )
             enriched.append(cached_copy)
             if progress_func is not None:
                 progress_func(index, total, document_id, cached_copy.get("customerPriceStatus", "") + "_CACHED")
@@ -648,7 +741,16 @@ def enrich_rows_with_customer_price(
         if request_count > 0 and request_interval > 0:
             sleep(request_interval)
         request_count += 1
-        response = call_detail_api(curl_template, document_id, four_category_id, opener=opener)
+        if binary_row:
+            # The new policy keeps a transport failure as a *technical* state so
+            # the model never runs on title-only evidence; the legacy path keeps
+            # its historic fail-fast behaviour unchanged.
+            try:
+                response = call_detail_api(curl_template, document_id, four_category_id, opener=opener)
+            except Exception as exc:  # noqa: BLE001 - recorded as technical evidence
+                response = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        else:
+            response = call_detail_api(curl_template, document_id, four_category_id, opener=opener)
         if not response.get("ok"):
             failed_info = {
                 "customerPrice": None,
@@ -657,13 +759,47 @@ def enrich_rows_with_customer_price(
                 "customerPriceWarning": "详情接口请求失败，请检查 cURL 登录态是否过期",
                 "customerPriceEvidence": "",
             }
-            detail_cache[cache_key] = failed_info
+            if binary_row:
+                failed_info.update(unverified_attribute_evidence("detail request failed"))
+            detail_cache[cache_key] = dict(failed_info)
+            if binary_row and keep_price:
+                failed_info = _keep_existing_price(
+                    failed_info, existing_customer_price, note="详情请求失败，保留本行 Excel 客户价"
+                )
             enriched.append(failed_info)
             if progress_func is not None:
                 progress_func(index, total, document_id, "DETAIL_REQUEST_FAILED")
             continue
-        result = extract_customer_price_from_detail(response.get("payload"))
+        payload = response.get("payload")
+        result = extract_customer_price_from_detail(payload)
+        if binary_row:
+            # Store only shared detail. List attributes belong to the current row.
+            try:
+                result = {
+                    **result,
+                    **verify_detail_attribute_evidence(
+                        payload,
+                        {},
+                        document_id=document_id,
+                        category_id=four_category_id,
+                    ),
+                }
+            except AttributeEvidenceError as exc:
+                result = {**result, **unverified_attribute_evidence(str(exc))}
+                result["attributeVerificationError"] = str(exc)[:200]
+        # Cache the pristine detail evidence; a per-row existing price is applied
+        # to this row's copy only, so one row's price can never leak into another.
         detail_cache[cache_key] = result
+        if binary_row and attribute_evidence_is_verified(result):
+            result = merge_verified_detail_attributes(result, row)
+        if binary_row and keep_price:
+            result = _keep_existing_price(
+                dict(result),
+                existing_customer_price,
+                note="详情已用于属性核验"
+                if str(result.get("attributeStatus") or "").startswith("VERIFIED")
+                else "详情属性核验失败",
+            )
         enriched.append(result)
         if progress_func is not None:
             progress_func(index, total, document_id, result.get("customerPriceStatus", ""))
@@ -675,6 +811,41 @@ def enrich_rows_with_customer_price(
 # ---------------------------------------------------------------------------
 
 
+
+
+def _resolve_file_entry_policy(
+    choice: str, business_date: str | None = None
+) -> Any | None:
+    """Resolve the one-shot entry's matching policy (``legacy`` keeps the old path).
+
+    ``auto`` follows the tracked config for the business day; naming the policy
+    explicitly requires it to be enabled and effective, otherwise the run fails
+    instead of silently degrading to title-only matching.
+    """
+    from datetime import date as _date
+
+    from app.services.same_product_match_policy import (
+        LEGACY_POLICY,
+        load_same_product_policy,
+    )
+
+    if (choice or "legacy").strip().lower() in {"legacy", "none", ""}:
+        return None
+    day = (business_date or "").strip() or _date.today().isoformat()
+    policy = load_same_product_policy(ROOT, day)
+    if policy.is_binary and policy.selected:
+        return policy
+    if (choice or "").strip().lower() == "auto":
+        return None
+    raise ValueError(
+        "same-product policy is not effective for this business day: "
+        f"enabled={policy.enabled} effective_business_date={policy.effective_business_date}"
+    )
+
+
+def _apply_file_entry_policy(rows: list[dict[str, Any]], policy: Any | None) -> None:
+    for row in rows:
+        row["matchingPolicy"] = policy.policy_version if policy is not None else "legacy"
 
 
 def run_audit(
@@ -884,6 +1055,13 @@ VALUE_DISPLAY_NAMES = {
     # price_check
     "JSON_PRICE_MISSING": "JSON价格为空",
     "WAIT_PAGE_PRICE_CHECK": "待页面价格核验",
+    # price_review status (plausibility / sale-unit dimension)
+    "RATIO_ANOMALY": "价格异常待复核(比值)",
+    "DOCUMENT_DISTRIBUTION_ANOMALY": "价格异常待复核(同文档分布)",
+    "UNIT_MISMATCH": "计价单位口径冲突待复核",
+    "UNIT_UNKNOWN": "计价单位未知待复核",
+    "PAGE_PRICE_UNDER_REVIEW": "页面价格待复核",
+    "PRICE_UNDER_REVIEW": "待复核(未比较)",
     # price_vs_customer_check
     "WITHIN_THRESHOLD": "阈值内",
     "HIGHER_THAN_CUSTOMER_PRICE_30": "超过客户价30%",
@@ -1086,6 +1264,8 @@ def _write_record_results_sheet(
     audit_response: Any,
     decisions: list[Any] | None = None,
     control: Any | None = None,
+    *,
+    not_same_highlight: Any | None = None,
 ) -> None:
     sheet = workbook.create_sheet("record_results")
     base_headers = [header for header in headers if header not in RESULT_APPENDED_COLUMNS]
@@ -1102,6 +1282,20 @@ def _write_record_results_sheet(
     if len(record_results) != len(rows):
         while len(record_results) < len(rows):
             record_results.append(None)
+
+    # One authoritative same-document page-price distribution per workbook,
+    # shared by every row's plausibility review.
+    row_page_states = [
+        _compute_page_price_status(row, result)
+        for row, result in zip(rows, record_results)
+    ]
+    document_distributions = build_document_price_distributions(
+        (
+            row.get("vCommodityId") or row.get("documentId"),
+            state["page_price_value"],
+        )
+        for row, state in zip(rows, row_page_states)
+    )
 
     for row_index, (row, info, audit_result) in enumerate(zip(rows, enriched, record_results), start=2):
         merged: dict[str, Any] = {}
@@ -1153,43 +1347,68 @@ def _write_record_results_sheet(
             ):
                 merged[column] = ""
 
-        page_status_info = _compute_page_price_status(row, audit_result)
+        page_status_info = row_page_states[row_index - 2]
         merged["page_price_value"] = page_status_info["page_price_value"]
         merged["page_price_status"] = page_status_info["page_price_status"]
         merged["page_price_source"] = page_status_info["page_price_source"]
 
-        page_vs_check, over_30 = compute_over_30_check(
-            customer_price=info.get("customerPrice"),
+        try:
+            customer_attributes = collect_customer_attributes(row, info)
+        except (TypeError, ValueError):
+            customer_attributes = []
+        distribution = document_distributions.get(
+            str(row.get("vCommodityId") or row.get("documentId") or "")
+        )
+
+        # 页面价格一旦存在/变化，就在同一操作里重算 价格检查/原因/证据/建议/决策，
+        # 不得让爬虫前生成的旧叙述与新的页面价并存（recon R4 A-04/A-09）。
+        effective_result = audit_result
+        if (
+            audit_result is not None
+            and page_status_info["page_price_value"] is not None
+            and str(page_status_info["page_price_status"] or "") in {"OK", "PRICE_IS_ZERO"}
+        ):
+            effective_result = recompute_audit_result_price_columns(
+                audit_result,
+                page_price=page_status_info["page_price_value"],
+                page_price_status=page_status_info["page_price_status"],
+                page_price_source=page_status_info["page_price_source"],
+                customer_attributes=customer_attributes,
+                document_price_distribution=distribution,
+            )
+            if effective_result is not audit_result:
+                merged["price_check"] = effective_result.price_check
+                merged["price_vs_customer_check"] = effective_result.price_vs_customer_check
+                merged["primary_action"] = effective_result.primary_action
+                merged["suggested_actions"] = effective_result.suggested_actions
+                merged["reason"] = effective_result.reason
+                merged["evidence"] = effective_result.evidence
+
+        # 单一价格列计算入口：价格合理性/单位口径复核 + SaaS-vs-客户价 + 变动 + 最终决策
+        price_columns = compute_price_columns(
+            saas_price=parse_decimal(row.get("price")),
             page_price=page_status_info["page_price_value"],
             page_price_status=page_status_info["page_price_status"],
-        )
-        merged["page_vs_customer_check"] = page_vs_check
-        merged["over_30pct"] = over_30
-
-        # SaaS 价 vs 客户价预检（爬虫前就能算）
-        saas_price_for_check = row.get("price")
-        if not isinstance(saas_price_for_check, Decimal):
-            saas_price_for_check = parse_decimal(saas_price_for_check)
-        saas_vs_cust_status, _saas_vs_cust_evidence = compute_saas_price_vs_customer(
             customer_price=info.get("customerPrice"),
-            saas_price=saas_price_for_check,
+            customer_attributes=customer_attributes,
+            document_distribution=distribution,
+            page_price_source=page_status_info["page_price_source"],
         )
-        merged["saas_price_vs_customer"] = saas_vs_cust_status
-
-        # 价格变动（SaaS json 里的价 vs 爬虫拿到的页面价）
-        price_changed_status, _pc_evidence = compute_price_changed(
-            saas_price=saas_price_for_check,
-            page_price=page_status_info["page_price_value"],
-            page_price_status=page_status_info["page_price_status"],
-        )
-        merged["price_changed"] = price_changed_status
-
-        # 综合最终决策
-        merged["final_decision"] = compute_final_decision(
-            saas_vs_customer_status=saas_vs_cust_status,
-            price_changed_status=price_changed_status,
-            over_30pct_value=over_30,
-        )
+        merged["page_vs_customer_check"] = price_columns.columns["page_vs_customer_check"]
+        merged["over_30pct"] = price_columns.columns["over_30pct"]
+        merged["saas_price_vs_customer"] = price_columns.columns["saas_price_vs_customer"]
+        merged["price_changed"] = price_columns.columns["price_changed"]
+        merged["final_decision"] = price_columns.columns["final_decision"]
+        if price_columns.review_required:
+            merged["price_check"] = price_columns.columns["price_check"]
+            if effective_result is None:
+                merged["primary_action"] = WorkflowAction.MANUAL_CHECK
+                merged["suggested_actions"] = [WorkflowAction.MANUAL_CHECK]
+                merged["reason"] = price_columns.price_review.reason
+                merged["evidence"] = list(price_columns.price_review.evidence)
+        elif effective_result is not None:
+            merged["price_check"] = effective_result.price_check
+            merged["price_vs_customer_check"] = effective_result.price_vs_customer_check
 
         # 价格指数管控（公告附件1）：是=可推送，否=直接推送失败
         decision = decisions[row_index - 2] if decisions is not None and row_index - 2 < len(decisions) else None
@@ -1205,12 +1424,23 @@ def _write_record_results_sheet(
         blocked_by_control = decision is not None and decision.controlled == "否" and has_category
         block_fill = _price_index_block_fill(control)
         mark_scope = getattr(getattr(control, "config", None), "mark_scope", "row")
+        not_same_fill = _not_same_highlight_fill(not_same_highlight)
 
-        row_is_over = (
-            over_30 == "TRUE"
-            or saas_vs_cust_status == "SAAS_HIGHER_THAN_CUSTOMER_30"
-            or price_changed_status == "CHANGED"
+        row_is_over = not price_columns.review_required and (
+            price_columns.columns["over_30pct"] == "TRUE"
+            or price_columns.columns["saas_price_vs_customer"]
+            == "SAAS_HIGHER_THAN_CUSTOMER_30"
+            or price_columns.columns["price_changed"] == "CHANGED"
             or page_status_info["page_price_status"] == "PRICE_IS_ZERO"
+        )
+        # 模型判非同款：只标同款结论列和原因列。F 列（互联网标题）与正式表其它
+        # 列保持原色；颜色已在策略加载时校验，绝不复用 F 列审批边界色
+        # （FFC7CE/FFFF00），且不覆盖价格指数拦截色与超高 30% 的整行红。
+        row_is_not_same = (
+            not_same_fill is not None
+            and str(merged.get("title_match_result") or "").strip().upper() == "NOT_SAME"
+            and not blocked_by_control
+            and not row_is_over
         )
         for column_index, header in enumerate(final_headers, start=1):
             cell = sheet.cell(row=row_index, column=column_index)
@@ -1233,6 +1463,8 @@ def _write_record_results_sheet(
                 cell.fill = OVER_30_FILL
             elif header in HIGHLIGHTED_RESULT_COLUMNS:
                 cell.fill = HIGHLIGHT_FILL
+            if row_is_not_same and header in NOT_SAME_HIGHLIGHT_COLUMNS:
+                cell.fill = not_same_fill
 
     sheet.freeze_panes = "A2"
     sheet.auto_filter.ref = f"A1:{get_column_letter(len(final_headers))}{max(len(rows) + 1, 1)}"
@@ -1285,6 +1517,7 @@ def write_audit_workbook(
     audit_response: Any,
     *,
     control: Any | None = None,
+    not_same_highlight: Any | None = None,
 ) -> None:
     if output_path.suffix.lower() not in {".xlsx", ".xlsm"}:
         raise ValueError(f"输出文件必须是 xlsx：{output_path}")
@@ -1303,7 +1536,10 @@ def write_audit_workbook(
     workbook = Workbook()
     summary_counts = _build_summary_counts(audit_response, enriched, decisions, control_context)
     _write_summary_sheet(workbook, summary_counts)
-    _write_record_results_sheet(workbook, headers, rows, enriched, audit_response, decisions, control_context)
+    _write_record_results_sheet(
+        workbook, headers, rows, enriched, audit_response, decisions, control_context,
+        not_same_highlight=not_same_highlight,
+    )
     workbook.save(str(output_path))
 
 
@@ -1327,6 +1563,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--category-id-field", default=DEFAULT_CATEGORY_ID_FIELD)
     parser.add_argument("--request-interval", type=float, default=0.5,
                         help="详情接口每条之间等待秒数，默认 0.5")
+    parser.add_argument(
+        "--same-product-policy",
+        choices=("legacy", "auto", "attributes_binary_v1"),
+        default="legacy",
+        help="一次性入口的同款判定策略：legacy 保持原行为；auto 按 config/same_product_match.json "
+        "与业务日判断；attributes_binary_v1 强制新策略（要求已启用且已生效）",
+    )
+    parser.add_argument(
+        "--business-date",
+        default=None,
+        help="策略生效日判定使用的业务日（YYYY-MM-DD，默认本机当天）",
+    )
     parser.add_argument("--use-model", action="store_true",
                         help="启用 SaaS 标题模型校验（需要 TITLE_MATCH_MODEL_API_KEY/BASE_URL 环境变量）")
     parser.add_argument("--enable-crawler", action="store_true",
@@ -1416,6 +1664,8 @@ def run_main(
     category_id_field: str = DEFAULT_CATEGORY_ID_FIELD,
     request_interval: float = 0.0,
     use_model: bool = False,
+    same_product_policy: str = "legacy",
+    business_date: str | None = None,
     enable_crawler: bool = False,
     crawler_script: Path | None = None,
     crawler_headless: bool = True,
@@ -1437,6 +1687,9 @@ def run_main(
     sleep_func: Any | None = None,
     progress_func: Any | None = None,
 ) -> dict[str, Any]:
+    selected_policy = _resolve_file_entry_policy(same_product_policy, business_date)
+    if selected_policy is not None and not use_model:
+        raise ValueError("新同款策略必须配合 --use-model 使用")
     checkpoint_path = reserve_title_model_checkpoint(output_xlsx) if use_model else None
     mode = _select_input_mode(input_xlsx, input_saas_list_json, input_saas_json, input_customer_json)
     if auto_stbchina_fallback and (
@@ -1520,6 +1773,12 @@ def run_main(
     if not rows:
         raise ValueError(f"输入没有数据行：{source_path}")
 
+    _apply_file_entry_policy(rows, selected_policy)
+    if selected_policy is not None:
+        print(
+            f"[policy] attributes_binary_v1 生效 business_date={business_date or '今天'} "
+            f"version={selected_policy.policy_version}"
+        )
     curl_template = load_curl_file(curl_file) if curl_file is not None else None
     detail_start = time.perf_counter()
     _log_step("detail", f"start rows={len(rows)}")
@@ -1530,6 +1789,7 @@ def run_main(
         category_id_field,
         opener=opener,
         request_interval=request_interval,
+        include_attributes=True if selected_policy is not None else None,
         sleep_func=sleep_func,
         progress_func=progress_func,
     )
@@ -1809,6 +2069,9 @@ def _load_env_file(path: Path) -> dict[str, str]:
         "TITLE_MATCH_MODEL_API_KEY",
         "TITLE_MATCH_MODEL_BASE_URL",
         "TITLE_MATCH_MODEL_NAME",
+        # Provider quota is non-secret and must agree across every entry; the
+        # gate's authoritative shared document is seeded from this value.
+        "TITLE_MATCH_MODEL_PROVIDER_MAX_CONCURRENCY",
     }
     status: dict[str, str] = {}
     if not path.exists() or not path.is_file():
@@ -1904,6 +2167,8 @@ def main(argv: list[str] | None = None) -> int:
             category_id_field=args.category_id_field,
             request_interval=args.request_interval,
             use_model=args.use_model,
+            same_product_policy=args.same_product_policy,
+            business_date=args.business_date,
             enable_crawler=args.enable_crawler,
             crawler_script=args.crawler_script,
             crawler_headless=args.crawler_headless,

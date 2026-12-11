@@ -138,6 +138,11 @@ class BatchSqlResult:
     is_self: Any = None
     spu_id: Any = None
     spu_name: Any = None
+    # WP4 provenance: structured submitted-vs-returned identity comparison for
+    # every matched/conflict decision.  None for missing-row statuses (there is
+    # no returned identity to report).  This field never changes matching: it
+    # is only evidence the harvest path persists for audit/manual review.
+    identity_evidence: Mapping[str, Any] | None = None
 
 
 class BatchSqlResultQueryError(RuntimeError):
@@ -197,31 +202,36 @@ def _canonical_sku(mall: str, value: Any) -> str:
     return text
 
 
-def _urls_match(mall: str, left: Any, right: Any) -> bool:
+def _url_diff(mall: str, left: Any, right: Any) -> tuple[bool, str]:
+    """Compare two result URLs and name the rule that admitted them.
+
+    Matching semantics are byte-identical to the historical ``_urls_match``;
+    the extra rule label is audit evidence only (WP4).
+    """
     left_text = str(left or "").strip()
     right_text = str(right or "").strip()
     if left_text == right_text:
-        return bool(left_text)
+        return bool(left_text), "exact"
     if strict_batch_result_url_match(mall, left_text, right_text):
-        return True
+        return True, "proven_batch_rewrite"
     if mall != "nbdeli" or not left_text or not right_text:
-        return False
+        return False, "none"
     try:
         left_parts = urlsplit(left_text)
         right_parts = urlsplit(right_text)
     except ValueError:
-        return False
+        return False, "none"
     if (
         left_parts.scheme != right_parts.scheme
         or left_parts.netloc != right_parts.netloc
         or left_parts.path != right_parts.path
         or left_parts.fragment != right_parts.fragment
     ):
-        return False
+        return False, "none"
     left_query = left_parts.query.split("&")
     right_query = right_parts.query.split("&")
     if len(left_query) != len(right_query):
-        return False
+        return False, "none"
     for left_item, right_item in zip(left_query, right_query, strict=True):
         if left_item == right_item:
             continue
@@ -235,8 +245,12 @@ def _urls_match(mall: str, left: Any, right: Any) -> bool:
             or _canonical_sku(mall, left_value)
             != _canonical_sku(mall, right_value)
         ):
-            return False
-    return True
+            return False, "none"
+    return True, "nbdeli_numeric_pcs"
+
+
+def _urls_match(mall: str, left: Any, right: Any) -> bool:
+    return _url_diff(mall, left, right)[0]
 
 
 def _matches_identity(mall: str, row: Mapping[str, Any], target: BatchResultTarget) -> bool:
@@ -253,6 +267,104 @@ def _matches_identity(mall: str, row: Mapping[str, Any], target: BatchResultTarg
     return _canonical_sku(mall, target.expected_sku) in sku_values and _urls_match(
         mall, row.get("url"), target.expected_url
     )
+
+
+def _result_sku_values(mall: str, row: Mapping[str, Any]) -> set[str]:
+    return {
+        _canonical_sku(mall, row.get("price_goods_no")),
+        _canonical_sku(mall, row.get("price_sku_id")),
+        _canonical_sku(mall, row.get("goods_no")),
+        _canonical_sku(mall, row.get("sku_id")),
+    }
+
+
+def _identity_evidence(
+    mall: str,
+    target: BatchResultTarget,
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    matched_row: Mapping[str, Any] | None,
+) -> Mapping[str, Any]:
+    """Build the public submitted/returned/diff evidence document.
+
+    Evidence only: the boolean match has already been decided by the unchanged
+    ``_matches_identity`` semantics.  Every returned field is a public product
+    field (execute number / goods_no / sku / title-free URL); no credential,
+    cookie or token ever enters this document.
+    """
+    returned_candidates = [
+        {
+            "execute_number": str(candidate.get("execute_number") or "").strip() or None,
+            "goods_no": str(candidate.get("goods_no") or "").strip() or None,
+            "sku_id": str(candidate.get("sku_id") or "").strip() or None,
+            "url": str(candidate.get("url") or "").strip() or None,
+        }
+        for candidate in candidates[:10]
+    ]
+    submitted = {
+        "mall": mall,
+        "purpose": target.purpose,
+        "execute_number": target.execute_number,
+        "sku": target.expected_sku,
+        "url": target.expected_url,
+    }
+    authoritative = (
+        mall in SUBMITTED_CODE_AUTHORITATIVE_MALLS
+        or target.purpose == PURPOSE_CUSTOMER_PREWARM
+    )
+    if authoritative:
+        accepted = matched_row is not None
+        diff: Mapping[str, Any] = {
+            "candidate_count": len(candidates),
+            "matched_count": 1 if accepted else 0,
+            "sku_match": None,
+            "url_match": None,
+            "url_rule": "submitted_code_authoritative",
+            "identity_rule": "submitted_code_authoritative",
+            "mismatch_fields": [] if accepted else ["candidate_rows"],
+        }
+    else:
+        matched_rule = "none"
+        if matched_row is not None:
+            matched_rule = _url_diff(mall, matched_row.get("url"), target.expected_url)[1]
+        sku_matches = [
+            _canonical_sku(mall, target.expected_sku) in _result_sku_values(mall, candidate)
+            for candidate in candidates
+        ]
+        url_matches = [
+            _url_diff(mall, candidate.get("url"), target.expected_url)[0]
+            for candidate in candidates
+        ]
+        sku_match = any(sku_matches) if candidates else None
+        url_match = any(url_matches) if candidates else None
+        mismatch_fields: list[str] = []
+        if not candidates:
+            mismatch_fields.append("candidate_rows")
+        else:
+            if not sku_match:
+                mismatch_fields.append("sku")
+            if not url_match:
+                mismatch_fields.append("url")
+            if len(candidates) > 1 and matched_row is None:
+                mismatch_fields.append("ambiguous_candidates")
+        diff = {
+            "candidate_count": len(candidates),
+            "matched_count": 1 if matched_row is not None else 0,
+            "sku_match": sku_match,
+            "url_match": url_match,
+            "url_rule": matched_rule,
+            "identity_rule": "exact_identity",
+            "mismatch_fields": mismatch_fields,
+        }
+    return {
+        "schema": "batch-sql-identity-evidence-v1",
+        "purpose": target.purpose,
+        "submitted": submitted,
+        "returned_candidates": returned_candidates,
+        "diff": diff,
+        "verdict": "MATCHED" if matched_row is not None else "IDENTITY_CONFLICT",
+        "review_status": None if matched_row is not None else "MANUAL_REQUIRED",
+    }
 
 
 def _result_price(value: Any) -> Decimal | None:
@@ -328,18 +440,17 @@ def batch_sql_result_to_crawl_result(
         "comment_count": _result_comment_count(result.comment),
         "page_price_source": f"batch_sql:{mall}",
     }
-    if purpose in {
-        PURPOSE_CUSTOMER_PREWARM,
-        PURPOSE_LEGACY_STEP1_MANUAL,
-        PURPOSE_STEP3_NO_PUSH,
-    }:
-        crawl_result.update(
-            {
-                "page_sku_id": str(result.sku_id or "").strip() or None,
-                "page_goods_no": str(result.goods_no or "").strip() or None,
-                "returned_url": str(result.url or "").strip() or None,
-            }
-        )
+    # Provenance is part of the price evidence for every purpose.  Price audit
+    # used to drop it, which made an anomalous page price impossible to trace
+    # back to the exact mall row that produced it (recon R4 A-01).  Adding it is
+    # byte-compatible for the other purposes and purely additive here.
+    crawl_result.update(
+        {
+            "page_sku_id": str(result.sku_id or "").strip() or None,
+            "page_goods_no": str(result.goods_no or "").strip() or None,
+            "returned_url": str(result.url or "").strip() or None,
+        }
+    )
     if not valid_page_price_result(crawl_result):
         raise ValueError("converted batch SQL result violates page-price semantics")
     return crawl_result
@@ -471,6 +582,9 @@ class BatchSqlResultAdapter:
                             "exact SQL result query returned "
                             f"{len(candidates)} candidate rows"
                         ),
+                        identity_evidence=_identity_evidence(
+                            mall, target, candidates, matched_row=None
+                        ),
                     )
                 )
                 continue
@@ -483,10 +597,14 @@ class BatchSqlResultAdapter:
                         diagnostic=(
                             f"exact SQL result identity matched {len(matches)} of {len(candidates)} candidate rows"
                         ),
+                        identity_evidence=_identity_evidence(
+                            mall, target, candidates, matched_row=None
+                        ),
                     )
                 )
                 continue
             row = matches[0]
+            evidence = _identity_evidence(mall, target, candidates, matched_row=row)
             invalid_reason = _invalid_result_reason(row)
             if invalid_reason is not None:
                 results.append(
@@ -494,6 +612,7 @@ class BatchSqlResultAdapter:
                         execute_number=target.execute_number,
                         status=BatchResultStatus.INVALID_RESULT,
                         diagnostic=invalid_reason,
+                        identity_evidence=evidence,
                     )
                 )
                 continue
@@ -510,6 +629,7 @@ class BatchSqlResultAdapter:
                     is_self=row.get("is_self"),
                     spu_id=row.get("spu_id"),
                     spu_name=row.get("spu_name"),
+                    identity_evidence=evidence,
                 )
             )
         return tuple(results)
