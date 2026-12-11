@@ -319,8 +319,9 @@
    `{"status":"ok","service":"cnnc-ops-agent","readonly_mode":true,"db_connected":false,...}`；
    任务 `CNNC-Dashboard-ReadOnly=Running`。
 4. **计划任务**：7 个 `CNNC-*` 全部恢复 Ready/Running；`CNNC-PriceAudit-Incremental` 手动触发一次
-   并正常结束（LastTaskResult=2，与部署前一致，为既有 auth blocker），新代码打印
-   `model_config_effective`（provider_quota=null、effective_concurrency=12、hard_ceiling=256）。
+   并正常结束（LastTaskResult=2，与部署前一致，为既有 auth blocker），19:25 计划触发再次正常结束；
+   新代码打印 `model_config_effective`（provider_quota=null、effective_concurrency=12、
+   hard_ceiling=256）。
 5. **受控真实 Provider 调用（恰好 1 次，无重试）**：从部署树加载生产 `data/model.env`（不打印 key），
    临时 runtime root，`attributes_binary_v1` 单请求：
    - 结果 `SAME`，端到端 1.301 s；
