@@ -59,14 +59,37 @@ jobs:
       # 部分安全测试与生产机绝对路径耦合：适配器对招商局外部工具做 is_file()
       # 存在性预检（测试自身已 monkeypatch _load_module 注入假工具，桩文件永不执行）；
       # 自启 preview 语义测试真实执行 E:\Python314\python.exe 探针。
-      # 本步骤只在 Runner 临时盘构造这两条路径（subst + junction），不触任何外部系统。
+      # 本步骤只在 Runner 临时盘构造生产形状路径（真实 E: 卷 + junction），不触任何外部系统。
+      # 生产代码多处要求真实 E: 盘（crawler root/auth/prewarm/browser/capacity），
+      # subst 会被 Path.resolve() 还原成 D: 而失效，因此这里用 VHD 挂载一个真实 E: 卷。
       - name: Prepare production-shape paths (CI only)
         shell: pwsh
         run: |
           $eRoot = Join-Path $env:RUNNER_TEMP "e_drive"
           New-Item -ItemType Directory -Force $eRoot | Out-Null
-          cmd /c subst E: "$eRoot"
-          if ($LASTEXITCODE -ne 0) { throw "subst E: failed" }
+          $vhd = Join-Path $eRoot 'cnnc-ci.vhd'
+          $diskpart = Join-Path $env:RUNNER_TEMP 'create-e-disk.txt'
+          @(
+            ('create vdisk file="' + $vhd + '" maximum=2048 type=expandable'),
+            ('select vdisk file="' + $vhd + '"'),
+            'attach vdisk',
+            'create partition primary',
+            'format fs=ntfs quick label=CNNC',
+            'assign letter=E'
+          ) | Set-Content -LiteralPath $diskpart -Encoding ASCII
+          & diskpart /s $diskpart
+          if ($LASTEXITCODE -ne 0) { throw "diskpart failed: $LASTEXITCODE" }
+          $volume = $null
+          $deadline = (Get-Date).AddSeconds(90)
+          while ((Get-Date) -lt $deadline) {
+            $volume = Get-Volume -DriveLetter E -ErrorAction SilentlyContinue
+            if ($null -ne $volume -and $volume.FileSystemLabel -eq 'CNNC') { break }
+            Start-Sleep -Seconds 2
+          }
+          if ($null -eq $volume -or $volume.FileSystemLabel -ne 'CNNC') {
+            throw "real E: volume was not ready in time"
+          }
+          New-Item -ItemType Directory -Force 'E:\temp', 'E:\pytest-tmp', 'E:\cnnc-ci-data' | Out-Null
           python -c "from pathlib import Path; p = Path('E:/.A2026/' + '\u62db\u5546\u5c40\u81ea\u52a8\u5efa\u4efb\u52a1' + '/external_tools/crawl_task_tool/auto_crawl_task.py'); p.parent.mkdir(parents=True, exist_ok=True); p.write_text('# CI existence stub: tests monkeypatch _load_module; only the is_file() preflight reads this path.\n', encoding='utf-8'); print('STUB_OK', p.is_file())"
           if ($LASTEXITCODE -ne 0) { throw "external tool stub creation failed" }
           $pyDir = Split-Path -Parent (Get-Command python).Source
@@ -95,12 +118,15 @@ jobs:
       - name: Run critical safety tests
         env:
           PYTHONIOENCODING: utf-8
-          PYTHONUTF8: "1"  # JS harness 输出 UTF-8，避免 cp1252 Runner 上 subprocess 文本解码崩溃
-          # GitHub runner 只有临时 D: 工作区（没有数据盘 E:）；认证状态守卫默认只允许 E:，
-          # 这里显式追加 runner 的 D:。生产不设置该变量，C: 仍被拒绝。
-          CNNC_AUTH_ALLOWED_DRIVES: "D:"
+          PYTHONUTF8: "1"  # JS harness 输出 UTF-8，避免 cp1252 Runner 下 subprocess 文本解码崩溃
+          # 测试的 tmp_path/TEMP 必须落在真实 E: 卷上（生产路径守卫会 resolve 后校验盘符）。
+          TEMP: E:\temp
+          TMP: E:\temp
+          CNNC_AUTH_DATA_DIR: E:\cnnc-ci-data
+          PYTHONPATH: ${{ github.workspace }}
         run: >
           python -m pytest
+          --basetemp=E:\pytest-tmp
           tests/test_canary_scope_gate.py
           tests/test_customer_price_semantics.py
           tests/test_customer_price_projection.py

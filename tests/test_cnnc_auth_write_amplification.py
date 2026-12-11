@@ -158,17 +158,6 @@ def test_auth_data_override_shared_and_c_drive_rejected(tmp_path, monkeypatch):
             get_auth_data_dir(tmp_path)
 
 
-def test_auth_allowed_drives_extends_e_drive_for_ci_only(monkeypatch):
-    """CI may add its ephemeral runner drive; the E: default and C: ban stay."""
-    from scripts.cnnc_auth_paths import _allowed_drives
-
-    monkeypatch.delenv('CNNC_AUTH_ALLOWED_DRIVES', raising=False)
-    assert _allowed_drives() == {'E:'}
-    monkeypatch.setenv('CNNC_AUTH_ALLOWED_DRIVES', 'd:')
-    assert _allowed_drives() == {'E:', 'D:'}
-    assert 'C:' not in _allowed_drives()
-
-
 def test_repeated_failure_keeps_original_cooldown_evidence(tmp_path):
     def harvest(**kw):
         raise core.CnncAuthError(core.CnncAuthStatus.OC_NOT_CAPTURED, 'fixture')
