@@ -96,6 +96,9 @@ jobs:
         env:
           PYTHONIOENCODING: utf-8
           PYTHONUTF8: "1"  # JS harness 输出 UTF-8，避免 cp1252 Runner 上 subprocess 文本解码崩溃
+          # GitHub runner 只有临时 D: 工作区（没有数据盘 E:）；认证状态守卫默认只允许 E:，
+          # 这里显式追加 runner 的 D:。生产不设置该变量，C: 仍被拒绝。
+          CNNC_AUTH_ALLOWED_DRIVES: "D:"
         run: >
           python -m pytest
           tests/test_canary_scope_gate.py
