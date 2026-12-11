@@ -1,12 +1,18 @@
 # CAPACITY_10K — 10,000-row capacity model, offline lab and verdict
 
 - 日期：2026-12-10（Asia/Shanghai）
-- 产品树：`fix/phase1-capacity-evidence-20261210`（基线 `ca1f8f7`；生产快照 `380ec48`）
+- 产品树：历史实验分支 `fix/phase1-capacity-evidence-20261210`（基线 `ca1f8f7`；生产快照 `380ec48`）；
+  当前代码口径工作树 `fix/cnnc-throughput-stability-20261210`（见 §3）
 - 容量判定：**`CNNC_10K_CAPACITY_VERDICT=NOT_READY`**
 - 配套离线实验台：`tools/capacity_lab/`（离线、无网络、无生产库）
-- 证据与结果：`E:\.A中核运维\_run\cnnc-phase1-fixes-20261210\capacity\20261210T-c12-candidate\`
+- 证据与结果（历史实验）：`E:\.A中核运维\_run\cnnc-phase1-fixes-20261210\capacity\20261210T-c12-candidate\`
 - 独立事实底稿：`_run\cnnc-phase1-fixes-20261210\recon\R6_capacity.md`
 - 爬虫任务模型重算：同目录 `production-model\`
+
+> **2026-12-11 Issue #55 口径更新**：当前产品代码（工作树
+> `fix/cnnc-throughput-stability-20261210`）的模型并发硬上限是 **256**，有效并发由单点 resolver
+> 解析（见 §3）。本文 §4/§5/§10/§11 中的 C=12 数字来自旧实验分支
+> `20261210T-c12-candidate`，仅为**历史实验数据**，不是当前产品合同，也不代表当前候选配置。
 
 > 本文件是**容量模型 + 离线实验台说明**。所有“实测”数字均标注来源；
 > 所有外部边界延迟（模型/上游/DETAIL/招商局）在没有授权隔离 Provider 实测前
@@ -38,7 +44,7 @@
    每行 3 个 SQLite 事务（实测 49.90 → 38.22 ms/行，≈26 行/s），本轮未合并事务，
    不宣称生产 tick 达到 50 行/s。详见 §15 与
    `docs/audits/ISSUE55_MODEL_PERSISTENCE_20261210.md`。
-4. **即使按 C=256 投影**，10K 全完成仍需 ~94 min，因为 DETAIL 串行
+4. **即使按旧敏感性 C=256 投影**（历史口径，§10），10K 全完成仍需 ~94 min，因为 DETAIL 串行
    3,550 s（59 min）和 submit 1,146 s（19 min）才是那时的主墙；
    “提高并发就能 40min”不成立。
 5. **爬虫任务数量旧外推 470 错误**：318 是 38 个快照的累计任务数；
@@ -71,51 +77,115 @@
 
 ---
 
-## 3. P0：并发模型纠正（本轮最重要）
+## 3. 并发模型口径（2026-12-11 按当前代码重写）
 
-修复前：
+> 本节原稿来自旧分支 `ca1f8f7`/`a4eb8c7`，曾把 `MAX_CONCURRENCY` 写成 12 并称"产品硬上限，
+> 构造期强制"。Issue #55 已确认 12 是该整改提交自造的钳制：部署中的生产快照 `380ec48` 为
+> `MAX_CONCURRENCY = 256`，且从未有 Provider 配额/RPM/429 证据支持 12。旧正文作废；
+> §4/§5/§10/§11 的 C=12 数字只作为**历史实验数据**保留（旧分支
+> `20261210T-c12-candidate`），不是当前产品合同。当前口径以本工作树
+> `fix/cnnc-throughput-stability-20261210` 代码为准，分五个不得混写的层面。
 
-| 位置 | 值 |
-|---|---:|
-| `same_product_match_policy.MAX_CONCURRENCY` | 12 |
-| `LatencyProfile.model_concurrency` | 256 |
-| `run_capacity` conservative/optimistic | 256 |
-| `lab._tick_config` 意图 | `model_max_concurrency=1` |
-| 实际 engine worker | `min(policy 256, hard 12)` = **12** |
-| 每次调用虚拟耗时 | `L / 256` |
+### 3.1 五个必须分开的并发口径
 
-实际虚拟模型时间 = `N*L/256`，而 C=12 的正确吞吐 = `N*L/12`，
-**低估 21.33 倍**；同时 12 个真实 worker 又并发推进虚拟时钟，
-属于重复计算并发收益。
+| 口径 | 当前值 / 代码事实 | 说明 |
+|---|---|---|
+| (a) 产品策略硬上限 | `same_product_match_policy.MAX_CONCURRENCY = 256`；`SameProductPolicy.__post_init__` 只接受 `1..256`；`config/same_product_match.json` 的 `max_concurrency = 256`；`model_execution_gate.HARD_MODEL_MAX_CONCURRENCY = MAX_CONCURRENCY` | 代码常量，任何策略/部署配置都不能超过；**256 是上限，不是"Provider 已承诺可承受 256"** |
+| (b) Provider 配额 | `TITLE_MATCH_MODEL_PROVIDER_MAX_CONCURRENCY`（进程环境或 `data/model.env`；未设置=未知/不额外限制）；`provider_concurrency_quota()` 只降不升，非法/非正值启动即失败。首个显式值原子创建该 Provider scope 的权威 `provider_quota.json`，后续显式值不一致 fail closed，未显式设置则采用共享值 | 未经授权隔离实测前保持 `LIVE_PROVIDER_NOT_VERIFIED` |
+| (c) 单点 resolver 的有效并发 | `model_execution_gate.resolve_concurrency(configured, provider_quota)` = `max(1, min(configured, quota 或 256))`。增量 tick 是**两段解析**：①启动时 `_runtime_model_max_concurrency_from()` 用 `TITLE_MATCH_MODEL_MAX_CONCURRENCY`（进程环境 > `data/model.env` > 默认 256；显式 >256/≤0/非整数**启动即失败**）解析出 `effective_config.effective_concurrency` 并打印 `model_config_effective`；②`run_incremental_tick` 在 MODEL 阶段前调用 `_config_for_policy`（`app/workflows/incremental_price_audit.py:2844`），二进制策略下把 `config.model_max_concurrency` 改写为 `min(policy.max_concurrency, 256, model_worker_limit 或 256)`，其中 `policy.max_concurrency` 来自批次契约 `config/same_product_match.json`（当前 256）。③`ModelExecutionGate._configured_limit` 由同一 resolver 解析，实际在途 = `min(configured_limit, durable 429 ramp_limit)` | 有效值 = `min(configured, Provider 配额, 256)`；**权威生效值 = 启动 stderr 的 `model_config_effective {...}` 行 + 实际批次 policy**。生产默认 `attributes_binary_v1` 路径下，`TITLE_MATCH_MODEL_MAX_CONCURRENCY` 只是启动日志/TickConfig 初始值，会在 MODEL 阶段前被策略契约的 `max_concurrency`（config 文件 256）覆盖——因此**不能用它把 binary tick 降到 12**（既有行为，见架构文档剩余风险）。进程级 bound 之外还有跨进程共享槽位（由 Provider scope 的权威配额文档决定，默认 256，见 §3.1 末注与 `docs/architecture/MODEL_CONCURRENCY_BOUNDARY.md`）；256 是多个入口合计的共享硬上限，不是每个进程各 256 |
+| (d) 实际 Python worker 数 | 增量 tick：`app/workflows/incremental_price_audit.py::_stage_model_batches` 的并发 = `min(config.model_max_concurrency, 批次数, 256)`，用显式 `threading.Thread` 起 worker；`config.model_max_concurrency` 最终由 (c) 第②步的二进制策略值写入（生产 = 256），`config.model_batch_size` 恒为 1（`incremental_audit_runtime._runtime_model_batch_size()` 只校验历史键并固定返回 1） | 生产 tick 的 HTTP worker 数 = min(策略 max_concurrency, 256)（再被 429 ramp 压低）；每次 HTTP 只判断一对标题。`drain-only`/`harvest-only` 的 `effective_concurrency=1 / effective_batch_size=10` 仅存在于 lifecycle-only 分支，该分支从不调用模型 |
+| (e) 容量实验台虚拟吞吐假设 | `LatencyProfile.model_concurrency` 当前默认 **256**；`run_capacity.py` 的 `conservative` / `optimistic` / `ceiling-256` 三个 profile 全是 **C=256**；`model_timing_mode = aggregate_throughput_projection`；每次虚拟调用记 `L/256`；`lab._tick_config` 设 `model_max_concurrency=1`、`model_worker_limit=1` | 这是**单 worker + L/C 的聚合吞吐投影**，不是真实并行测量；C=12 只是 §4/§5/§10 的历史运行，不是当前候选 |
 
-修复后：
+2026-12-10 生产部署的运行时 `data/model.env` 观测到 `TITLE_MATCH_MODEL_MAX_CONCURRENCY=12`：
+这是**部署调参数据**，不是产品硬上限。注意在当前代码的二进制策略路径下，该值只是启动日志 /
+`TickConfig` 初始值：MODEL 阶段前会被 `_config_for_policy` 用批次策略 `max_concurrency`
+（`config/same_product_match.json` 当前 256）覆盖，所以该部署 tick 的实际模型阶段 bound 是
+**256**（未设置 Provider 配额时），不是 12；历史实验 C=12 与该值无关。任何时刻的权威有效值要同时
+核对启动日志 `model_config_effective` 与实际批次策略，不能只看其中一个（`data/model.env` 被
+gitignore，本工作树不包含该文件，观测来自 2026-12-10 生产部署，未在本轮离线复核）。
 
-```text
-policy.max_concurrency        = 12   # 产品硬上限，构造期强制
-config.model_worker_limit     = 1    # 实验执行 worker（串行）
-profile.model_concurrency     = 12   # 聚合吞吐假设 C
-每次调用虚拟耗时              = L / 12
-capacity_model.timing_mode    = aggregate_throughput_projection
-capacity_model.is_real_parallel_measurement = false
-```
+**跨进程补充（2026-12-11 最终收口轮）**：上述 resolver 只决定**单个进程**的有效并发；生产可同时运行
+计划任务 tick 与人工一次性文件入口等不同进程，因此 `ModelExecutionGate` 的 admission 还在权威协调根
+`<coordination root>/_model_gate/<provider-scope>/` 通过既有 `ProcessLock` 申请跨进程共享槽位，进程异常
+退出由操作系统释放。共享槽位数由该 Provider scope 的权威 `provider_quota.json` 决定（默认 256）；
+未显式设置 Provider 配额时共享上限即 256 代码硬上限。不同业务日期共享同一池；不同 Provider 使用不同
+槽位目录，不会错误共用配额。每个进程仍只按自己的 bound 放行（生产 binary tick 可到 256，文件入口 ≤4，
+`recover-model` 串行），tick 与文件入口合计受同一上限约束；它们不是可相加的独立额度（不是 256+4=260）。
+Provider 配额可来自进程环境或 `data/model.env`；首个显式值成为 scope 权威，后续显式值不一致一律
+fail closed，未显式设置则采用共享值；变更须在无在途槽位时走 `set_provider_quota()`，旧值进程重启前
+下一次 admission 会 fail closed。详见 `docs/architecture/MODEL_CONCURRENCY_BOUNDARY.md`。
 
-- `SameProductPolicy.__post_init__` 现在拒绝任何 >12 的直接构造，
-  `build_binary_policy()` 不再吞掉构造错误。
-- `LatencyProfile` 默认 12；C=256 必须 `unverified_sensitivity=True`，
-  且只能得到 `NOT_VERIFIED_SENSITIVITY`，不能作为候选判定。
-- 这是**单 worker + L/C 的聚合吞吐投影**，不是真实并行执行测量。
-  若将来改为真实 12 worker 模拟，必须每个请求记完整 L，由并发调度器
-  计算墙钟，不得再除以 12；本实验台未采用该模型。
+### 3.2 `model_worker_limit = 1` 是什么（不是产品硬上限）
 
-TDD：新增 `tests/capacity/test_capacity_evidence_contract.py`（8）+
-`tests/capacity/test_capacity_crawl_grouping.py`（4）；
-RED 10 failed / 2 passed → GREEN 15 passed。
+- `TickConfig.model_worker_limit` 是**容量实验台的执行上限**：lab 用单 worker 推进虚拟时钟，每次调用只
+  记 `L/C`；若再放 C 个真实 worker，会把同一份并发收益计算两次。因此
+  `tools/capacity_lab/lab.py::_tick_config` 显式设 `model_worker_limit=1`。**它不是产品模型硬上限**，
+  生产 tick 不设置它（`None`）。
+- `TickConfig` 的 dataclass 默认 `model_max_concurrency=1` / `model_batch_size=10` 只服务直接构造或旧
+  调用；`run_runtime_command` 会用 (c)/(d) 覆盖为
+  `model_batch_size=effective_model_config["batch_size"]`（=1）和
+  `model_max_concurrency=effective_model_config["effective_concurrency"]`。
+- `SameProductPolicy` 只约束 `max_concurrency` ≤ 256；`build_binary_policy()` 不再吞构造错误；
+  lab 用 `min(profile.model_concurrency, 256)` 构造 policy。
+
+### 3.3 当前容量实验台是 C=256 聚合投影，不是 C=12
+
+- 当前 `lab.py` 三个 profile 的 `profile.model_concurrency` 都是 256，因此当前候选是 **C=256 聚合投影**：
+  `policy.max_concurrency = min(256, 256) = 256`，每次虚拟调用 `L/256`，`is_real_parallel_measurement=false`。
+- 旧分支 `20261210T-c12-candidate` 的 C=12 数字（§4/§5/§10 表格）只作**历史实验对照**保留；
+  不要把 C=12 当作当前候选、产品合同或生产有效并发。
+- 真实并发证据只看 `tools/capacity_lab/real_concurrency.py`（真实线程 + loopback 假 Provider；256 档
+  0/512 错误、Provider 观测在途 256、140.5 QPS，见 §15）；真实 Provider/招商局仍未验证。
+
+### 3.4 仓库范围并发提及分类（grep 覆盖 `MAX_CONCURRENCY = 12`、`max_concurrency = 12`、`model_concurrency = 12`、`C=12`、`并发为1`、`concurrency=1`、`concurrency=4`）
+
+| 命中 | 分类 | 结论 |
+|---|---|---|
+| 旧 §3（本节已替换）：`policy.max_concurrency = 12   # 产品硬上限` | **retired product limit** | `ca1f8f7` 自造、已被 Issue #55 推翻；当前代码中不存在 |
+| 旧 §3（本节已替换）：`profile.model_concurrency = 12` / 每次 `L/12` | **historical experiment assumption** | 旧实验台被钳到 12 的聚合投影；当前 lab 默认/候选为 C=256 |
+| 本文 §4/§5/§10/§11 的 C=12 表（本次保留） | **historical experiment data** | 来自旧分支 `20261210T-c12-candidate`；已逐节标注"历史实验"；不构成当前合同 |
+| `TESTING.md:92` "旧文档中的 C=12 ... 已作废" | **historical reference** | 明确标注作废，与当前口径一致 |
+| `app/workflows/incremental_price_audit.py::TickConfig.model_worker_limit` 旧注释"aggregate C=12 throughput projection / 12 real workers" | **stale current-code comment（已修正为无行为变更的 C=256 表述）** | 旧注释与 §3.3 当前实验台 C=256 矛盾；本轮只改注释，不改容量实验行为 |
+| `docs/audits/ISSUE55_THROUGHPUT_STABILITY_20261210.md:23` `MAX_CONCURRENCY = 12` | **historical evidence** | 审查记录中该值被判 DROP；不是当前配置（该文件不在本轮编辑范围） |
+| `STEP_1_INCREMENTAL_SCHEDULER.md` 旧句 "模型批次基线是 10、并发为 1" | **stale mixed claim（已修正）** | 批大小恒 1（单 target）；并发由 (c) 决定；1/10 只属于 lifecycle-only 分支 |
+| `tools/capacity_lab/lab.py::_tick_config` `model_max_concurrency=1`、`model_worker_limit=1` | **capacity-lab executor limit** | 单 worker 虚拟时钟，避免 L/C 与真实 worker 双计；不是产品上限 |
+| `tools/capacity_lab/doubles.py::build_binary_policy(max_concurrency: int = 12)` 默认值（仅 fault scenario 一处无参调用） | **capacity-lab stale default** | 主 lab 路径显式传 256；该默认值只影响旧 fault scenario 构造，不改变当前候选口径。`LatencyProfile` 旧 docstring 中"产品硬上限 (12)"的错误描述已在本轮按当前代码更正（仅注释，无行为变更） |
+| `tools/capacity_lab/run_capacity.py --day-cap-seconds` 旧 help "C=12 10K/12K need ~3-3.6h" | **stale capacity-lab help（已修正）** | 帮助文本只描述默认 9h 上限；删除 C=12 历史假设，默认值不变 |
+| `app/workflows/incremental_price_audit.py::TickConfig` 默认 `model_max_concurrency=1` / `model_batch_size=10` | **direct-call default（非生产生效值）** | 生产由 `run_runtime_command` 以 (c)/(d) 覆盖 |
+| `tests/test_same_product_binary_policy.py` 用 `TickConfig(model_max_concurrency=12, model_batch_size=10)` 作 fixture 断言 policy 上限覆盖 | **test fixture（不是产品配置）** | 用于证明 policy 的 `max_concurrency`（测试内为 4）优先于任意 TickConfig 请求值；产品代码无 12 |
+| `app/services/incremental_audit_runtime.py` `_runtime_model_batch_size()` 恒返回 1 | **current effective config** | 每次 HTTP 单 target；历史 tuning 键只校验不生效 |
+| `app/services/incremental_audit_runtime.py` `_runtime_model_max_concurrency_from()` = `min(配置, Provider 配额, 256)` | **startup / TickConfig 初始值（binary policy 下被覆盖）** | 配置超 256 启动失败并打印 `model_config_effective`；二进制策略在 MODEL 阶段前由 `_config_for_policy` 改写为策略值（见下一行） |
+| `app/workflows/incremental_price_audit.py::_config_for_policy` 对二进制策略采用 `min(policy.max_concurrency, 256, model_worker_limit 或 256)` | **current effective config（binary policy 生产生效）** | 生产 `attributes_binary_v1` tick 的模型阶段 bound 由此决定；`policy.max_concurrency` 来自 `config/same_product_match.json`（256）；该覆盖使 `TITLE_MATCH_MODEL_MAX_CONCURRENCY` 不能单独降低 binary tick 并发（既有行为，记录为剩余风险） |
+| 生产部署 `data/model.env` 的 `TITLE_MATCH_MODEL_MAX_CONCURRENCY=12`（2026-12-10 观测） | **deployment tuning（binary policy 下不生效）** | 只进入启动日志/TickConfig 初始值，随后被策略契约 256 覆盖；不是产品硬上限，也不是本文历史实验 C=12 |
+| `app/services/model_execution_gate.py::resolve_concurrency()` = `min(requested, quota, 256)` | **current effective config** | tick/文件入口/CLI 共用同一 resolver；429 ramp 可再降低在途 |
+| `STEP_1_PRICE_AUDIT.md` 审计入口 `TITLE_MATCH_MODEL_CONCURRENCY='4'` | **independent entry thread limit** | work_01 一次性文件入口线程上限 4（`TITLE_MODEL_CONCURRENCY_MAX=4`，env 只降不升）；不是产品硬上限，每次 HTTP 仍过进程级 gate |
+| `app/workflows/work_01_saas_approval_json_audit.py::_title_model_concurrency()` 硬上限 4 | **independent entry thread limit** | 默认 4；env 1..4，>4 钳到 4 |
+| 历史 work_01 "分批 30 条 → 并发 12 批"（`docs/cnnc_price_data_fetch_guide.md`、`docs/CNNC_PRICE_AUDIT_DATA_GUIDE.md`、`docs/handoff/CURRENT_STATE.md` 等历史资料） | **retired independent-entry batch config** | 当前 work_01 强制单 target、文件入口线程 ≤4；这些是历史资料而非当前契约 |
+| `ISSUE55_HARVEST_CONCURRENCY_*.md` / `ISSUE55_THROUGHPUT_STABILITY_*.md` 的 `read_concurrency=1` | **unrelated** | 招商局 batch-harvest 只读 lane（1..3，默认 3）的串行对照，不是模型并发 |
+| `tests/**/*.py` 中 `concurrency=1/4` 形式的测试关键字参数（如并行 batch 测试 fixture） | **test fixture（不是生产配置）** | 只用于构造测试场景；生产模型并发由 resolver/批次策略/共享槽位决定，与此无关 |
+| 本文 §1/§15 `real_concurrency.py` 的 4→4、12→12、…、128→128、256→256 档位 | **historical/current real measurement evidence** | 真实线程实测的档位与观测在途值，不是配置、上限或产品合同 |
+| §10 "旧实验台 12 worker + L/256" | **historical experiment setup** | 旧实验台的 worker 数，不是当前 lab（当前 lab 用 1 个虚拟 worker + L/256）也不是产品 worker |
+| 其他 1/4/12：`--crawler-concurrency 3`、`--zhaoshang-concurrency 6`、`--zs-wait-concurrency 6`、DETAIL 4/8 并发测试、2–4 个 submit POST worker、`12支/盒` 包装示例、`12:00`/`2026-12-10` 日期 | **unrelated** | 多站爬虫/招商等待线程/DETAIL 方案/提交 worker/包装数量/时间，不是模型并发 |
+
+> 旧 §3 的 TDD 记录（`tests/capacity/test_capacity_evidence_contract.py`、
+> `tests/capacity/test_capacity_crawl_grouping.py`）仍对应当前实验台契约，测试本身未删除。
+>
+> grep 说明（复核范围：`docs/**/*.md`、`app/**/*.py`、`scripts/**/*.py`、`tools/**/*.py`；关键字
+> `MAX_CONCURRENCY = 12`、`max_concurrency = 12`、`model_concurrency = 12`、`C=12`、`并发为1`、
+> `concurrency=1`、`concurrency=4`）：`concurrency=4` 在 *.md 中没有命中，等价配置是
+> `TITLE_MATCH_MODEL_CONCURRENCY='4'`（独立文件入口线程上限，见上表）；`并发为1` 在修正后
+> 只出现在本节分类表内；`C=12` 的其余命中全部已归类：本文历史实验/已作废说明、已标注的历史资料，
+> 或本轮已更正的两条 current-code 注释/help 文本。不存在未解释的 C=12 当前产品合同描述。
 
 ---
 
-## 4. C=12 正式离线结果
+## 4. C=12 历史实验正式离线结果（历史实验，非当前候选）
 
-运行：
+> 本节数字来自旧分支 `ca1f8f7`（证据目录 `20261210T-c12-candidate`）的 C=12 聚合投影，
+> 仅作为历史对照保留。当前工作树的 `--profile conservative` 是 C=256 聚合投影（§3.3）；
+> 这里的 C=12 不是当前候选、不是产品合同，也不是生产有效并发。
+
+历史复现记录（旧分支）：
 
 ```powershell
 python tools\capacity_lab\run_capacity.py `
@@ -158,7 +228,10 @@ python tools\capacity_lab\run_capacity.py `
 
 ---
 
-## 5. 模型吞吐与 40 min 可行性
+## 5. 历史实验：C=12 假设下的模型吞吐与 40 min 可行性
+
+> 历史实验口径（C=12，`20261210T-c12-candidate`）。当前 lab 候选是 C=256 聚合投影（§3.3），
+> 生产有效并发由单点 resolver 决定（§3.1(c)）。以下结论只适用于 C=12 历史假设。
 
 ```text
 T_model = N_calls × L / C
@@ -185,6 +258,10 @@ QPS_req  = N_calls / T
   2. 改变模型契约（batch_size=1 → 有等价性证明的批量），需业务/架构批准；
   3. 接受跨窗口/多日续跑，不再宣称“40 min 完整”。
 - 缓存/去重只能省 34/10,000 行（0.34%），不改变数量级。
+
+> 以上均为 C=12 历史假设下的结论。当前 lab 的 C=256 聚合投影下模型阶段不再是主墙
+> （§10 旧敏感性表：C=256 模型 193.3 s，但 DETAIL 59 min + submit 19 min，40 min 仍不成立）；
+> 历史 C=12 结论不能再用来描述当前候选。
 
 ---
 
@@ -290,21 +367,24 @@ DETAIL 超时/提交超时/响应丢失/长任务/丢失回调/重复任务与�
 
 ---
 
-## 10. C=256 历史敏感性（未验证，不是候选）
+## 10. 历史敏感性对照（旧实验台，历史；不是当前候选）
 
-来源：修复前 `20261210T-final-frozen`（旧实验台，12 worker + L/256）。
-仅用于说明“即使放宽到 256，40 min 仍不成立”，不得作为候选配置。
+> 本节全部数字来自旧实验台的历史运行：C=12 为 `20261210T-c12-candidate`，C=256 为修复前
+> `20261210T-final-frozen`（旧实验台 12 worker + L/256）。它们只回答"旧假设下 40 min 是否成立"，
+> 不是当前候选配置，也不是生产合同。当前容量实验台候选假设是 C=256 聚合投影（§3.3），
+> 但 `LIVE_PROVIDER_NOT_VERIFIED` 不变。
 
-| 配置 | 10K 40min 出表 | 10K 全完成 | 模型阶段 | DETAIL | submit | 判定 |
+| 配置（历史） | 10K 40min 出表 | 10K 全完成 | 模型阶段 | DETAIL | submit | 判定 |
 |---|---:|---:|---:|---:|---:|---|
-| C=12 候选 | 69 | 11,050.6 s | 4,123.8 s | 3,549.6 s | 1,237.2 s | NOT_READY |
-| C=256 敏感性（旧） | 662 | 5,651.8 s | 193.3 s | 3,549.6 s | 1,146.4 s | NOT_VERIFIED_SENSITIVITY |
+| C=12 旧候选（历史实验） | 69 | 11,050.6 s | 4,123.8 s | 3,549.6 s | 1,237.2 s | NOT_READY（历史判定） |
+| C=256 旧敏感性（历史实验） | 662 | 5,651.8 s | 193.3 s | 3,549.6 s | 1,146.4 s | NOT_VERIFIED_SENSITIVITY |
 
-- C=256 下模型只需 3.2 min，但 DETAIL 59 min + submit 19 min，
-  40 min 仍不成立；旧 662 行不是“模型解决”。
-- C=256 的 Provider 配额、429、持续并发均无证据；不得重新配置为 256。
+- 旧 C=256 灵敏度下模型只需 3.2 min，但 DETAIL 59 min + submit 19 min，40 min 仍不成立；
+  旧 662 行不是"模型解决"证据。
+- C=256 的 Provider 配额、429、持续并发仍未验证（`LIVE_PROVIDER_NOT_VERIFIED`）：256 是当前代码
+  硬上限/默认假设，不能据此宣称生产已可承受 256；但也不能再把 256 说成"不得配置"的产品限制。
 - 若按修复后的 109 任务重算 submit，约 +91 s，全完成约 5,743 s；
-  未重跑，标记 `RECOMPUTED_FROM_OLD_EVIDENCE`。
+  未重跑，标记 `RECOMPUTED_FROM_OLD_EVIDENCE`（历史重算）。
 
 ---
 
@@ -318,7 +398,8 @@ DETAIL 超时/提交超时/响应丢失/长任务/丢失回调/重复任务与�
 - 预算/deadline/幂等/恢复/重复任务/发布中断/并发竞争。
 - 18 项故障注入的可执行不变量。
 - SQLite 大小/WAL/page/integrity；CPU/RSS/线程峰值。
-- C=12 数学吞吐与 40 min 可行性。
+- C=12 历史实验的数学吞吐与 40 min 可行性（历史实验，非当前候选）；当前代码的 C=256
+  聚合投影见 §3/§10（仍非真实并行测量）。
 
 ### 11.2 必须授权隔离实测
 
@@ -363,6 +444,10 @@ E:\Python314\python.exe -B tools\capacity_lab\run_capacity.py `
 E:\Python314\python.exe -B -m pytest tests\capacity -q
 E:\Python314\python.exe -B -m pytest tests\test_model_scheduler_gate.py -q
 ```
+
+> 以上是旧分支 C=12 历史复现记录。在当前工作树 `fix/cnnc-throughput-stability-20261210`
+> 直接执行同一 `--profile conservative` 得到的是 **C=256 聚合投影**（§3.3），不是 C=12；
+> 复现当前口径时请把 `PYTHONPATH`/`Set-Location` 指向当前工作树并使用新的输出目录。
 
 ---
 
@@ -410,4 +495,5 @@ E:\Python314\python.exe -B -m pytest tests\test_model_scheduler_gate.py -q
    `docs/audits/ISSUE55_THROUGHPUT_STABILITY_20261210.md` §7-§15。
 7. 仍未验证：真实 Provider / 真实招商局 / 生产库均未发压或写入；
    `LIVE_PROVIDER_NOT_VERIFIED` / `LIVE_REMOTE_NOT_VERIFIED` 保持不变。
-   本文 §4-§10 的 C=12 结果保留为历史对照，不再代表当前产品合同。
+   本文 §4-§10 的 C=12 结果保留为历史对照，不再代表当前产品合同；当前并发口径
+   （256 上限 + 单点 resolver + 部署调参）见 §3。

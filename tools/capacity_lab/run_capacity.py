@@ -109,8 +109,7 @@ def parse_args(argv=None):
     parser.add_argument("--no-scenarios", action="store_true", help="skip the 18 fault scenarios")
     parser.add_argument("--keep-temp", action="store_true", help="keep temporary SQLite databases")
     parser.add_argument("--day-cap-seconds", type=float, default=9.0 * 3600.0,
-                        help="simulated day wall cap for full completion (default 9h; "
-                             "C=12 10K/12K need ~3-3.6h)")
+                        help="simulated day wall cap for full completion (default 9h)")
     parser.add_argument("--sequential", action="store_true",
                         help="run the row sizes in one process (default: one parallel process per size)")
     parser.add_argument("--_single", type=int, default=None, help=argparse.SUPPRESS)

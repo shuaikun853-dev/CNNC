@@ -147,25 +147,48 @@ powershell -NoProfile -File scripts\register_incremental_price_audit_tasks.ps1 `
 
 ### 模型吞吐调参(可选,2026-08-28 Review Round 2 收口;Round 3 拆分两世界键名)
 
-增量 STEP_1 有界并发模型批处理(tick 内 MODEL 阶段)支持两个可选调参键:
+增量 STEP_1 有界并发模型批处理(tick 内 MODEL 阶段)支持以下可选调参键:
 
 | 键 | 默认 | 生效位置与优先级 |
 |---|---|---|
-| `TITLE_MATCH_MODEL_MAX_CONCURRENCY` | 256（代码硬上限；受 Provider 配额约束） | 进程环境变量 > `data/model.env` > 默认;只作用于增量流水线 |
-| `TITLE_MATCH_MODEL_PROVIDER_MAX_CONCURRENCY` | 未设置（不限额） | **仅进程环境变量**；Provider 契约配额，只降不升；有效并发 = `min(MAX_CONCURRENCY, Provider 配额, 256)` |
+| `TITLE_MATCH_MODEL_MAX_CONCURRENCY` | 未设置时默认 256（代码硬上限；受 Provider 配额约束） | 进程环境变量 > `data/model.env` > 默认;只作用于增量流水线；配置值 >256/≤0/非整数启动即失败。注意：该值先写入 `TickConfig` 并出现在 `model_config_effective`，但生产 `attributes_binary_v1` 路径在 MODEL 阶段前由 `_config_for_policy` 改用批次策略的 `max_concurrency`（`config/same_product_match.json`，当前 256），本键不能单独把 binary tick 降并发（既有行为，见 `docs/architecture/MODEL_CONCURRENCY_BOUNDARY.md` 剩余风险） |
+| `TITLE_MATCH_MODEL_PROVIDER_MAX_CONCURRENCY` | 未设置（不限额） | 进程环境变量 > `data/model.env`（tick/closeout/`audit_saas_excel_file.py` 会读取并导出）；Provider 契约配额，只降不升；有效并发 = `min(配置值, Provider 配额, 256)`。首次显式值成为该 Provider scope 的权威 `provider_quota.json`；其他入口显式值不一致时 fail closed，未显式设置则采用共享值。变更须停入口、无在途槽位后走 `set_provider_quota()` |
 | `ZHAOSHANG_BATCH_HARVEST_READ_CONCURRENCY` | 3 | 进程环境变量 > 默认；只允许 1..3；非法值启动即失败；只作用于 batch-bridge harvest 的**只读**段（progress/probe/SQL 结果读取），创建/提交/priority 写保持串行 |
-| `TITLE_MATCH_MODEL_INCREMENTAL_BATCH_SIZE` | 10（实际派发仍固定单 target） | 进程环境变量 > `data/model.env` > 默认;增量专属键,work_01 不识别 |
+| `TITLE_MATCH_MODEL_INCREMENTAL_BATCH_SIZE` | 未设置（无论取值，实际派发都强制单 target=1） | 进程环境变量 > `data/model.env` > 默认;仅校验正整数、不改变批大小;增量专属键,work_01 不识别 |
 
 要点:
 
-* 这两个键是 **optional runtime tuning**,不属于"API_KEY/BASE_URL/MODEL_NAME 三键必须齐"的 required 配置门;缺省完全合法。
+* 这些调参键是 **optional runtime tuning**,不属于"API_KEY/BASE_URL/MODEL_NAME 三键必须齐"的 required 配置门;缺省完全合法。
 * 无效值(非数字、0、负数)一律 **fail closed**:tick 构建 `TickConfig` 时直接抛 `RuntimeConfigurationError`,不会静默回退。
 * **模型并发硬上限 256（Issue #55）**:代码硬上限是 256（部署中的生产快照 `380ec48` 即 256）；旧文档中的 12 来自 `ca1f8f7` 整改提交自造，没有任何 Provider 配额/RPM 证据，已作废。`config/same_product_match.json` 的 `max_concurrency` 与
   进程环境/`data/model.env` 的并发解析统一经过同一个 gate loader：显式配置超过 256、非整数或 ≤0 时**启动即失败**
   （在创建 run_dir/BATCH_STATE 之前），不得静默降级或 clamp 后继续；可选 Provider 配额
   `TITLE_MATCH_MODEL_PROVIDER_MAX_CONCURRENCY` 只降不升，有效并发 = `min(配置, Provider 配额, 256)`。
+  **二进制策略的两段解析**：生产 `attributes_binary_v1` 下，`run_incremental_tick` 在 MODEL 阶段前调用
+  `_config_for_policy`，把 `config.model_max_concurrency` 改为 `min(policy.max_concurrency（config 文件 256）,
+  256, model_worker_limit 或 256)`。因此 tick 模型阶段实际 bound 由策略契约决定；启动日志
+  `model_config_effective` 中的 `effective_concurrency` 是该覆盖前的初始值，二者要一起核对。
   所有模型入口（tick、`recover-model`、文件/人工入口、任何导入 adapter 的 CLI）共用同一并发门禁、429 熔断、
   幂等批次 claim 和审计 JSONL。每轮启动在 stderr 打印一行 `model_config_effective {...}`（stdout 仍只输出单个 JSON 结果），供审计实际生效值。
+  该门禁的**进程内** bound 之外还有**跨进程共享槽位**（`<coordination root>/_model_gate/<provider-scope>/`，既有
+  `ProcessLock`，槽位数由该 scope 的权威配额文档决定，默认 256）：tick 与人工一次性文件入口、`recover-model`
+  等不同进程并发时合计受同一共享上限约束，不同业务日期也共享同一池；进程崩溃/被终止时操作系统自动释放
+  槽位/控制锁；多槽位允许真实并行，不是把所有模型请求串行的单一文件锁。协调根优先级为
+  `CNNC_MODEL_GATE_ROOT` > `CNNC_MODEL_RUNTIME_ROOT` > run dir 部署根（business date 取父目录）；env 与
+  scoped root 冲突时 fail closed。Provider 配额只在**显式值**参与校验：首进程原子创建权威文档，后续显式值
+  必须一致，未显式设置则采用共享值；不一致 `ProviderQuotaMismatch`，不会自动扩大。
+  审计 JSONL 正常路径仍是 `<audit>.lock` 跨进程串行；**锁超时/不可用时不再写共享 JSONL**，改写入
+  `<audit>.spill/spill_<pid>_<token>_<ns>.jsonl`（可解析、含 `audit_spill`/`audit_spill_reason`），锁恢复后由
+  下一次成功追加或 `recover_spilled_audit(audit_path)` 合并。
+  详见 `docs/architecture/MODEL_CONCURRENCY_BOUNDARY.md`；数据库级互斥（同业务日 tick/closeout/recover-model）
+  仍由 `incremental_price_audit.lock` 保证，但**不覆盖**人工文件入口。
+* **部署调参观测（2026-12-10，非产品硬上限）**:生产运行时 `data/model.env` 观测到
+  `TITLE_MATCH_MODEL_MAX_CONCURRENCY=12`。这是**部署调参数据**，不是产品模型硬上限，也不是本文历史
+  capacity-lab 的 C=12 实验。在当前代码的 binary policy 路径下它只进入启动日志/TickConfig 初始值，
+  随后被批次策略 `max_concurrency`（config 文件 256）覆盖，所以该部署 tick 的模型阶段 bound 实际为
+  256（未设置 Provider 配额时），而不是 12；任何时刻的权威有效值必须同时核对启动 stderr 的
+  `model_config_effective {...}` 行与实际批次策略（`data/model.env` 被 gitignore，本仓库工作树不含该文件，
+  本轮未离线复核该观测）。
 * **招商局只读并发（Issue #55）**:batch-bridge harvest 仅对身份独立的只读 job（progress 查询 / materialization probe /
   精确 SQL 结果读取）最多 3 路扇出；`SUBMIT_UNKNOWN` 对账、`crawlTaskManage/add`、Priority 数据库更新和其他远端写
   保持原有串行与顺序。整次 sweep 共享单一绝对 deadline，未开始时返回 `{"deferred": true}` 并退还 claim。
@@ -177,9 +200,9 @@ powershell -NoProfile -File scripts\register_incremental_price_audit_tasks.ps1 `
 * **预算硬预留**:所有模型路径（含 legacy/恢复路径）在派发前扣除 `pre_model_budget`，单请求授予超时不得吃掉全部剩余预算。
 * **迟到成功可恢复**:响应晚于授予 deadline 的结果不发布，记 `TERMINAL_FAILED` 前必须落为可重试
   （`MODEL_LATE_RESPONSE`/`retryable=1`），下一次 punctual 重试可幂等转 SUCCESS，不得永久人工失败。
-* **批大小键名两世界隔离(Round 3)**:work_01 旧路径的批大小键是 `TITLE_MATCH_MODEL_BATCH_SIZE`(仅进程环境变量,默认 30),增量流水线**不读该键**——历史 `data/model.env` 里为 work_01 写入的旧值不会在增量代码升级后被静默激活(增量批大小不会从 10 意外变成 30)。增量只认 `TITLE_MATCH_MODEL_INCREMENTAL_BATCH_SIZE`。
-* work_01 旧批量路径不读 `data/model.env`,其并发变量为 `TITLE_MATCH_MODEL_CONCURRENCY` / `TITLE_MATCH_MODEL_BATCH_CONCURRENCY`(仅进程环境变量),与增量的 `MAX_CONCURRENCY` 是不同键,互不影响。
-* scheduler 生产可操作路径:修改 `data/model.env`(或注册任务的 runner 环境)后,下一轮 tick 自动以新值构建 `TickConfig`;无需重新注册任务。任何调参都必须与代码硬上限一致并在启动日志核对；优先修正确性/恢复性，不得只靠提高并发宣称扩容（10,000 条容量结论见 `docs/runbooks/CAPACITY_10K.md`）。
+* **批大小键名两世界隔离(Round 3)**:work_01 旧路径的批大小键是 `TITLE_MATCH_MODEL_BATCH_SIZE`(历史默认 30,当前 work_01 每次 HTTP 仍只判断一对标题),增量流水线**不读该键**——历史 `data/model.env` 里为 work_01 写入的旧值不会在增量代码升级后被静默激活。增量只认 `TITLE_MATCH_MODEL_INCREMENTAL_BATCH_SIZE`,且实际派发固定单 target(见上表)。
+* work_01 一次性文件入口不读 `data/model.env`,其线程上限由 `TITLE_MATCH_MODEL_CONCURRENCY` 控制(`TITLE_MODEL_CONCURRENCY_MAX=4`,env 只能下调 1..4,默认 4;旧批量键 `TITLE_MATCH_MODEL_BATCH_CONCURRENCY` 只属于当前不被单 target 路径使用的旧批量分支),与增量 resolver 的 `MAX_CONCURRENCY` 是不同键、互不影响;每个 HTTP 调用仍经过进程级 `ModelExecutionGate`(见 `STEP_1_PRICE_AUDIT.md` 审计入口)。
+* scheduler 生产可操作路径:修改 `data/model.env`(或注册任务的 runner 环境)后,下一轮 tick 自动以新值构建 `TickConfig` 初始并发;无需重新注册任务。但在生产 `attributes_binary_v1` 路径下,模型阶段并发会再被批次策略 `config/same_product_match.json` 的 `max_concurrency`（当前 256）覆盖——要真正降低 binary tick 并发,必须改批次策略契约（受审查的 tracked config）或设置 `TITLE_MATCH_MODEL_PROVIDER_MAX_CONCURRENCY` 全局配额;仅改 `TITLE_MATCH_MODEL_MAX_CONCURRENCY` 不会降低 binary 运行。任何调参都必须与代码硬上限一致并在启动日志与批次策略处核对；优先修正确性/恢复性，不得只靠提高并发宣称扩容（10,000 条容量结论见 `docs/runbooks/CAPACITY_10K.md`）。
 
 ### Deployment gate:注册脚本修改后必须重新 Apply（2026-08-28 Review Round 1）
 
@@ -501,8 +524,17 @@ task name 使用业务日和 immutable 请求集生成同日稳定、跨日不�
   和 `PRIORITY_PENDING -> SUBMITTED` 都在一个 SQLite transaction 内同时推进 `remote_jobs` 与 linked
   `crawl_work`；identity 必须由 durable payload 与 JSON remote identity 联合验证 exact contract、
   logical key、payload hash、batch、mall 和无重复 executeNumber 集，任一漂移 fail closed。
-- 增量 Tick 的模型批次基线是 10、并发为 1，与第一步生产稳定口径一致；不要把
-  `.env.example` 中的 30 当作本项目生产基线。adapter 的默认上限是 3 attempts / 300 秒，
+- 增量 Tick 的模型请求基线是**每个工作项/每次 HTTP 只判断一对标题**（`_runtime_model_batch_size()` 恒返回 1，
+  `TickConfig.model_batch_size = effective_model_config["batch_size"]` = 1）；模型并发先由启动时 resolver
+  解析为 `TickConfig.model_max_concurrency = effective_model_config["effective_concurrency"]`，即
+  `min(TITLE_MATCH_MODEL_MAX_CONCURRENCY（进程环境 > data/model.env > 默认 256）, Provider 配额, 256)`；
+  Provider 配额同样可来自进程环境或 `data/model.env`，并成为该 Provider scope 的权威共享文档；
+  随后 `run_incremental_tick` 在 MODEL 阶段前调用 `_config_for_policy`，二进制策略（生产
+  `attributes_binary_v1`）把它改写为 `min(policy.max_concurrency（config/same_product_match.json 当前 256）,
+  256, model_worker_limit 或 256)`。所以**实际模型阶段 bound 看批次策略 + Provider 配额 + 256**；
+  `model_config_effective` 只是覆盖前的初始值，两者要一起核对。`effective_concurrency=1 / effective_batch_size=10`
+  只出现在 `drain-only` / `harvest-only` lifecycle-only 分支（只收既有远端任务、从不调用模型），不是生产
+  tick 的模型基线，更不是产品硬上限。adapter 的默认上限是 3 attempts / 300 秒，
   但 tick 传入单次 callback 的 external cap 默认 60 秒，故每个批次实际最多 3 次 HTTP，
   总 wall time 不超过 `min(60 秒, stage 剩余, tick 剩余)`。adapter 内部重试耗尽后，只有
   `TimeoutError`、429、5xx、connection reset/timeout 等 transport/infrastructure failure 会进入

@@ -92,6 +92,26 @@ python scripts\audit_saas_excel_file.py `
   --zhaoshang-progress-interval 30
 ```
 
+以上模型变量在当前代码中的含义（2026-12-11 按代码核对；属于独立文件入口/进程级 adapter 配置，不是增量流水线的并发键）：
+
+- `TITLE_MATCH_MODEL_CONCURRENCY='4'`：一次性文件入口（`scripts\audit_saas_excel_file.py --use-model` →
+  `app/workflows/work_01_saas_approval_json_audit.py::_precompute_title_model_results`）自己的**线程上限**，
+  不是产品模型硬上限。代码硬上限 `TITLE_MODEL_CONCURRENCY_MAX = 4`，env 只能把它往下调（1..4），默认 4；
+  实际并发 = `min(该值, 待判标题对数)`。
+- `TITLE_MATCH_MODEL_BATCH_SIZE='1'`：历史 work_01 批大小键；当前路径不再读取该键：`_title_model_batch_size()`
+  恒返回 1，每次 HTTP 只判断一对标题，保留 `1` 与现行契约一致。
+- `TITLE_MATCH_MODEL_TIMEOUT='180'` / `TITLE_MATCH_MODEL_RETRY_SLEEP='5'`：仍是有效配置（单次调用超时秒数、
+  可重试失败含 429 的退避间隔秒数），保持原值。
+- 每个 HTTP 调用仍经过 `ModelExecutionGate`：进程内门禁上限由 `resolve_concurrency()` =
+  `min(请求, Provider 配额, 256)` 解析，429 持久熔断/ramp 后实际在途可能更低；跨进程还有
+  `<coordination root>/_model_gate/<provider-scope>/` 共享槽位（槽位数由该 scope 的权威配额文档决定，
+  默认 256），与计划任务 tick/`recover-model` 并发时合计受同一上限约束；不同业务日期也共享同一池。
+  Provider 配额可来自进程环境或 `data/model.env`（本入口会加载并导出），首个显式值成为权威
+  `provider_quota.json`，其他入口显式值不一致时 fail closed，未显式设置则采用共享值。因此“文件入口
+  4 线程”只是独立入口的线程上限，不等于产品模型硬上限，也不与增量的
+  `TITLE_MATCH_MODEL_MAX_CONCURRENCY` 共享键；它和 tick 的并发是**共享同一硬上限**的关系，不能相加成
+  “4+12”。详见 `docs/architecture/MODEL_CONCURRENCY_BOUNDARY.md`。
+
 当前仓库没有“拉快照 + 审计”的单一总入口，不能假装审计脚本会自动拉取最新数据。拉取阶段必须使用现有 cURL 解析/无代理工具并留下 `fetch_summary.json`；不要为每个批次新增永久临时脚本。
 
 ## 价格指数管控标记

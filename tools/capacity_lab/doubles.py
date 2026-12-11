@@ -161,10 +161,12 @@ class LatencyProfile:
     worker, and every call charges ``model_seconds / model_concurrency`` of
     virtual time, so N calls cost ``N * L / C``.  This is exactly the throughput
     of C concurrent calls under the configured latency, but it is not a real
-    parallel-execution measurement and must never be labelled as one.  Keeping
-    ``model_concurrency`` at the product hard ceiling (12) is mandatory for the
-    candidate configuration; C=256 is only available with
-    ``unverified_sensitivity=True`` and is excluded from the candidate verdict.
+    parallel-execution measurement and must never be labelled as one.  The
+    candidate default C is the product's 256 code hard ceiling; a value above
+    256 is only expressible as an explicit ``unverified_sensitivity`` (the
+    constructor rejects it otherwise and the candidate verdict excludes it).  A
+    value below 256 is a historical/alternative assumption, not a product
+    contract.
     """
 
     label: str = "measured-upper-bound (C=256 aggregate throughput projection)"
