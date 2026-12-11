@@ -519,8 +519,10 @@ class _FakeAuthProvider:
 
 def test_401_after_refresh_retries_durably_without_third_immediate(tmp_path, monkeypatch):
     """Real worker in the tick loop: claim 1 runs refresh + exactly one retry
-    (two HTTP calls); still rejected -> durable RETRYABLE_FAILED.  The next
-    tick claims again; there is never a third immediate call inside a claim."""
+    (two HTTP calls); still rejected -> the tick-level auth outage ends the
+    DETAIL phase immediately (FAILED + original diagnostic, not PENDING_RETRY).
+    The next tick claims again; there is never a third immediate call inside a
+    claim."""
     import app.services.incremental_audit_runtime as runtime_module
 
     detail_calls: list[dict] = []
@@ -557,14 +559,22 @@ def test_401_after_refresh_retries_durably_without_third_immediate(tmp_path, mon
     # row stays recoverable after the operator restores credentials.  It is
     # still persisted as RETRYABLE_FAILED with the auth diagnostic.
     assert work["attempts"] == 0
-    assert first.outcome == "PENDING_RETRY"
+    # Issue #55 F2: the tick must report the auth outage (FAILED + the original
+    # CnncAuthUnavailable diagnostic) so the closeout stops in WAITING_USER and
+    # does not keep issuing per-row DETAIL calls that only a manual
+    # re-authentication can fix.
+    assert first.outcome == "FAILED"
+    assert first.error is not None and first.error.startswith("CnncAuthUnavailable")
+    assert first.counters.get("detail_auth_unavailable") == 1
 
     # Second tick: durable retry re-claims; again exactly two HTTP calls.
-    run_incremental_tick(store, lock, _config(), deps)
+    second = run_incremental_tick(store, lock, _config(), deps)
     token = store.acquire_lease(DATE, "inspect-2", 30)
     work = _detail_state(store, token)
     store.release_lease(token)
     assert len(detail_calls) == 4
+    assert second.outcome == "FAILED"
+    assert second.error is not None and second.error.startswith("CnncAuthUnavailable")
     # The outage still refunds every claim: a persistent auth outage never
     # terminalises the backlog (closeout stops in WAITING_USER instead).
     assert work["attempts"] == 0

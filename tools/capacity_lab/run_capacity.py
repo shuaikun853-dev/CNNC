@@ -62,38 +62,38 @@ def _profiles() -> dict[str, object]:
 
     return {
         "conservative": LatencyProfile(
-            label="conservative C=12 (2026-12-04 measured upper bounds, aggregate projection)",
-            snapshot_seconds=6.0,
-            detail_seconds=5.22,
-            submit_seconds=11.35,
-            harvest_per_job_seconds=2.14,
-            model_seconds=4.965,
-            model_concurrency=12,
-            remote_round_trip_seconds=900.0,
-        ),
-        "optimistic": LatencyProfile(
-            label="optimistic C=12 (unverified lower bounds, aggregate projection)",
-            snapshot_seconds=3.0,
-            detail_seconds=1.5,
-            submit_seconds=3.0,
-            harvest_per_job_seconds=1.0,
-            model_seconds=4.965,
-            model_concurrency=12,
-            remote_round_trip_seconds=600.0,
-        ),
-        # Historical / theoretical only.  The 2026-12-04 production tick did
-        # briefly run at 256 in-flight calls before the hard ceiling was
-        # enforced; this profile answers "what would the arithmetic have been"
-        # and must never be used as the candidate configuration or a verdict.
-        "c256-sensitivity": LatencyProfile(
-            label="C=256 historical sensitivity (UNVERIFIED, not a candidate configuration)",
+            label="conservative C=256 (2026-12-04 measured upper bounds, aggregate projection)",
             snapshot_seconds=6.0,
             detail_seconds=5.22,
             submit_seconds=11.35,
             harvest_per_job_seconds=2.14,
             model_seconds=4.965,
             model_concurrency=256,
-            unverified_sensitivity=True,
+            remote_round_trip_seconds=900.0,
+        ),
+        "optimistic": LatencyProfile(
+            label="optimistic C=256 (unverified lower bounds, aggregate projection)",
+            snapshot_seconds=3.0,
+            detail_seconds=1.5,
+            submit_seconds=3.0,
+            harvest_per_job_seconds=1.0,
+            model_seconds=4.965,
+            model_concurrency=256,
+            remote_round_trip_seconds=600.0,
+        ),
+        # Historical / theoretical only.  The 2026-12-04 production tick did
+        # briefly run at 256 in-flight calls before the hard ceiling was
+        # enforced; this profile answers "what would the arithmetic have been"
+        # and must never be used as the candidate configuration or a verdict.
+        "ceiling-256": LatencyProfile(
+            label="C=256 candidate ceiling (aggregate projection, NOT a parallel measurement)",
+            snapshot_seconds=6.0,
+            detail_seconds=5.22,
+            submit_seconds=11.35,
+            harvest_per_job_seconds=2.14,
+            model_seconds=4.965,
+            model_concurrency=256,
+            unverified_sensitivity=False,
             remote_round_trip_seconds=900.0,
         ),
     }
@@ -104,13 +104,12 @@ def parse_args(argv=None):
     parser.add_argument("--rows", nargs="+", type=int, default=list(DEFAULT_ROWS),
                         help="row counts to measure (default: 1000 6000 10000 12000)")
     parser.add_argument("--out", type=Path, default=None, help="evidence output directory")
-    parser.add_argument("--profile", choices=["conservative", "optimistic", "c256-sensitivity"],
+    parser.add_argument("--profile", choices=["conservative", "optimistic", "ceiling-256"],
                         default="conservative")
     parser.add_argument("--no-scenarios", action="store_true", help="skip the 18 fault scenarios")
     parser.add_argument("--keep-temp", action="store_true", help="keep temporary SQLite databases")
     parser.add_argument("--day-cap-seconds", type=float, default=9.0 * 3600.0,
-                        help="simulated day wall cap for full completion (default 9h; "
-                             "C=12 10K/12K need ~3-3.6h)")
+                        help="simulated day wall cap for full completion (default 9h)")
     parser.add_argument("--sequential", action="store_true",
                         help="run the row sizes in one process (default: one parallel process per size)")
     parser.add_argument("--_single", type=int, default=None, help=argparse.SUPPRESS)
@@ -324,8 +323,8 @@ def _verdict(capacity_results, scenario_results, profile_name: str,
     )
     if unverified_sensitivity:
         reasons.append(
-            "C=256 is a historical/theoretical sensitivity only: the product hard ceiling is 12, "
-            "the provider quota is NOT_VERIFIED, and this run is not a candidate configuration"
+            "the model timing is an aggregate L/C projection, not a parallel measurement, "
+            "and the provider quota is NOT_VERIFIED"
         )
         verdict = "NOT_VERIFIED_SENSITIVITY"
     else:

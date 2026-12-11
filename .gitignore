@@ -36,6 +36,9 @@ data/.cnnc_auth_state.json.refresh.lock*
 runtime/
 runtimepytest*/
 outputs/
+# Local release/acceptance evidence trees are intentionally untracked; cite them
+# in reports by path, never commit bulk logs or duplicated closeout documents.
+_run/
 *.xlsx
 *.xls
 *.sqlite

@@ -47,7 +47,7 @@
 4. **保存快照**：只写本批次目录中的 `saas_json.json`、`customer_json.json`、`fetch_summary.json` 和脱敏日志，不覆盖 `data/` 输入。
 5. **关联记录**：按现有主脚本规则匹配 SaaS 与中核记录，保留全部原字段；不得放宽租户、类目或商品边界来提高命中率。
 6. **补客户最高价**：每条使用自身 `documentId + fourCategoryId`。同一键只请求一次并复用缓存；有效参考价取最大值。接口失败、单参考价、无参考价分别保留状态，不用列表价或 0 冒充。
-7. **模型标题校验**：先去重，每次 HTTP 只判断一对标题；并发硬上限 **12**（策略/部署配置不得绕过；无效、非整数或超过硬上限的配置在启动时直接失败，并在 stderr 打印一行 `model_config_effective` 生效值；历史批大小变量不放大单请求）。固定使用现有 `doubao-seed-2-0-mini-260428`（原 `260215` 接入点已被服务端关闭，2026-10-26 切换）。仅输出“同款 / 非同款”，不产生人工复核；共同身份不足时模型须说明缺失身份，明确冲突须引用双方标题原文。HTTP、超时、解析失败、第三标签或模型身份不符属于技术失败，限次重试或暂停，不伪造业务结论。新路径不使用旧 R1/R2/替代词正则否决模型结果。**包装规格是必须核验的身份维度**：客户侧记录多件包装（如 12支/盒、销售单位=盒）而商城标题未表达时，模型 SAME 必须被 `evaluate_binary_contract_guard` 确定性否决；单件/基本单位（1片/片、换算 1:1）不构成包装要求。收到 HTTP 429 后立即停止新增派发、按 Retry-After 退避并写入跨 tick 持久熔断，恢复时单探针渐进放量；已提交请求正常结算，不得以旧并发全速重来。
+7. **模型标题校验**：先去重，每次 HTTP 只判断一对标题；代码硬上限 **256**，有效并发 = `min(配置, Provider 配额, 256)`（策略/部署配置超过 256 或非法值在启动时直接失败，并在 stderr 打印一行 `model_config_effective` 生效值；Provider 配额只降不升；历史批大小变量不放大单请求）。固定使用现有 `doubao-seed-2-0-mini-260428`（原 `260215` 接入点已被服务端关闭，2026-10-26 切换）。仅输出“同款 / 非同款”，不产生人工复核；共同身份不足时模型须说明缺失身份，明确冲突须引用双方标题原文。HTTP、超时、解析失败、第三标签或模型身份不符属于技术失败，限次重试或暂停，不伪造业务结论。新路径不使用旧 R1/R2/替代词正则否决模型结果。**包装规格是必须核验的身份维度**：客户侧记录多件包装（如 12支/盒、销售单位=盒）而商城标题未表达时，模型 SAME 必须被 `evaluate_binary_contract_guard` 确定性否决；单件/基本单位（1片/片、换算 1:1）不构成包装要求。收到 HTTP 429 后立即停止新增派发、按 Retry-After 退避并写入跨 tick 持久熔断，恢复时单探针渐进放量；已提交请求正常结算，不得以旧并发全速重来。
    校准案例来自用户确认表，先排除目标规范化 query 或 SKU 相同的案例再检索；不向模型提供目标颜色、行号、历史预测或答案。包装/计价差异保留 `quantity_note`，不增加第三答案；价格、链接等独立审计门不变。prompt、schema、案例和检索策略共同决定缓存版本；旧缓存不作为新策略结果复用。发布前持维护锁归档既有 MODEL stage 证据，旧输出不改；未终结批次的下一次自然 tick 按现有 fingerprint 机制使旧 stage 失效并重判，不等于人工重跑历史 final。增量生产默认走新策略；人工 Excel 入口须带 `--use-model`。显式 no-model 调试、历史已冻结结果及其旧标签不属于新校准验收，不擅自转换旧标签。
    人工 Excel 入口在模型阶段开始前独占创建本轮 checkpoint，每个去重结果完成后立即落盘并 `flush/fsync`，不等待招商局或最终 Excel。证据绑定完整输入、实际请求和当前 policy/schema，并保留可验证的原始响应；写盘失败必须报错。严格读回拒绝截断、重复、输入或版本漂移及缺失结果，不提供自动 resume 或历史结果复用。后续采集失败只影响采集与最终表门禁，不删除已完成的模型证据；没有真实 checkpoint 的历史占位表不能重建模型结论。
 8. **生成招商局模板**：按商城/sourceId 拆分，有 URL 时优先按域名确定商城，仅 URL 空时才使用供应商关键词；商品编码必填，URL 可空，仅 URL 而无商品编码的行禁止建任务。按商城内商品编码+URL 去重，模板写到 `爬取模板/<日期>/`，不得覆盖原输入。
@@ -91,6 +91,26 @@ python scripts\audit_saas_excel_file.py `
   --zhaoshang-wait-timeout 1800 `
   --zhaoshang-progress-interval 30
 ```
+
+以上模型变量在当前代码中的含义（2026-12-11 按代码核对；属于独立文件入口/进程级 adapter 配置，不是增量流水线的并发键）：
+
+- `TITLE_MATCH_MODEL_CONCURRENCY='4'`：一次性文件入口（`scripts\audit_saas_excel_file.py --use-model` →
+  `app/workflows/work_01_saas_approval_json_audit.py::_precompute_title_model_results`）自己的**线程上限**，
+  不是产品模型硬上限。代码硬上限 `TITLE_MODEL_CONCURRENCY_MAX = 4`，env 只能把它往下调（1..4），默认 4；
+  实际并发 = `min(该值, 待判标题对数)`。
+- `TITLE_MATCH_MODEL_BATCH_SIZE='1'`：历史 work_01 批大小键；当前路径不再读取该键：`_title_model_batch_size()`
+  恒返回 1，每次 HTTP 只判断一对标题，保留 `1` 与现行契约一致。
+- `TITLE_MATCH_MODEL_TIMEOUT='180'` / `TITLE_MATCH_MODEL_RETRY_SLEEP='5'`：仍是有效配置（单次调用超时秒数、
+  可重试失败含 429 的退避间隔秒数），保持原值。
+- 每个 HTTP 调用仍经过 `ModelExecutionGate`：进程内门禁上限由 `resolve_concurrency()` =
+  `min(请求, Provider 配额, 256)` 解析，429 持久熔断/ramp 后实际在途可能更低；跨进程还有
+  `<coordination root>/_model_gate/<provider-scope>/` 共享槽位（槽位数由该 scope 的权威配额文档决定，
+  默认 256），与计划任务 tick/`recover-model` 并发时合计受同一上限约束；不同业务日期也共享同一池。
+  Provider 配额可来自进程环境或 `data/model.env`（本入口会加载并导出），首个显式值成为权威
+  `provider_quota.json`，其他入口显式值不一致时 fail closed，未显式设置则采用共享值。因此“文件入口
+  4 线程”只是独立入口的线程上限，不等于产品模型硬上限，也不与增量的
+  `TITLE_MATCH_MODEL_MAX_CONCURRENCY` 共享键；它和 tick 的并发是**共享同一硬上限**的关系，不能相加成
+  “4+12”。详见 `docs/architecture/MODEL_CONCURRENCY_BOUNDARY.md`。
 
 当前仓库没有“拉快照 + 审计”的单一总入口，不能假装审计脚本会自动拉取最新数据。拉取阶段必须使用现有 cURL 解析/无代理工具并留下 `fetch_summary.json`；不要为每个批次新增永久临时脚本。
 

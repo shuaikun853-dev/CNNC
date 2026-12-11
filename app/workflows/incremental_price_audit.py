@@ -22,6 +22,7 @@ from typing import Any, Callable, Mapping, Sequence
 from urllib import error
 
 from app.services import customer_price_semantics
+from app.services.cnnc_auth_outage import is_auth_outage_exception
 from app.services.customer_price_semantics import DetailBusinessRetryRequired
 from app.services.customer_match_attributes import (
     attribute_evidence_is_verified,
@@ -46,9 +47,14 @@ from app.services.model_execution_gate import (
     HARD_MODEL_MAX_CONCURRENCY,
     DuplicateModelBatch,
     ModelBudgetExhausted,
+    ModelGateConfigurationError,
     ModelRateLimitedError,
     ModelScope,
     ModelSlotTimeout,
+    ProviderQuotaMismatch,
+    ProviderQuotaStateError,
+    ProviderQuotaUnavailable,
+    ProviderQuotaUpdateBusy,
     get_gate,
     model_scope,
 )
@@ -143,9 +149,9 @@ class TickConfig:
     # Optional execution cap for the model worker fan-out, independent of the
     # policy's throughput bound.  ``None`` (production) lets the policy choose
     # up to the hard ceiling.  The offline capacity lab sets this to 1 because
-    # its virtual clock books the *aggregate* C=12 throughput projection
-    # (each call charges L/C) rather than running 12 real concurrent requests;
-    # leaving the engine at 12 workers there would count the concurrency twice.
+    # its virtual clock books the *aggregate* C=256 throughput projection
+    # (each call charges L/C) rather than running C real concurrent requests;
+    # leaving the engine at C workers there would count the concurrency twice.
     model_worker_limit: int | None = None
     # Model-only request ceiling.  Kept separate from external_timeout_seconds
     # so raising it for the attributes binary policy can never widen the
@@ -285,6 +291,11 @@ class CrawlMember:
 class TickDependencies:
     discover: Callable[[float], DiscoveredState]
     harvest: Callable[[Sequence[Mapping[str, Any]], float], Mapping[int, Mapping[str, Any]] | None] | None = None
+    # Issue #55 P1: mutable per-pass read-lane statistics written by the batch
+    # harvest bridge (``read_jobs``/``lanes``/``peak_inflight``/``deferred``/
+    # ``errors``/``wall_ms``).  ``_harvest_batch`` copies them into the durable
+    # tick counters after every pass; None means no batch bridge is wired.
+    harvest_read_stats: dict[str, int] | None = None
     # A persisted remote job may outlive the CLI backend selection that
     # created it. Filter before claiming so a foreign backend cannot consume
     # attempts or reinterpret the durable payload.
@@ -781,6 +792,42 @@ def _reconcile_terminal_job_crawl_rows_or_record(
         return 0
 
 
+_HARVEST_READ_STAT_COUNTERS: Mapping[str, str] = {
+    "read_jobs": "harvest_read_jobs",
+    "lanes": "harvest_read_lanes",
+    "peak_inflight": "harvest_read_peak_inflight",
+    "deferred": "harvest_read_deferred",
+    "errors": "harvest_read_errors",
+    "wall_ms": "harvest_read_wall_ms",
+}
+# Additive across the (possibly several) harvest batches of one tick; lane and
+# peak observations keep the maximum seen because they describe in-flight shape.
+_HARVEST_READ_ACCUMULATED = frozenset({"read_jobs", "deferred", "errors", "wall_ms"})
+
+
+def _merge_harvest_read_stats(
+    counters: dict[str, int], deps: TickDependencies
+) -> None:
+    """Copy one batch-harvest pass's read-lane stats into durable tick counters.
+
+    The batch bridge clears and refills ``harvest_read_stats`` for every pass,
+    so a pass with no read work records zeros instead of stale values.  Values
+    are coerced to int because every counter is persisted with ``int()``.
+    """
+    stats = deps.harvest_read_stats
+    if not isinstance(stats, Mapping) or not stats:
+        return
+    for source, counter in _HARVEST_READ_STAT_COUNTERS.items():
+        try:
+            value = max(0, int(stats.get(source, 0)))
+        except (TypeError, ValueError):
+            continue
+        if source in _HARVEST_READ_ACCUMULATED:
+            counters[counter] = int(counters.get(counter, 0)) + value
+        else:
+            counters[counter] = max(int(counters.get(counter, 0)), value)
+
+
 def _harvest_batch(
     store: DailyAuditStore,
     token: LeaseToken,
@@ -821,6 +868,7 @@ def _harvest_batch(
             for job in claimed
         ]
         result = deps.harvest(enriched_claimed, budget.callback_timeout(config.external_timeout_seconds)) or {}
+        _merge_harvest_read_stats(counters, deps)
     except Exception as exc:
         elapsed = budget.monotonic() - started
         for job in claimed:
@@ -1094,6 +1142,17 @@ def _stage(
             max_elapsed_seconds=max_elapsed_seconds,
             refund_attempt=auth_outage,
         )
+        if auth_outage:
+            # Issue #55 F2: the outage is a *tick-level* condition, not this
+            # row's failure.  Stop the DETAIL phase here (no further futile
+            # per-row requests) and propagate the original diagnostic so
+            # ``run_incremental_tick`` reports FAILED with
+            # ``CnncAuthUnavailable``; the scheduled closeout classifies it as
+            # ``auth`` and stops in WAITING_USER instead of retrying every row
+            # and publishing an unverifiable result.  The durable row is already
+            # persisted as RETRYABLE_FAILED with its attempt refunded above, so
+            # the next tick after a manual re-authentication resumes it.
+            raise
         return False
     elapsed = budget.monotonic() - started
     if stage == "MODEL" and elapsed > timeout + MODEL_DEADLINE_TOLERANCE_SECONDS:
@@ -1136,7 +1195,24 @@ def _is_retryable_model_failure(exc: BaseException) -> bool:
         return True
     # WP2: gate refusals are transient by construction (a slot will free up /
     # the deadline is the durable budget's own bound), never business failures.
-    if isinstance(cause, (ModelSlotTimeout, ModelBudgetExhausted, ModelRateLimitedError)):
+    # Quota-authority failures are also kept retryable: a runtime-root mismatch,
+    # a shared-document read error or a quota mismatch is an operator/config
+    # condition that must not convert every claimed row of a 10K tick into a
+    # durable terminal failure.  The error text names the concrete cause, and
+    # the operator restarts the entries with one consistent quota.
+    if isinstance(
+        cause,
+        (
+            ModelSlotTimeout,
+            ModelBudgetExhausted,
+            ModelRateLimitedError,
+            ModelGateConfigurationError,
+            ProviderQuotaMismatch,
+            ProviderQuotaStateError,
+            ProviderQuotaUnavailable,
+            ProviderQuotaUpdateBusy,
+        ),
+    ):
         return True
     if isinstance(cause, error.HTTPError):
         return cause.code in {408, 429} or 500 <= cause.code <= 599
@@ -1179,10 +1255,14 @@ def _is_retryable_detail_failure(exc: BaseException) -> bool:
 
 
 def _is_auth_outage_failure(exc: BaseException) -> bool:
-    """``True`` for a tick-level CNNC auth outage (not a per-row data failure)."""
-    from app.services.incremental_audit_runtime import CnncAuthUnavailable
+    """``True`` for a tick-level CNNC auth outage (not a per-row data failure).
 
-    return isinstance(exc, CnncAuthUnavailable)
+    Both the runtime wrapper ``CnncAuthUnavailable`` and the provider-side alias
+    ``CnncAuthError`` (raised directly by DETAIL's refresh/verify path) are the
+    same credential condition; the single classification lives in
+    ``app.services.cnnc_auth_outage`` so workflow/closeout/status cannot drift.
+    """
+    return is_auth_outage_exception(exc)
 
 
 def _model_retry_backoff_seconds(attempts: int) -> float:
@@ -3228,6 +3308,13 @@ def run_incremental_tick(
         final_run = store.get_run(config.business_date)
         return TickSummary(outcome, tuple(trace), counters, backlog, final_run["frozen_snapshot_id"] if final_run else None)
     except Exception as exc:
+        if type(exc).__name__ in {"CnncAuthUnavailable", "CnncAuthError"}:
+            # Issue #55 F2: a tick-level CNNC auth outage is now visible in the
+            # durable metrics even though the pass ends FAILED; status/closeout
+            # classify the persisted error as a manual re-authentication wait.
+            counters["detail_auth_unavailable"] = (
+                counters.get("detail_auth_unavailable", 0) + 1
+            )
         if token is not None:
             # WP2: a failed tick must still persist its model diagnostics
             # (rate-limited/abandoned/late counters), otherwise the failure is

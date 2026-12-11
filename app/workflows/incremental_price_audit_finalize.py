@@ -148,9 +148,39 @@ class FinalizeReadiness:
 
     @property
     def ready(self) -> bool:
+        """Ordinary-finalize readiness: every blocking bucket must be zero.
+
+        ``detail_terminal`` is a first-class blocker: an exhausted DETAIL row
+        leaves that row's customer-price evidence provably unusable, so the
+        snapshot is not an already-complete flow.  It must fail closed here even
+        though enforce-mode finalize also re-checks it via the COMPLETE evaluator
+        (``NON_TOLERABLE_BLOCKERS``): the emergency ``observe`` mode overrides
+        completeness-only BLOCKED decisions, and readiness is the independent
+        gate that mode can never bypass.
+
+        Deliberately not part of this technical readiness sum:
+
+        * ``missing_page_price_rows`` -- governed by the single COMPLETE
+          evaluator, where a fully covering operator exception can legally
+          publish as COMPLETE_WITH_EXCEPTIONS;
+        * the WP6 frozen counts (``remote_incomplete_jobs`` /
+          ``remote_unresolved_tasks`` / ``unaccounted_input_rows``) -- same
+          evaluator, with dedicated never-excusable reason codes;
+        * ``crawl_no_result`` -- valid terminal NO_RESULT evidence; its
+          publication consequence is the missing-price count/exception path;
+        * ``customer_price_pending`` -- the same rows as ``detail_pending``
+          (observability cross-cut only);
+        * ``customer_absent_skipped`` -- the 2026-09-11 authorized
+          non-blocking business skip.
+
+        Force-finalize intentionally bypasses this property (``tolerate_pending``)
+        and keeps its own explicit ``NON_TOLERABLE_BLOCKERS`` decomposition, in
+        which ``detail_terminal`` is already listed.
+        """
         return not any(
             (
                 self.detail_pending,
+                self.detail_terminal,
                 self.model_pending,
                 self.model_terminal,
                 self.crawl_pending,

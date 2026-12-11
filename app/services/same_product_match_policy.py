@@ -53,8 +53,19 @@ CONTRACT_METRIC_KEY = "matching_contract"
 # STEP_1 file entry, work_01) obtains its effective bound from
 # ``app.services.model_execution_gate.HARD_MODEL_MAX_CONCURRENCY``, which aliases
 # this constant.  A policy/config file value above it is rejected at load time.
+#
+# Provenance (Issue #55): the deployed production tree (commit 380ec48) ran
+# ``MAX_CONCURRENCY = 256`` with ``config/same_product_match.json`` at 256.  The
+# "one-shot audit remediation" commit ca1f8f7 lowered it to 12 and a4eb8c7 then
+# enforced 12 at construction time, so C>12 became inexpressible.  No commit ever
+# recorded a Provider quota, RPM/TPM contract or 429 measurement that justifies
+# 12; the only cited "evidence" was the lab's own projection file.  256 is
+# therefore restored as the *candidate maximum*, not as an assertion that a
+# Provider sustains it: the effective value is additionally clamped by the
+# optional Provider quota (``TITLE_MATCH_MODEL_PROVIDER_MAX_CONCURRENCY``) and by
+# the durable 429 breaker.  12 is no longer a code-level ceiling anywhere.
 MAX_REQUEST_TIMEOUT_SECONDS = 180
-MAX_CONCURRENCY = 12
+MAX_CONCURRENCY = 256
 MAX_ATTEMPTS = 3
 MAX_ELAPSED_SECONDS = 300
 BINARY_BATCH_SIZE = 1

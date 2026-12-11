@@ -159,6 +159,62 @@ class CountingStore(DailyAuditStore):
         object.__getattribute__(self, "_lab_work_cache").pop(int(work_id), None)
         return super().invalidate_stage_work(token, work_id, reason=reason)
 
+    # -- lab acceleration: memoise the *batch* ensure/reuse variants -----
+    # The model phase re-reads every row's MODEL stage row on every tick through
+    # ``ensure_stage_work_batch``/``reuse_successful_stage_work_batch``.  An
+    # all-day incremental run has ~50+ tick passes, so without the same
+    # immutable-SUCCESS memoisation the single-row override already provides,
+    # the repeated point queries dominate the lab wall clock.  Correctness is
+    # unchanged: a cached row is returned only when the immutable SUCCESS state
+    # and the fingerprint match; everything else (including fingerprint resets)
+    # goes through the real batched transaction, and
+    # ``invalidate_stage_work`` clears both caches.
+    def ensure_stage_work_batch(self, token, entries):  # type: ignore[override]
+        cache = object.__getattribute__(self, "_lab_stage_cache")
+        work_cache = object.__getattribute__(self, "_lab_work_cache")
+        metrics = object.__getattribute__(self, "_lab_metrics")
+        results: dict[int, dict] = {}
+        pending: list[tuple[int, str, str]] = []
+        for audit_item_id, stage, fingerprint in entries:
+            key = (int(audit_item_id), str(stage))
+            cached = cache.get(key)
+            if cached is not None and cached.get("fingerprint") == fingerprint:
+                results[int(audit_item_id)] = dict(cached)
+                if metrics is not None:
+                    metrics.count("stage_cache_hits")
+            else:
+                pending.append((audit_item_id, stage, fingerprint))
+                if metrics is not None:
+                    metrics.count("stage_cache_misses")
+        if pending:
+            fresh = super().ensure_stage_work_batch(token, pending)
+            for item_id, row in fresh.items():
+                results[int(item_id)] = row
+                if str(row.get("state")) == "SUCCESS":
+                    cache[(int(item_id), str(row.get("stage")))] = dict(row)
+                    work_cache[int(row["id"])] = dict(row)
+        return results
+
+    def reuse_successful_stage_work_batch(self, token, work_ids):  # type: ignore[override]
+        cache = object.__getattribute__(self, "_lab_stage_cache")
+        work_cache = object.__getattribute__(self, "_lab_work_cache")
+        results: dict[int, dict | None] = {}
+        pending: list[int] = []
+        for work_id in work_ids:
+            cached = work_cache.get(int(work_id))
+            if cached is not None and str(cached.get("state")) == "SUCCESS":
+                results[int(work_id)] = dict(cached)
+            else:
+                pending.append(work_id)
+        if pending:
+            fresh = super().reuse_successful_stage_work_batch(token, pending)
+            for work_id, row in fresh.items():
+                results[int(work_id)] = row
+                if row is not None and str(row.get("state")) == "SUCCESS":
+                    work_cache[int(row["id"])] = dict(row)
+                    cache[(int(row["audit_item_id"]), str(row["stage"]))] = dict(row)
+        return results
+
     def _connect(self):  # type: ignore[override]
         metrics = object.__getattribute__(self, "_lab_metrics")
         pools = object.__getattribute__(self, "_lab_pools")
@@ -716,9 +772,12 @@ def _tick_config(clock: VirtualClock, policy, profile: LatencyProfile) -> TickCo
         # virtual time, so N calls cost N*L/C.  This is an aggregate throughput
         # projection, not a real parallel-execution measurement.  Therefore the
         # engine must run exactly one model worker (``model_worker_limit=1``);
-        # leaving 12 real workers in place would advance the same virtual clock
-        # concurrently and count the C=12 concurrency twice.  The policy still
-        # carries the production C=12 bound and is recorded in the result.
+        # leaving 256 real workers in place would advance the same virtual clock
+        # concurrently and count the C=256 concurrency twice.  The policy still
+        # carries the code ceiling as the throughput assumption and is recorded
+        # in the result.  For REAL concurrency evidence use
+        # ``tools/capacity_lab/real_concurrency.py``, which runs actual worker
+        # threads against a loopback provider instead of dividing latency by C.
         model_max_concurrency=1,
         model_worker_limit=1,
         model_timeout_seconds=180.0,
