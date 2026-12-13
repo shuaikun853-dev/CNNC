@@ -374,7 +374,31 @@ ramp/审计/durable claim/跨进程槽位/TLS opener 复用。
   非本轮回归（见 §6）。
 - **本报告的本次更新**：docs-only 提交，不改变生产代码；生产代码仍为 `3cd39ee…` 合并内容。
 
-### 10.4 未完成/风险（不扩大项目范围）
+### 10.4 认证恢复前的生产运行期证据（2026-12-13 22:00）
+
+在认证仍失效、等待 §10.2 人工登录的窗口内，补充 3 项只读/受控验证：
+
+1. **跨日 pause fail-open 修复在生产生效**（只读日志 + 暂停文件）
+   - 修复前旧代码：`2026-12-12` 预爬 1440 次扫描中 `cnnc_auth_blocked=False` **924** 次；
+     `2026-12-13` 部署前（21:43 之前）`False` **743** 次；日志反复
+     `prewarm auth pause from business_date=2026-12-11 is stale ... latch ignored`。
+   - 部署后：21:43:32 按**当日**重新武装 `paused=true, reason=auth_rejected,
+     business_date=2026-12-13`；部署后 20 次扫描 `cnnc_auth_blocked=True` **20** 次、
+     `False` **0** 次，除武装当次外 `detail_enabled=False`，单轮 5–12 秒退出。
+   - 结论：认证失效期间预爬不再 fail-open 循环请求 CNNC；未提高 DETAIL 频率。
+     证据：`_run\cnnc-final-20261213\post-login\prewarm-failopen-evidence.md`。
+2. **部署产物行为离线核验（生产代码树，无网络、无生产数据写）**：9/9 通过 ——
+   瞬时/死凭证双分类、wrapper `status` 持久化、排除词表 ⊆ `CnncAuthStatus`、跨日 pause 可重新武装
+   （临时目录）、启动日志 `effective/tuning/policy=256`、`_config_for_policy`=256、
+   TickConfig seed helper 保持 tuning 值。
+3. **人工恢复入口在线**：`GET /dashboard/api/cnnc-auth/status` 返回
+   `SSO_LOGIN_REQUIRED, login_required=true, cooldown_remaining_seconds=0`，
+   `last_manual_recovery` 为 2026-12-07 的成功记录；Dashboard 提供
+   `POST /api/cnnc-auth/login`（`--login-and-recover --persistent`）。登录后验证脚本
+   `_run\cnnc-final-20261213\post-login\post-login-verify.ps1` 已就绪并通过 dry-run
+   （当前退出码 3 = 登录态未恢复，不会误跑 tick）。
+
+### 10.5 未完成/风险（不扩大项目范围）
 
 1. 无服务账号/长期 token，8h TTL 决定了“每日至少一次人工重登”是产品约束；建议向中核申请长期凭证。
 2. `detail_auth_unavailable` 是“最近一次 tick”语义，不是当日累计（可读性风险，未改名以免破坏看板）。
