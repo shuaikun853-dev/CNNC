@@ -28,6 +28,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from app.services.daily_audit_store import DailyAuditStore, ProcessLock
 from app.services.incremental_audit_closeout import CloseoutConfig, run_closeout
 from app.services.incremental_audit_runtime import (
@@ -350,3 +352,193 @@ def test_status_mapping_distinguishes_auth_failure_from_generic_failure():
         RuntimeResult(generic_tick), command="tick"
     )
     assert state == "BLOCKED"
+
+
+# ---- the real production DETAIL worker seam (auth verify + bounded retry) ----
+#
+# The tests above inject a placeholder ``detail`` callable.  Production wires
+# ``_detail_worker``, whose 401 path calls ``cnnc_provider.ensure_valid(...,
+# allow_browser_refresh=False)`` and retries the SAME request exactly once.  That
+# branch (runtime 1767-1790) is what the 2026-12-11 production outage executed;
+# keep it locked down here.
+
+DETAIL_TEMPLATE = {
+    "headers": [("access-token", "AT-OLD-000000000000000000000000")],
+    "cookie": "token=AT-OLD-000000000000000000000000",
+}
+
+
+class _RotatingProvider:
+    """Minimal provider double for the production ensure_valid seam."""
+
+    def __init__(self, *, new_token="AT-NEW-111111111111111111111111", status="CNNC_AUTH_OK"):
+        self.token = "AT-OLD-000000000000000000000000"
+        self.new_token = new_token
+        self.status = status
+        self.ensure_calls = 0
+        self.ensure_kwargs: list[dict[str, Any]] = []
+
+    def get_access_token(self, **_kwargs):
+        return self.token
+
+    def ensure_valid(self, **kwargs):
+        self.ensure_calls += 1
+        self.ensure_kwargs.append(kwargs)
+        self.token = self.new_token
+
+    def get_status(self):
+        return {"status": self.status}
+
+
+def _install_detail_transport(monkeypatch, responses):
+    """Patch the module-level DETAIL transport and the payload parser."""
+    from app.services import incremental_audit_runtime as runtime_module
+    from app.services import saas_audit_core
+
+    configs: list[dict[str, Any]] = []
+
+    def fake_call_detail_api(config, _document_id, _category_id, *, timeout):
+        configs.append(dict(config))
+        return responses.pop(0)
+
+    monkeypatch.setattr(runtime_module, "call_detail_api", fake_call_detail_api)
+    monkeypatch.setattr(
+        saas_audit_core,
+        "extract_customer_price_from_detail",
+        lambda payload: {
+            "customerPrice": "9.90",
+            "customerPriceStatus": "OK",
+            "customerPriceSource": "DETAIL",
+            "customerPriceWarning": "",
+            "customerPriceEvidence": "detail",
+        },
+    )
+    return configs
+
+
+_DETAIL_ROW = {"vCommodityId": "DOC-1", "fourCategoryId": "CAT-1"}
+
+
+def test_detail_worker_verifies_token_and_retries_the_same_request_once(monkeypatch):
+    from app.services import incremental_audit_runtime as runtime_module
+
+    provider = _RotatingProvider()
+    configs = _install_detail_transport(
+        monkeypatch,
+        [
+            {"ok": False, "http_status": 401},
+            {"ok": True, "http_status": 200, "payload": {"data": {}}},
+        ],
+    )
+    worker = runtime_module._detail_worker(
+        DETAIL_TEMPLATE,
+        request_interval_seconds=0.0,
+        cnnc_provider=provider,
+    )
+
+    result = worker(_DETAIL_ROW, 30.0)
+
+    assert result["customerPriceStatus"] == "OK"
+    # Exactly one verify + one retry: the same request, never a loop.
+    assert provider.ensure_calls == 1
+    assert provider.ensure_kwargs[0]["allow_browser_refresh"] is False
+    assert len(configs) == 2
+    assert "AT-OLD" in configs[0]["cookie"]
+    assert "AT-NEW" in configs[1]["cookie"]
+    assert ("access-token", "AT-NEW-111111111111111111111111") in configs[1]["headers"]
+
+
+def test_detail_worker_stops_immediately_when_verify_says_login_required(monkeypatch):
+    from scripts.cnnc_auth_core import CnncAuthError, CnncAuthStatus
+
+    from app.services import incremental_audit_runtime as runtime_module
+
+    class _DeadProvider(_RotatingProvider):
+        def ensure_valid(self, **kwargs):
+            self.ensure_calls += 1
+            raise CnncAuthError(
+                CnncAuthStatus.SSO_LOGIN_REQUIRED, "登录态已失效，请重新登录"
+            )
+
+    provider = _DeadProvider()
+    configs = _install_detail_transport(
+        monkeypatch, [{"ok": False, "http_status": 401}]
+    )
+    worker = runtime_module._detail_worker(
+        DETAIL_TEMPLATE,
+        request_interval_seconds=0.0,
+        cnnc_provider=provider,
+    )
+
+    with pytest.raises(CnncAuthError) as caught:
+        worker(_DETAIL_ROW, 30.0)
+
+    assert caught.value.status == CnncAuthStatus.SSO_LOGIN_REQUIRED
+    assert len(configs) == 1  # no second request after the dead-credential verdict
+    assert provider.ensure_calls == 1
+
+
+def test_detail_worker_bounds_retry_when_second_request_is_still_rejected(monkeypatch):
+    from app.services import incremental_audit_runtime as runtime_module
+
+    provider = _RotatingProvider(status="SSO_LOGIN_REQUIRED")
+    configs = _install_detail_transport(
+        monkeypatch,
+        [
+            {"ok": False, "http_status": 401},
+            {"ok": False, "http_status": 401},
+        ],
+    )
+    worker = runtime_module._detail_worker(
+        DETAIL_TEMPLATE,
+        request_interval_seconds=0.0,
+        cnnc_provider=provider,
+    )
+
+    with pytest.raises(CnncAuthUnavailable) as caught:
+        worker(_DETAIL_ROW, 30.0)
+
+    assert len(configs) == 2  # one verify, one bounded retry, then stop
+    assert provider.ensure_calls == 1
+    assert "SSO_LOGIN_REQUIRED" in str(caught.value)
+    assert caught.value.status == "SSO_LOGIN_REQUIRED"
+
+
+def test_detail_worker_transient_verify_failure_stops_sweep_without_relogin(
+    monkeypatch,
+):
+    """A transient verify failure still stops the DETAIL sweep (one request).
+
+    It must NOT persist as the operator auth outage: the durable error text must
+    stay classifiable as a retryable transient failure.
+    """
+    from scripts.cnnc_auth_core import CnncAuthError, CnncAuthStatus
+
+    from app.services import incremental_audit_runtime as runtime_module
+    from app.services.cnnc_auth_outage import auth_outage_type_name_from_error_text
+    from app.workflows.incremental_price_audit import _safe_error
+
+    class _TransientProvider(_RotatingProvider):
+        def ensure_valid(self, **kwargs):
+            self.ensure_calls += 1
+            raise CnncAuthError(
+                CnncAuthStatus.AUTH_REFRESH_DEADLINE_EXCEEDED, "deadline"
+            )
+
+    provider = _TransientProvider()
+    configs = _install_detail_transport(
+        monkeypatch, [{"ok": False, "http_status": 401}]
+    )
+    worker = runtime_module._detail_worker(
+        DETAIL_TEMPLATE,
+        request_interval_seconds=0.0,
+        cnnc_provider=provider,
+    )
+
+    with pytest.raises(CnncAuthError) as caught:
+        worker(_DETAIL_ROW, 30.0)
+
+    # The sweep stops after the single futile request (no row-by-row hammering).
+    assert len(configs) == 1
+    # But the durable diagnostic is not a manual re-login demand.
+    assert auth_outage_type_name_from_error_text(_safe_error(caught.value)) is None

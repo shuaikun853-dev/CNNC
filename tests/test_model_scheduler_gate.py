@@ -271,7 +271,80 @@ def test_effective_model_config_logged_exactly_once(tmp_path, monkeypatch, capsy
         dependencies=_deps([], Clock()),
     )
     captured = capsys.readouterr()
-    assert (captured.out + captured.err).count("model_config_effective") == 1
+    lines = [
+        line
+        for line in (captured.out + captured.err).splitlines()
+        if line.startswith("model_config_effective ")
+    ]
+    assert len(lines) == 1
+    payload = json.loads(lines[0].split(" ", 1)[1])
+    assert payload["effective_concurrency"] == 256
+    assert payload["tuning_concurrency"] == 256
+    assert payload["policy_max_concurrency"] is None
+    assert payload["concurrency_notes"] == []
+
+
+def test_effective_model_config_log_reports_binary_policy_bound(
+    tmp_path, monkeypatch, capsys
+):
+    """The stderr line must report the bound the binary tick really uses.
+
+    Production wrote ``TITLE_MATCH_MODEL_MAX_CONCURRENCY=12`` into
+    ``data/model.env`` while the binary policy ran at 256; printing only the
+    tuning value made the operator read a 256-bound tree as "effective 12".
+    """
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "model.env").write_text(
+        "TITLE_MATCH_MODEL_API_KEY=offline-key\n"
+        "TITLE_MATCH_MODEL_BASE_URL=https://fixture.invalid/v1\n"
+        "TITLE_MATCH_MODEL_NAME=offline-model\n"
+        "TITLE_MATCH_MODEL_MAX_CONCURRENCY=12\n",
+        encoding="utf-8",
+    )
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    policy_source = (
+        Path(__file__).resolve().parents[1] / "config" / "same_product_match.json"
+    )
+    policy_doc = json.loads(policy_source.read_text(encoding="utf-8"))
+    policy_doc["effective_business_date"] = "2026-01-01"
+    (config_dir / "same_product_match.json").write_text(
+        json.dumps(policy_doc), encoding="utf-8"
+    )
+    monkeypatch.setattr(runtime_module, "PROJECT_DATA_ROOT", data)
+    monkeypatch.setattr(runtime_module, "PROJECT_ROOT", tmp_path)
+    _clear_tuning(monkeypatch)
+    monkeypatch.setattr(
+        runtime_module, "_configured_model_name", lambda *a, **k: "offline-model"
+    )
+    monkeypatch.setattr(
+        runtime_module,
+        "run_incremental_tick",
+        lambda *_a, **_k: runtime_module.TickSummary("COMPLETED", (), {}, {}, None),
+    )
+    run_runtime_command(
+        "tick",
+        business_date=BUSINESS_DATE,
+        runtime_root=tmp_path / "runtime",
+        dependencies=_deps([], Clock()),
+    )
+    captured = capsys.readouterr()
+    lines = [
+        line
+        for line in (captured.out + captured.err).splitlines()
+        if line.startswith("model_config_effective ")
+    ]
+    assert len(lines) == 1
+    payload = json.loads(lines[0].split(" ", 1)[1])
+    assert payload["effective_concurrency"] == 256
+    assert payload["tuning_concurrency"] == 12
+    assert payload["policy_max_concurrency"] == 256
+    assert "binary_policy_overrides_tuning" in payload["concurrency_notes"]
+    assert (
+        "tuning_below_hard_ceiling_without_provider_quota"
+        in payload["concurrency_notes"]
+    )
 
 
 # --------------------------------------------------------------------------- S04/S05 hard budget reservation

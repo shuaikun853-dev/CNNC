@@ -1,9 +1,10 @@
 # MODEL 并发边界（进程级 / 跨进程 / Provider 配额 / 审计）
 
-- 日期：2026-12-11（Asia/Shanghai）
-- 适用代码：`fix/cnnc-throughput-stability-20261210`（PR #56，Issue #55 最终收口轮）
-- 基线：`b3976e2`；本轮最终报告见
-  `docs/audits/ISSUE55_FINAL_STABILITY_CLOSEOUT_20261211.md`
+- 日期：2026-12-13（Asia/Shanghai；2026-12-11 版之后的最终业务恢复轮更新）
+- 适用代码：`fix/cnnc-final-recovery-20261213`（基于生产 `06e95fc`，PR #56/#57 之后）
+- 基线：`06e95fc34c811dfb092ac076c473a0b6dbbffcd6`；上一轮报告见
+  `docs/audits/ISSUE55_FINAL_STABILITY_CLOSEOUT_20261211.md`，本轮见
+  `docs/audits/CNNC_FINAL_BUSINESS_RECOVERY_AND_PERFORMANCE_20261213.md`
 - 相关实现：`app/services/model_execution_gate.py`、`app/services/title_match_model_adapter.py`、
   `app/services/incremental_audit_runtime.py`、`app/workflows/work_01_saas_approval_json_audit.py`
 
@@ -12,7 +13,7 @@
 | 边界 | 事实 |
 |---|---|
 | 产品策略硬上限 | `same_product_match_policy.MAX_CONCURRENCY = 256`，`SameProductPolicy` 构造期只接受 `1..256`；任何策略/部署配置超过 256 启动即失败 |
-| 单进程有效并发 | 增量 tick 是**两段解析**：①启动时 `min(TITLE_MATCH_MODEL_MAX_CONCURRENCY（env/`data/model.env`/默认 256）, Provider 配额, 256)` 得到 `effective_config` 并打印 `model_config_effective`；②`run_incremental_tick` 在 MODEL 阶段前用 `_config_for_policy` 把二进制策略（生产 `attributes_binary_v1`）的 `config.model_max_concurrency` 改写为 `min(policy.max_concurrency（config/same_product_match.json，当前 256）, 256, model_worker_limit 或 256)`；③`ModelExecutionGate` 用同一个 `resolve_concurrency` 再 clamp 到 `min(值, Provider 配额, 256)`，实际在途再受 durable 429 breaker 的 `ramp_limit` 限制。**binary policy 的生产 tick 实际 bound 由批次策略契约决定（当前 256）；`TITLE_MATCH_MODEL_MAX_CONCURRENCY` 只进入启动日志/TickConfig 初始值，不能单独把 binary tick 降到 12**（既有行为，见 §7 剩余风险） |
+| 单进程有效并发 | 增量 tick 是**两段解析**：①启动时 `min(TITLE_MATCH_MODEL_MAX_CONCURRENCY（env/`data/model.env`/默认 256）, Provider 配额, 256)` 得到 pre-policy tuning；②`run_incremental_tick` 在 MODEL 阶段前用 `_config_for_policy` 把二进制策略（生产 `attributes_binary_v1`）的 `config.model_max_concurrency` 改写为 `min(policy.max_concurrency（config/same_product_match.json，当前 256）, 256, model_worker_limit 或 256)`；③`ModelExecutionGate` 用同一个 `resolve_concurrency` 再 clamp 到 `min(值, Provider 配额, 256)`，实际在途再受 durable 429 breaker 的 `ramp_limit` 限制。**binary policy 的生产 tick 实际 bound 由批次策略契约决定（当前 256）；`TITLE_MATCH_MODEL_MAX_CONCURRENCY` 只是启动初始值，不能单独把 binary tick 降到 12。** 2026-12-13 起启动日志 `model_config_effective.effective_concurrency` 直接报告这个真实 bound（不再打印 pre-policy tuning），pre-policy tuning 保留在 `tuning_concurrency` 并带 `concurrency_notes` 说明差异 |
 | 跨进程共享硬上限 | 所有模型入口的 admission 在**一个权威协调根**下的 `<coordination root>/_model_gate/<provider-scope>/` 申请 OS 字节锁槽位；槽位数由该 Provider scope 的**权威配额文档**决定（默认 256）。**256 是多个入口合计的共享硬上限，不是每个进程各 256，也不能把各入口的 bound 相加** |
 | Provider 配额作用域 | 作用域 = 规范化 Provider base URL + model + 可选非秘密 `CNNC_MODEL_PROVIDER_ACCOUNT_LABEL`。不同 Provider 使用不同槽位目录与不同配额文档，绝不共用；同一 endpoint/model 的两个账号在未设置 account label 时保守共用一个小池（只会少用，不会超用） |
 | Provider 配额权威 | 每个作用域只有一个 `provider_quota.json`。第一个带**显式**配额的进程在控制锁内原子创建；后续进程必须匹配，或（自己的环境未显式设置时）采用共享值。显式不一致一律 fail closed（`ProviderQuotaMismatch`），不会自动扩大槽位。未显式设置时共享值为 256 代码硬上限，不写文档 |
@@ -22,13 +23,19 @@
 每个进程的实际在途由自己的 bound 决定，而所有进程同时在途的合计又被共享槽位限制在
 `min(Provider 配额, 256)`；把不同入口的 bound 相加没有合同意义，也不能据此宣称 260。
 
-### 1.1 当前生产入口的实际上限（2026-12-11 代码与部署配置核对）
+### 1.1 当前生产入口的实际上限（2026-12-13 代码与部署配置核对）
 
 - **计划任务 tick/closeout**：binary policy（`config/same_product_match.json`，`max_concurrency=256`）在
   MODEL 阶段前覆盖 `config.model_max_concurrency=256`；gate resolver 再按权威 Provider 配额/256 clamp。
-  生产 `data/model.env` 当前**没有** `TITLE_MATCH_MODEL_PROVIDER_MAX_CONCURRENCY`（只有
-  `TITLE_MATCH_MODEL_MAX_CONCURRENCY=12`，后者会被 binary policy 覆盖）→ 权威配额未显式设置，
+  生产 `data/model.env` 在 2026-12-13 部署中由 `TITLE_MATCH_MODEL_MAX_CONCURRENCY=12` 对齐为 `256`
+  （仅消除 pre-policy tuning 与真实 bound 的日志漂移；binary tick 的真实 bound 在本轮之前就已经由策略
+  覆盖为 256）；生产仍未设置 `TITLE_MATCH_MODEL_PROVIDER_MAX_CONCURRENCY` → 权威配额未显式设置，
   共享上限即 256；`LIVE_PROVIDER_NOT_VERIFIED` 仍然成立。
+- **“生产一直只有 12”是日志误读**：2026-12-11 生产 `model_config_effective` 打印的
+  `effective_concurrency=12` 是 pre-policy tuning；同一天 `model_max_inflight` 实测 61，2026-12-08/09/10
+  生产实测峰值分别为 122 / 66 / 52，均远高于 12。历史上 2026-11-05 `f8bf936` 确实把
+  **legacy runtime tuning** 从 4 提到 12（“explicit tuning still wins, bounded by 12”），但 binary
+  policy 的 `_config_for_policy` 覆盖使该 12 从未成为 `attributes_binary_v1` tick 的最终 bound。
 - **一次性文件入口**（`audit_saas_excel_file.py --use-model`、`audit_saas_json_file.py`、
   Dashboard `audit-saas-json` 接口）：work_01 线程上限 4，且每次 HTTP 仍过 gate；未显式设置配额时
   采用共享文档。
@@ -258,7 +265,11 @@ wrapper 共用，因此不在那里导出模型根，避免它们将来误用不
 - 既有回归：`tests/test_issue55_model_persistence.py`、`tests/test_issue55_model_concurrency.py`、
   `tests/test_model_scheduler_gate.py`、`tests/test_incremental_audit_runtime.py`、
   `tests/test_work_01_saas_approval_json_audit.py`、`tests/capacity/` 等；本轮实际数字见最终报告
-  `docs/audits/ISSUE55_FINAL_STABILITY_CLOSEOUT_20261211.md`。
+  `docs/audits/CNNC_FINAL_BUSINESS_RECOVERY_AND_PERFORMANCE_20261213.md`。
+- 2026-12-13 新增（`tests/test_issue55_model_concurrency.py` Part 3）：binary policy 下
+  `model_config_effective.effective_concurrency` 必须报告策略 bound 而非 pre-policy tuning；
+  `tuning_concurrency`/`policy_max_concurrency`/`concurrency_notes` 覆盖策略覆盖与
+  “seed 低于硬上限且无 Provider 配额”两种漂移；legacy policy 保持原 bound。
 - 未验证：真实 Provider / 真实招商局 / 生产库；`LIVE_PROVIDER_NOT_VERIFIED` 保持不变。
 
 ## 7. 剩余风险（未关闭项）
@@ -277,13 +288,16 @@ wrapper 共用，因此不在那里导出模型根，避免它们将来误用不
    同一日锁 + 共享槽位约束，但操作上不应与当日 tick 并行。
 5. **容量实验**：`L/C` 仍是投影，不是真实 Provider 吞吐测量；`CNNC_10K_CAPACITY_VERDICT` 不因本轮
    改动变化。
-6. **启动日志与 binary bound 的既有口径差异**：`model_config_effective.effective_concurrency` 打印的是
-   `_config_for_policy` 覆盖前的值；生产 `attributes_binary_v1` tick 实际采用批次策略 `max_concurrency`
-   （config 文件 256）。只改 `TITLE_MATCH_MODEL_MAX_CONCURRENCY` 不会降低 binary tick 并发。本轮未改
-   该已验收业务逻辑。
-7. **生产 gate 尚无运行证据**：当前部署树早于本 PR，运行目录没有 `_model_gate` / `model_call_audit.jsonl`
-   / breaker 产物；跨进程槽位、配额文档、审计 spill 只在本地真实多进程测试与代码审查中验证，
-   未在部署后的生产 tick 中观察。
+6. **启动日志与 binary bound 的口径差异（2026-12-13 已关闭）**：`model_config_effective` 过去把
+   `_config_for_policy` 覆盖前的 pre-policy tuning 打印成 `effective_concurrency`，生产因此被误读为
+   “有效并发 12”。2026-12-13 起：`effective_concurrency` = tick 真实 bound（binary policy 与
+   Provider 配额 clamp 之后），`tuning_concurrency` = pre-policy tuning，`policy_max_concurrency` =
+   策略上限；当 binary policy 覆盖 seed 或 seed 低于硬上限且无 Provider 配额时
+   `concurrency_notes` 显式标注。生产 `data/model.env` 同时从 12 对齐为 256。
+7. **生产 gate 尚无运行证据**：部署后的生产 tick 因 CNNC 登录态过期（8h TTL、无 refresh token）
+   在 DETAIL 阶段即 `CnncAuthError`，从未进入 MODEL 阶段；运行目录没有 `_model_gate` /
+   `model_call_audit.jsonl` / breaker 产物。跨进程槽位、配额文档、审计 spill 只在本地真实多进程
+   测试与代码审查中验证，未在部署后的生产 tick 中观察。
 8. **文件锁前提**：`ProcessLock` 是 advisory byte lock，生产假设 runtime root 在本地 NTFS（E:）；网络
    文件系统/同步盘的锁语义不同，未验证。
 9. **审计 spill 的恢复**：同进程下一次成功追加会自动合并自己的 spill；tick/closeout/recover-model

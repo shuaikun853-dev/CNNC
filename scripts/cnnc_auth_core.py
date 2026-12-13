@@ -31,7 +31,7 @@ import time
 import urllib.error
 import urllib.request
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 from uuid import uuid4
@@ -158,6 +158,14 @@ def redact_secret(value: str) -> str:
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+_SHANGHAI_TZ = timezone(timedelta(hours=8))
+
+
+def _shanghai_business_date() -> str:
+    """Business date used by the prewarm auth-pause latch (Asia/Shanghai)."""
+    return datetime.now(_SHANGHAI_TZ).date().isoformat()
 
 
 def _iso_to_epoch(value: str) -> float | None:
@@ -643,10 +651,15 @@ class CnncAuthProvider:
             credential_version = str(
                 state.get("obtained_at") or state.get("last_refresh_at") or ""
             )
+            # The pause latch is business-date scoped.  Without an explicit day
+            # the cross-day re-arm guard can never fire, so a deadline pause
+            # armed on day N would refuse every day-N+1 re-arm (fail-open: the
+            # scanner keeps reading CNNC with the dead credential).
             PrewarmAuthPause(self.prewarm_pause_path).pause(
                 "harvest_deadline",
                 event_at=str(state.get("last_failure_at") or ""),
                 credential_version=credential_version,
+                business_date=_shanghai_business_date(),
             )
         except (OSError, ImportError, ValueError) as exc:
             logger.warning(

@@ -34,6 +34,7 @@ from app.services.same_product_match_policy import (
     SameProductPolicy,
     model_input_fingerprint,
     pin_same_product_contract,
+    policy_concurrency_bound,
     resolve_run_policy,
 )
 from app.services.daily_audit_store import (
@@ -440,6 +441,25 @@ def _safe_error(exc: BaseException) -> str:
     code = getattr(exc, "code", None)
     if isinstance(code, int):
         return f"{type(exc).__name__}(status={code})"
+    # CNNC provider errors carry a fixed internal status vocabulary (never a
+    # credential).  Persist it so a later audit can tell a dead login
+    # (SSO_LOGIN_REQUIRED) from a transient lock/deadline failure instead of
+    # treating every CnncAuthError as "the operator must log in again".  Only
+    # the fixed CnncAuthStatus vocabulary may be persisted verbatim.
+    auth_status = getattr(exc, "status", None)
+    if isinstance(auth_status, str) and auth_status:
+        try:
+            from scripts.cnnc_auth_core import CnncAuthStatus
+
+            known_statuses = {
+                value
+                for name, value in vars(CnncAuthStatus).items()
+                if name.isupper() and isinstance(value, str)
+            }
+        except Exception:  # noqa: BLE001 - classification must not mask the tick
+            known_statuses = set()
+        if auth_status in known_statuses:
+            return f"{type(exc).__name__}({auth_status})"
     attempts = getattr(exc, "attempts", None)
     last_cause = getattr(exc, "last_cause", None)
     if isinstance(attempts, int) and hasattr(exc, "elapsed_seconds"):
@@ -1306,13 +1326,12 @@ def _config_for_policy(config: "TickConfig", policy: SameProductPolicy) -> "Tick
         return replace(config, matching_policy=LEGACY_POLICY)
     bound = policy if policy.model_name else policy.with_model(config.model_name)
     # WP2: the policy may only pick a value at or below the code hard
-    # ceiling.  A policy object cannot raise the runtime bound; the loader
-    # (and the policy dataclass itself) already reject values above it.
+    # ceiling; the shared helper is the same source the startup log reports.
     # ``model_worker_limit`` is a separate execution cap used by the offline
     # lab when its virtual clock already books aggregate throughput.
-    effective_concurrency = min(
-        int(bound.max_concurrency), HARD_MODEL_MAX_CONCURRENCY
-    )
+    policy_bound = policy_concurrency_bound(bound)
+    assert policy_bound is not None  # binary branch above
+    effective_concurrency = policy_bound
     if config.model_worker_limit is not None:
         effective_concurrency = min(
             effective_concurrency, int(config.model_worker_limit)

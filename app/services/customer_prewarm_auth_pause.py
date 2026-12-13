@@ -47,6 +47,21 @@ DEFAULT_PAUSE_PATH = (
 )
 
 
+def _is_stale_business_date_latch(
+    payload: dict[str, object] | None, current_day: str
+) -> bool:
+    """True when an armed latch belongs to an earlier business day.
+
+    ``active()`` ignores such a latch so prewarm is usable again next day; the
+    pause writer must treat it as overwritable for the same reason (otherwise
+    the old latch refuses every new pause call and the scanner fails open).
+    """
+    if not payload or payload.get("paused") is False:
+        return False
+    payload_day = str(payload.get("business_date") or "")
+    return bool(payload_day and current_day and payload_day < current_day)
+
+
 class PrewarmAuthPause:
     def __init__(self, path: Path | str = DEFAULT_PAUSE_PATH, *, business_date: str = ""):
         self.path = Path(path).absolute()
@@ -94,15 +109,14 @@ class PrewarmAuthPause:
             return False
         if payload.get("paused") is False:
             return False
-        payload_day = str(payload.get("business_date") or "")
         current_day = str(business_date or self._business_date or "")
-        if payload_day and current_day and payload_day < current_day:
+        if _is_stale_business_date_latch(payload, current_day):
             # A latch armed for an earlier business day must not keep pausing
             # prewarm forever; STEP_1 state is unaffected.
             logger.warning(
                 "prewarm auth pause from business_date=%s is stale for %s; "
                 "latch ignored for this business day",
-                payload_day,
+                payload.get("business_date"),
                 current_day,
             )
             return False
@@ -122,7 +136,12 @@ class PrewarmAuthPause:
     ) -> bool:
         with self._locked():
             payload = self._read()
-            if payload is not None and payload.get("paused") is not False:
+            current_day = str(business_date or self._business_date or "")
+            if (
+                payload is not None
+                and payload.get("paused") is not False
+                and not _is_stale_business_date_latch(payload, current_day)
+            ):
                 return False
             if not force:
                 event_dt = None
