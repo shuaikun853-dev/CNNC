@@ -24,6 +24,10 @@
    `harvest_read_jobs=0 / lanes=0 / peak_inflight=0`（当时只有 1 个 harvest-eligible job，走小批量旧单
    lane 分支）；写路径（建任务/Priority/SUBMIT_UNKNOWN）仍严格串行。其他爬虫平台没有证据支持照搬 3 路，
    本轮未改。
+4. **本轮代码已通过 CI 并部署生产**：PR #58（merge `3cd39ee…`），CI run `49116335128` success；
+   生产 `/health=ok`，启动日志已报告 `effective_concurrency=256`，受控 shadow tick 以
+   `CnncAuthError(SSO_LOGIN_REQUIRED)` fail-closed（`model_attempts=0`）。**认证未恢复前完整业务
+   FULL_BUSINESS_FLOW=NOT_VERIFIED**，唯一人工操作见 §10.2。
 
 ## 1. 问题清单
 
@@ -225,7 +229,7 @@ ramp/审计/durable claim/跨进程槽位/TLS opener 复用。
 | 招商局只读并发 | `pytest tests\test_issue55_harvest_read_concurrency.py -q` | **19 passed**（local 2.89x） |
 | MODEL 回归/多进程/配额/审计 spill | `tests\test_issue55_model_persistence.py`、`test_issue55_model_cross_process.py`、`test_issue55_quota_authority.py`、`test_issue55_audit_spill.py` | 本地真实子进程全绿（审计员：8 文件 152 passed；本轮受改文件已复跑） |
 | DETAIL 认证 / prewarm / M2 | Issue #55 认证套件 | 通过（含新增生产 seam） |
-| 完整 pytest | `python -B -m pytest -q --basetemp=E:\_zcode_tmp\bt-final` | **见 §10 更新**（从最终树重启执行） |
+| 完整 pytest | `python -B -m pytest -q --basetemp=E:\_zcode_tmp\bt-final` | **5289 passed, 8 failed, 10 skipped, 1 xfailed in 21:57**。8 失败经基线 `06e95fc` 复核均非本轮回归：7 个 `test_runtime_artifact_retention` 因本机 PATH 无 `pwsh`（基线同样 7 failed）；1 个 `test_cnnc_auth_write_amplification::test_two_processes_single_flight` 为 Windows 多进程锁偶发 `PermissionError`（单测 4/4 通过、基线通过） |
 | compileall | `python -B -m compileall -q app scripts tools` | PASS |
 | PowerShell Parser | 19 个 `scripts\*.ps1` + fixtures | PASS (19/19) |
 | Dashboard JS | `node tests\js\run_dashboard_js_tests.js` | ALL PASS |
@@ -234,6 +238,7 @@ ramp/审计/durable claim/跨进程槽位/TLS opener 复用。
 | Secret Scan | TESTING.md §3 模式 + auth token 字面量扫描 | PASS（仅合成测试 token） |
 | 文档预算/结构 | `pytest tests\test_context_documents.py -q` | **5 passed** |
 | 独立审查 | Standards + Spec 双轴 sub-agent | 见 §9 |
+| GitHub CI | `.github/workflows/critical-safety-tests.yml`（run `49116335128`） | **PASS** |
 
 ## 7. 生产部署与回滚
 
@@ -311,12 +316,12 @@ ramp/审计/durable claim/跨进程槽位/TLS opener 复用。
 | MODEL_PERFORMANCE_VERIFIED | **NO**（认证阻断，生产未进 MODEL；仅 loopback 本地证据） |
 | ZHAOSHANG_READ_CONCURRENCY_VERIFIED | **NO（部署 YES / 生产生效 NOT_VERIFIED，峰值 0）** |
 | OTHER_CRAWLER_OPTIMIZATION | **NO_SAFE_CHANGE（无证据支持；写路径保持串行）** |
-| FULL_BUSINESS_FLOW | **NOT_VERIFIED**（等待人工登录） |
-| REGRESSION | **PASS（targeted；full pytest 见 §10.3）** |
+| FULL_BUSINESS_FLOW | **NOT_VERIFIED**（等待人工登录；生产 shadow tick 已证明 fail-closed） |
+| REGRESSION | **PASS**（targeted 397 + full pytest 5289 passed；8 失败经基线复核非本轮回归，见 §6） |
 | INDEPENDENT_REVIEW | **PASS** |
-| GITHUB_CI | **见 §10.3** |
-| PRODUCTION_DEPLOYED | **见 §10.3** |
-| ROLLBACK_READY | **YES** |
+| GITHUB_CI | **PASS**（run `49116335128`；PR #58 已合并） |
+| PRODUCTION_DEPLOYED | **YES**（生产 HEAD `3cd39ee1ffa2904853b3c742ef3ad2219bec7f41`） |
+| ROLLBACK_READY | **YES**（备份 + `ROLLBACK.ps1` dry-run 通过） |
 
 ### 10.2 唯一需要的人工操作（1 次）
 
@@ -334,15 +339,40 @@ ramp/审计/durable claim/跨进程槽位/TLS opener 复用。
 等待下一个自然 tick 后查看 `scheduler_logs\<当日>.log` 的 `model_config_effective`（应为
 `effective_concurrency=256`）与当日 `daily_status.json` 的 `detail/model` 计数。
 
-### 10.3 收尾更新（需在部署后补齐）
+### 10.3 收尾更新（2026-12-13 部署执行记录）
 
-- 本轮合并 SHA / 生产部署 SHA：
-- 新备份目录：
-- 部署后 `model_config_effective` probe 输出：
-- 生产只读核查（task/dashboard/auth state）：
-- CI run 结果：
-- 完整 pytest 结果：
-- 真实业务验证（DETAIL/MODEL/招商局/出表）：**NOT_VERIFIED（等待 10.2 人工登录）**
+- **代码合并**：PR #58，merge commit `3cd39ee1ffa2904853b3c742ef3ad2219bec7f41`
+  （代码提交 `f977168`），CI run `49116335128` success，合并入 `fix/cnnc-new-portal-auth-20261207`。
+- **生产部署**：2026-12-13T21:43:46+08:00，`cnnc-prod-runtime` HEAD = `3cd39ee…`，worktree clean；
+  部署前 HEAD = `06e95fc…`。
+- **新备份目录**：`E:\.A中核运维\_release_backups\final-recovery-20261213-213656`
+  （21 文件 / 1.5MB：`PREFLIGHT.json`、`DEPLOY.json`、`ROLLBACK.ps1`+`ROLLBACK.md`、
+  `sqlite\state.sqlite3` + sha256 清单、`model-env-fingerprint.json`、9 个 CNNC task XML、进程/health）。
+  `ROLLBACK.ps1` 默认 dry-run、`-Execute` 才执行：`git reset --hard 06e95fc` + 恢复
+  `TITLE_MATCH_MODEL_MAX_CONCURRENCY=12`（API Key 不动）+ 重启 Dashboard + `/health` 轮询。
+  部署后 dry-run 通过。
+- **配置对齐**：`data/model.env` 仅改 `TITLE_MATCH_MODEL_MAX_CONCURRENCY: 12 -> 256`
+  （sha256 `91ACAE77…`，API Key 未动/未记录）。
+- **部署后 probe（真实生产代码树）**：`IMPORT_OK 256`；
+  `model_config_effective {"effective_concurrency":256,"tuning_concurrency":256,
+  "policy_max_concurrency":256,"provider_quota":null,"policy":"attributes_binary_v1",
+  "concurrency_notes":[]}`（误导性的 12 已消失）。
+- **Dashboard**：`/health status=ok`（重启后 90s 内恢复）；`CNNC-PriceAudit-Incremental`
+  nextRun=2026-12-14 09:00。
+- **生产手动 shadow tick（1 次，受控验证，21:44）**：真实生产日志
+  `model_config_effective … effective_concurrency=256 … tuning_concurrency=256`；
+  `auth-preflight: SSO_LOGIN_REQUIRED`；结果 `outcome=FAILED`、
+  `error_type=CnncAuthError(SSO_LOGIN_REQUIRED)`、`detail_auth_unavailable=1`、
+  `detail_requests=0`、`model_attempts=0`、`mode=shadow`——**fail-closed、无伪造成功、未消耗 MODEL**；
+  运行目录 `runtime\incremental_price_audit\2026-12-13`（周日受控验证批次，保留不删）。
+- **当前认证状态**：`SSO_LOGIN_REQUIRED`，`login_required=true`，token obtained_at=`2026-12-11T01:20:30Z`
+  → 仍等待 §10.2 的唯一人工登录。
+- **真实业务验证（DETAIL/MODEL/招商局/出表）**：**NOT_VERIFIED**——需人工登录后由下一个自然
+  tick（2026-12-14 09:00 起）自动续跑；届时按 §10.2 只读核对 `model_config_effective` 与
+  `daily_status.json` 的 detail/model 计数。
+- **完整 pytest**：5289 passed / 8 failed / 10 skipped / 1 xfailed（21:57）；8 失败经基线复核
+  非本轮回归（见 §6）。
+- **本报告的本次更新**：docs-only 提交，不改变生产代码；生产代码仍为 `3cd39ee…` 合并内容。
 
 ### 10.4 未完成/风险（不扩大项目范围）
 
