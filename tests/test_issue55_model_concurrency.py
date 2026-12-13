@@ -255,3 +255,124 @@ def test_real_parallel_inflight_scales_past_the_old_12_ceiling(tmp_path, monkeyp
     assert observed > 12, "provider observed only %d concurrent" % observed
     assert observed >= 20, "provider observed only %d concurrent" % observed
     assert elapsed < calls * latency / 2, "elapsed %.2fs is not parallel" % elapsed
+
+
+# ---------------------------------------------------------------------------
+# Part 3: the startup log must report the bound the binary tick really uses.
+#
+# `TITLE_MATCH_MODEL_MAX_CONCURRENCY` (process env / data/model.env) only seeds
+# the initial TickConfig.  For the production binary policy `_config_for_policy`
+# replaces it with the policy bound (config/same_product_match.json, 256).  The
+# one-line `model_config_effective` log used to print only the pre-policy tuning, so a
+# production tree that really ran at 256 could be read as "effective 12".
+# ---------------------------------------------------------------------------
+
+BUSINESS_DATE = "2026-12-11"
+MODEL_NAME = "offline-model"
+
+
+def _binary_policy(max_concurrency: int = 256):
+    from app.services.same_product_match_policy import (
+        BINARY_POLICY_VERSION,
+        SameProductPolicy,
+    )
+
+    return SameProductPolicy(
+        policy_version=BINARY_POLICY_VERSION,
+        selected=True,
+        max_concurrency=max_concurrency,
+        model_name=MODEL_NAME,
+    )
+
+
+def _effective_payload(monkeypatch, *, tuning, policy):
+    from app.services import incremental_audit_runtime as runtime
+
+    monkeypatch.setattr(
+        runtime, "_read_model_runtime_tuning", lambda path=None: dict(tuning)
+    )
+    monkeypatch.setattr(runtime, "_runtime_model_batch_size", lambda path=None: 1)
+    monkeypatch.delenv("TITLE_MATCH_MODEL_PROVIDER_MAX_CONCURRENCY", raising=False)
+    try:
+        return runtime._resolve_effective_model_config(
+            day=BUSINESS_DATE, policy=policy, invocation="scheduler"
+        )
+    finally:
+        os.environ.pop("TITLE_MATCH_MODEL_PROVIDER_MAX_CONCURRENCY", None)
+
+
+def test_startup_log_reports_binary_policy_bound_not_legacy_tuning(monkeypatch):
+    payload = _effective_payload(
+        monkeypatch,
+        tuning={"TITLE_MATCH_MODEL_MAX_CONCURRENCY": "12"},
+        policy=_binary_policy(256),
+    )
+    # effective_concurrency is what the tick really uses, not the pre-policy tuning.
+    assert payload["effective_concurrency"] == 256
+    assert payload["tuning_concurrency"] == 12
+    assert payload["policy_max_concurrency"] == 256
+    assert "binary_policy_overrides_tuning" in payload["concurrency_notes"]
+
+
+def test_startup_log_reports_provider_quota_clamped_binary_bound(monkeypatch):
+    payload = _effective_payload(
+        monkeypatch,
+        tuning={
+            "TITLE_MATCH_MODEL_MAX_CONCURRENCY": "256",
+            "TITLE_MATCH_MODEL_PROVIDER_MAX_CONCURRENCY": "2",
+        },
+        policy=_binary_policy(256),
+    )
+    assert payload["effective_concurrency"] == 2
+    assert payload["tuning_concurrency"] == 2
+    assert payload["provider_quota"] == 2
+    assert "binary_policy_overrides_tuning" not in payload["concurrency_notes"]
+
+
+def test_legacy_policy_keeps_the_startup_bound(monkeypatch):
+    from app.services.same_product_match_policy import LEGACY_POLICY
+
+    payload = _effective_payload(
+        monkeypatch,
+        tuning={"TITLE_MATCH_MODEL_MAX_CONCURRENCY": "12"},
+        policy=LEGACY_POLICY,
+    )
+    assert payload["effective_concurrency"] == 12
+    assert payload["policy_max_concurrency"] is None
+    assert payload["concurrency_notes"] == []
+
+
+def test_tuning_below_hard_ceiling_without_provider_quota_is_flagged(monkeypatch):
+    payload = _effective_payload(
+        monkeypatch,
+        tuning={"TITLE_MATCH_MODEL_MAX_CONCURRENCY": "12"},
+        policy=_binary_policy(256),
+    )
+    assert (
+        "tuning_below_hard_ceiling_without_provider_quota"
+        in payload["concurrency_notes"]
+    )
+
+
+def test_tick_config_seed_stays_legacy_while_the_log_reports_the_real_bound(
+    monkeypatch,
+):
+    """The log fix must not raise a LEGACY tick's historical concurrency."""
+    from app.services import incremental_audit_runtime as runtime
+
+    payload = _effective_payload(
+        monkeypatch,
+        tuning={"TITLE_MATCH_MODEL_MAX_CONCURRENCY": "12"},
+        policy=_binary_policy(256),
+    )
+    assert payload["effective_concurrency"] == 256
+    assert runtime._tick_config_tuning_concurrency(payload) == 12
+
+
+def test_tick_config_seed_falls_back_to_effective_for_legacy_payloads():
+    from app.services import incremental_audit_runtime as runtime
+
+    assert (
+        runtime._tick_config_tuning_concurrency({"effective_concurrency": 256})
+        == 256
+    )

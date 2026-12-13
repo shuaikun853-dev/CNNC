@@ -151,7 +151,7 @@ powershell -NoProfile -File scripts\register_incremental_price_audit_tasks.ps1 `
 
 | 键 | 默认 | 生效位置与优先级 |
 |---|---|---|
-| `TITLE_MATCH_MODEL_MAX_CONCURRENCY` | 未设置时默认 256（代码硬上限；受 Provider 配额约束） | 进程环境变量 > `data/model.env` > 默认;只作用于增量流水线；配置值 >256/≤0/非整数启动即失败。注意：该值先写入 `TickConfig` 并出现在 `model_config_effective`，但生产 `attributes_binary_v1` 路径在 MODEL 阶段前由 `_config_for_policy` 改用批次策略的 `max_concurrency`（`config/same_product_match.json`，当前 256），本键不能单独把 binary tick 降并发（既有行为，见 `docs/architecture/MODEL_CONCURRENCY_BOUNDARY.md` 剩余风险） |
+| `TITLE_MATCH_MODEL_MAX_CONCURRENCY` | 未设置时默认 256（代码硬上限；受 Provider 配额约束） | 进程环境变量 > `data/model.env` > 默认;只作用于增量流水线；配置值 >256/≤0/非整数启动即失败。注意：该值只是启动 seed；生产 `attributes_binary_v1` 路径在 MODEL 阶段前由 `_config_for_policy` 改用批次策略的 `max_concurrency`（`config/same_product_match.json`，当前 256），本键不能单独把 binary tick 降并发。2026-12-13 起 `model_config_effective.effective_concurrency` 直接打印**真实 bound**，该 seed 保留在 `tuning_concurrency`，并在 `concurrency_notes` 标注 `binary_policy_overrides_tuning` / `tuning_below_hard_ceiling_without_provider_quota` |
 | `TITLE_MATCH_MODEL_PROVIDER_MAX_CONCURRENCY` | 未设置（不限额） | 进程环境变量 > `data/model.env`（tick/closeout/`audit_saas_excel_file.py` 会读取并导出）；Provider 契约配额，只降不升；有效并发 = `min(配置值, Provider 配额, 256)`。首次显式值成为该 Provider scope 的权威 `provider_quota.json`；其他入口显式值不一致时 fail closed，未显式设置则采用共享值。变更须停入口、无在途槽位后走 `set_provider_quota()` |
 | `ZHAOSHANG_BATCH_HARVEST_READ_CONCURRENCY` | 3 | 进程环境变量 > 默认；只允许 1..3；非法值启动即失败；只作用于 batch-bridge harvest 的**只读**段（progress/probe/SQL 结果读取），创建/提交/priority 写保持串行 |
 | `TITLE_MATCH_MODEL_INCREMENTAL_BATCH_SIZE` | 未设置（无论取值，实际派发都强制单 target=1） | 进程环境变量 > `data/model.env` > 默认;仅校验正整数、不改变批大小;增量专属键,work_01 不识别 |
@@ -166,8 +166,9 @@ powershell -NoProfile -File scripts\register_incremental_price_audit_tasks.ps1 `
   `TITLE_MATCH_MODEL_PROVIDER_MAX_CONCURRENCY` 只降不升，有效并发 = `min(配置, Provider 配额, 256)`。
   **二进制策略的两段解析**：生产 `attributes_binary_v1` 下，`run_incremental_tick` 在 MODEL 阶段前调用
   `_config_for_policy`，把 `config.model_max_concurrency` 改为 `min(policy.max_concurrency（config 文件 256）,
-  256, model_worker_limit 或 256)`。因此 tick 模型阶段实际 bound 由策略契约决定；启动日志
-  `model_config_effective` 中的 `effective_concurrency` 是该覆盖前的初始值，二者要一起核对。
+  256, model_worker_limit 或 256)`。因此 tick 模型阶段实际 bound 由策略契约决定。2026-12-13 起启动日志
+  `model_config_effective` 的 `effective_concurrency` 就是该真实 bound；`tuning_concurrency` 才是 seed，
+  `policy_max_concurrency`/`concurrency_notes` 用于识别策略覆盖与配置漂移（历史 12 只是 seed，不是生产实际并发）。
   所有模型入口（tick、`recover-model`、文件/人工入口、任何导入 adapter 的 CLI）共用同一并发门禁、429 熔断、
   幂等批次 claim 和审计 JSONL。每轮启动在 stderr 打印一行 `model_config_effective {...}`（stdout 仍只输出单个 JSON 结果），供审计实际生效值。
   该门禁的**进程内** bound 之外还有**跨进程共享槽位**（`<coordination root>/_model_gate/<provider-scope>/`，既有
@@ -184,11 +185,11 @@ powershell -NoProfile -File scripts\register_incremental_price_audit_tasks.ps1 `
   仍由 `incremental_price_audit.lock` 保证，但**不覆盖**人工文件入口。
 * **部署调参观测（2026-12-10，非产品硬上限）**:生产运行时 `data/model.env` 观测到
   `TITLE_MATCH_MODEL_MAX_CONCURRENCY=12`。这是**部署调参数据**，不是产品模型硬上限，也不是本文历史
-  capacity-lab 的 C=12 实验。在当前代码的 binary policy 路径下它只进入启动日志/TickConfig 初始值，
-  随后被批次策略 `max_concurrency`（config 文件 256）覆盖，所以该部署 tick 的模型阶段 bound 实际为
-  256（未设置 Provider 配额时），而不是 12；任何时刻的权威有效值必须同时核对启动 stderr 的
-  `model_config_effective {...}` 行与实际批次策略（`data/model.env` 被 gitignore，本仓库工作树不含该文件，
-  本轮未离线复核该观测）。
+  capacity-lab 的 C=12 实验。在当前代码的 binary policy 路径下它只作为 `tuning_concurrency`/TickConfig
+  初始值，随后被批次策略 `max_concurrency`（config 文件 256）覆盖，所以该部署 tick 的模型阶段 bound 实际为
+  256（未设置 Provider 配额时），而不是 12。2026-12-13 起启动日志 `effective_concurrency` 直接报告策略
+  覆盖后的真实 bound，`tuning_concurrency` 才是 seed，`policy_max_concurrency`/`concurrency_notes`
+  标明覆盖与漂移；生产 `data/model.env` 的 seed 也已从 12 对齐为 256（该文件被 gitignore）。
 * **招商局只读并发（Issue #55）**:batch-bridge harvest 仅对身份独立的只读 job（progress 查询 / materialization probe /
   精确 SQL 结果读取）最多 3 路扇出；`SUBMIT_UNKNOWN` 对账、`crawlTaskManage/add`、Priority 数据库更新和其他远端写
   保持原有串行与顺序。整次 sweep 共享单一绝对 deadline，未开始时返回 `{"deferred": true}` 并退还 claim。
@@ -453,6 +454,15 @@ formal output path。`NO_RESULT` 价格留空，真实零价保留为 0，未决
 - Snapshot discovery 使用独立 180 秒总预算，以保留 adapter 现有单请求 60 秒、每页最多 3 次的有限重试；
   Detail、Model、harvest、planner 和 submit 的单次外部 callback 仍保持 60 秒。
 
+- **CNNC 登录态限制（新门户，2026-12-07 起）**：AT `token` cookie 是 8 小时 TTL、无 refresh_token、
+  账号级单会话；所有生产续期入口（`CNNC-CurlRefresh-1800`、tick 的 daily-curl-guard、DETAIL 401 后的
+  `ensure_valid(allow_browser_refresh=False)`）都只验证不续期。到期只能由人工重新登录
+  （Dashboard「重新登录」的 `--login-and-recover --persistent`，或日常 Chrome 的 token bridge 扩展导入），
+  系统不会自动登录/打开浏览器。到期后 DETAIL 首个请求即 fail closed：tick `FAILED`、
+  `error_type=CnncAuthError`、`detail_auth_unavailable` 计数 +1、状态 `WAITING_USER`，不产生成功响应、
+  不把认证失败当无数据、不消耗 MODEL；**瞬时认证状态**（锁超时/refresh deadline/state 写失败等）同样
+  立即停止 DETAIL sweep，但不再被持久化成“需要人工重登”（2026-12-13 修复）。登录态恢复后下一次 tick 自动续跑。
+
 - `--shadow` 是默认模式：runtime 装配 SaaS/中核发现、Detail、模型，以及已记录任务的 legacy
   `wait-export-only` / 精确 unknown-submit 对账，但没有 crawl planner 或 submitter，不能创建招商局任务。
   它不是本地网络 dry-run：已有 remote job 满足上文时间、最终远端查询成功和 exact URL 原子 claim 门禁时，
@@ -532,7 +542,8 @@ task name 使用业务日和 immutable 请求集生成同日稳定、跨日不�
   随后 `run_incremental_tick` 在 MODEL 阶段前调用 `_config_for_policy`，二进制策略（生产
   `attributes_binary_v1`）把它改写为 `min(policy.max_concurrency（config/same_product_match.json 当前 256）,
   256, model_worker_limit 或 256)`。所以**实际模型阶段 bound 看批次策略 + Provider 配额 + 256**；
-  `model_config_effective` 只是覆盖前的初始值，两者要一起核对。`effective_concurrency=1 / effective_batch_size=10`
+  2026-12-13 起 `model_config_effective.effective_concurrency` 已直接报告这个真实 bound，
+  `tuning_concurrency` 才是策略覆盖前的 seed，二者不再需要人工比对。`effective_concurrency=1 / effective_batch_size=10`
   只出现在 `drain-only` / `harvest-only` lifecycle-only 分支（只收既有远端任务、从不调用模型），不是生产
   tick 的模型基线，更不是产品硬上限。adapter 的默认上限是 3 attempts / 300 秒，
   但 tick 传入单次 callback 的 external cap 默认 60 秒，故每个批次实际最多 3 次 HTTP，
@@ -593,6 +604,9 @@ python -m pytest tests\test_incremental_audit_runtime.py tests\test_incremental_
   “停止本轮网络查询”；暂停按事件时间/凭证版本/业务日 fenced，旧事件或同瞬刻 `Z`/`+00:00` 不得重新暂停。
   预爬自身始终不自动刷新认证、不从旧 cURL 初始化认证状态，也不打开浏览器；本地 intake 和缓存刷新继续。
   认证状态的 `last_status` 后续变化不能自动解除暂停；删除 pause JSON 也不会静默解除（墓碑 fail-closed）。
+  暂停闩锁按业务日失效（新业务日不再单凭旧日暂停阻断），但**旧业务日的暂停必须允许被当日新的认证失败重新武装**：
+  2026-12-13 前 `pause()` 对已暂停的旧闩锁直接返回 False，导致跨日后既不受旧暂停保护、又无法重新暂停，
+  预爬会用失效凭证每轮继续请求 CNNC；该 fail-open 已修复，当前日失败会覆盖旧日闩锁。
   仅 Dashboard 人工重新登录并完成认证恢复，或人工 cURL 刷新且核验成功后，清除暂停标记；下一次自然扫描恢复网络查询。
   失败或定时预检不清除。不修改中核认证状态文件，也不清理已有浏览器 Profile。
 - dry-run 一行用法:`python scripts\customer_prewarm_scan.py --dry-run`(prewarm 状态与缓存写入全部落在

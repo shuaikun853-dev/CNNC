@@ -123,6 +123,7 @@ from app.services.same_product_match_policy import (
     LEGACY_POLICY,
     SameProductPolicy,
     load_same_product_policy,
+    policy_concurrency_bound,
 )
 from app.services.model_execution_gate import (
     HARD_MODEL_MAX_CONCURRENCY,
@@ -270,7 +271,15 @@ class CnncAuthUnavailable(RuntimeError):
     The durable stage classifier must treat this as an auth-paused condition,
     not as a deterministic per-row failure: one global outage must not convert
     every touched DETAIL row into TERMINAL_FAILED.
+
+    ``status`` carries the provider :class:`CnncAuthStatus` value when the
+    wrapper was built from one, so durable error text can distinguish a dead
+    login (manual re-auth) from a transient lock/deadline failure.
     """
+
+    def __init__(self, message: str = "", *, status: str | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 
@@ -1197,13 +1206,13 @@ def _completeness_status_text(completeness: Mapping[str, Any] | None) -> str:
 
 
 def _is_auth_outage_error_text(error: object) -> bool:
-    """True when a persisted tick error names a CNNC auth outage.
+    """True when a persisted tick error requires operator re-authentication.
 
-    Issue #55 F2: a global credential outage is a *manual re-authentication*
-    condition, never a generic technical blocker.  The durable error text is
-    written by ``_safe_error`` as ``<TypeName>: <diagnostic>``; the provider-side
-    alias ``CnncAuthError`` is classified the same way.  Single source of truth:
-    :mod:`app.services.cnnc_auth_outage`.
+    Issue #55 F2: a dead credential is a *manual re-authentication* condition,
+    never a generic technical blocker.  The durable error text is written by
+    ``_safe_error`` as ``<TypeName>`` / ``<TypeName>(<STATUS>)``; transient
+    provider statuses are excluded by the shared classifier so they stay
+    retryable.  Single source of truth: :mod:`app.services.cnnc_auth_outage`.
     """
     return auth_outage_type_name_from_error_text(error) is not None
 
@@ -1755,7 +1764,8 @@ def _detail_worker(
                     current_at = cnnc_provider.get_access_token()
                 except CnncAuthError as exc:
                     raise CnncAuthUnavailable(
-                        f"CNNC auth unavailable: token fetch failed ({exc.status})"
+                        f"CNNC auth unavailable: token fetch failed ({exc.status})",
+                        status=str(exc.status),
                     ) from exc
                 _apply_cnnc_at(config, current_at)
             response = call_detail_api(
@@ -1805,7 +1815,10 @@ def _detail_worker(
             except Exception:
                 auth_status = ""  # duck-typed provider 无 get_status 时不掩盖原错误
             suffix = f"（认证状态: {auth_status}）" if auth_status else ""
-            raise CnncAuthUnavailable(f"CNNC 认证失败：刷新重试后仍被拒{suffix}")
+            raise CnncAuthUnavailable(
+                f"CNNC 认证失败：刷新重试后仍被拒{suffix}",
+                status=auth_status or None,
+            )
         if not response.get("ok"):
             # Typed transport failure: keep the real HTTP status so the durable
             # retry classifier can separate transient (None/408/429/5xx/403/412)
@@ -2187,6 +2200,22 @@ def _export_provider_quota_environment(
     return quota
 
 
+def _tick_config_tuning_concurrency(effective_model_config: Mapping[str, Any]) -> int:
+    """The un-overridden TickConfig tuning value (validated TITLE_MATCH value,
+    already clamped by the optional Provider quota and the code hard ceiling).
+
+    ``effective_concurrency`` in the log is the real post-policy bound in the
+    binary path; the TickConfig initial value must stay the pre-policy tuning
+    value so a LEGACY tick keeps its historical concurrency.  Kept as one helper
+    so the log truthfulness fix cannot silently change execution behaviour.
+    """
+    return int(
+        effective_model_config.get(
+            "tuning_concurrency", effective_model_config["effective_concurrency"]
+        )
+    )
+
+
 def _resolve_effective_model_config(
     *, day: str, policy: SameProductPolicy, invocation: str
 ) -> dict[str, Any]:
@@ -2210,9 +2239,37 @@ def _resolve_effective_model_config(
     # The batch-size key remains validated but is forced to one target per
     # request; its historical value cannot re-enable multi-target payloads.
     batch_size = _runtime_model_batch_size()
-    effective_concurrency = _runtime_model_max_concurrency()
+    # ``TITLE_MATCH_MODEL_MAX_CONCURRENCY`` only seeds the initial TickConfig.
+    # For the production binary policy ``_config_for_policy`` replaces it with
+    # the pinned policy bound, which is what the tick really runs at.  Report
+    # that bound in the log while keeping the tuning value as the TickConfig
+    # initial value, so legacy/no-policy ticks keep their historical
+    # concurrency and this observability fix changes no runtime behaviour.
+    tuning_concurrency = _runtime_model_max_concurrency_from(tuning)
+    runtime_effective_concurrency = tuning_concurrency
+    policy_max_concurrency = policy_concurrency_bound(policy)
+    concurrency_notes: list[str] = []
+    if policy_max_concurrency is not None:
+        runtime_effective_concurrency = resolve_concurrency(
+            policy_max_concurrency, provider_quota=provider_quota
+        )
+        if tuning_concurrency != runtime_effective_concurrency:
+            concurrency_notes.append("binary_policy_overrides_tuning")
+        if (
+            provider_quota is None
+            and bool(env_raw)
+            and tuning_concurrency < HARD_MODEL_MAX_CONCURRENCY
+        ):
+            concurrency_notes.append(
+                "tuning_below_hard_ceiling_without_provider_quota"
+            )
     payload = {
-        "effective_concurrency": int(effective_concurrency),
+        "effective_concurrency": int(runtime_effective_concurrency),
+        "tuning_concurrency": int(tuning_concurrency),
+        "policy_max_concurrency": (
+            int(policy_max_concurrency) if policy_max_concurrency is not None else None
+        ),
+        "concurrency_notes": concurrency_notes,
         "hard_ceiling": int(HARD_MODEL_MAX_CONCURRENCY),
         "configured": int(env_raw) if env_raw and env_raw.isdigit() else None,
         "configured_source": env_source,
@@ -4330,7 +4387,13 @@ def _run_runtime_command_locked(
         effective_concurrency = 1
         effective_batch_size = 10
     elif effective_model_config is not None:
-        effective_concurrency = int(effective_model_config["effective_concurrency"])
+        # The log reports the real post-policy bound in ``effective_concurrency``;
+        # the TickConfig seed must stay the legacy TITLE_MATCH value so a
+        # non-binary (LEGACY) tick keeps its historical concurrency.  Binary
+        # ticks are rewritten again by ``_config_for_policy`` before MODEL.
+        effective_concurrency = _tick_config_tuning_concurrency(
+            effective_model_config
+        )
         effective_batch_size = int(effective_model_config.get("batch_size") or 1)
     else:  # defensive legacy default
         effective_concurrency = _runtime_model_max_concurrency()

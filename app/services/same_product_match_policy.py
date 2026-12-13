@@ -331,6 +331,19 @@ class SameProductPolicy:
 LEGACY_POLICY = SameProductPolicy()
 
 
+def policy_concurrency_bound(policy: SameProductPolicy) -> int | None:
+    """The pinned model-concurrency bound for a binary policy.
+
+    Returns ``None`` for the legacy policy (no model-concurrency override).
+    Binary policies may only pick a value at or below the code hard ceiling;
+    this is the single place both the tick engine and the startup log read it
+    from, so the two can never disagree.
+    """
+    if not policy.is_binary:
+        return None
+    return min(int(policy.max_concurrency), MAX_CONCURRENCY)
+
+
 def _require_mapping(document: Any) -> Mapping[str, Any]:
     if not isinstance(document, Mapping):
         raise SameProductPolicyError("same-product policy config must be a JSON object")

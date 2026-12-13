@@ -115,6 +115,8 @@ jobs:
       # 本地 Windows Python 3.14 实测 51 用例全绿（5 文件墙钟合计约 77s）。
       # 2026-12-11 最终收口轮再增 2 个文件（Provider 配额权威/审计锁超时 spill），
       # 同样只用真实子进程 + loopback/临时目录，不接触生产。
+      # 2026-12-13 最终业务恢复轮再增 3 个文件（DETAIL 认证生产 seam、跨日
+      # auth pause 重新 arm、transient auth status 分类）；全部离线、无生产写。
       - name: Run critical safety tests
         env:
           PYTHONIOENCODING: utf-8
@@ -192,6 +194,9 @@ jobs:
           tests/test_auth_manager.py
           tests/test_cnnc_auth_provider_autorenew.py
           tests/test_cnnc_auth_recover.py
+          tests/test_auth_outage_attempts.py
+          tests/test_customer_prewarm_auth_pause.py
+          tests/test_issue55_detail_auth_propagation.py
           tests/test_cnnc_auth_browser_harvest.py
           tests/test_cnnc_auth_browser_login_autofill.py
           tests/test_cnnc_auth_browser_tmp_root.py

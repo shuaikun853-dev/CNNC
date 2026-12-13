@@ -119,3 +119,44 @@ def test_stale_business_date_latch_is_inactive_for_new_day(tmp_path):
     assert PrewarmAuthPause(path).active() is True  # no day context: conservative
     observed = PrewarmAuthPause(path, business_date="2026-12-02")
     assert observed.active() is False  # stale-day latch ignored for prewarm only
+
+
+def test_stale_day_latch_is_rearmed_by_a_new_day_auth_failure(tmp_path):
+    """A stale latch must be overwritable, or the scanner fails open forever.
+
+    The day-scoped staleness rule keeps prewarm usable on a new day, but the
+    old latch used to refuse every new ``pause()`` call ("already paused"), so
+    after one cross-day expiry the scanner kept hitting CNNC with the dead token
+    every cycle.  A genuine current-day auth failure must be able to overwrite
+    the stale latch.
+    """
+    path = tmp_path / "auth_pause.json"
+    assert PrewarmAuthPause(path).pause(
+        "auth_rejected",
+        event_at="2026-12-11T11:20:31+00:00",
+        credential_version="2026-12-11T01:20:30+00:00",
+        business_date="2026-12-11",
+    ) is True
+
+    current = PrewarmAuthPause(path, business_date="2026-12-12")
+    assert current.active() is False  # stale day is not authoritative by itself
+
+    assert current.pause(
+        "auth_rejected",
+        event_at="2026-12-12T00:05:00+00:00",
+        credential_version="2026-12-11T01:20:30+00:00",
+        business_date="2026-12-12",
+    ) is True
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload["paused"] is True
+    assert payload["business_date"] == "2026-12-12"
+    assert PrewarmAuthPause(path, business_date="2026-12-12").active() is True
+
+
+def test_current_day_latch_still_refuses_a_second_pause(tmp_path):
+    path = tmp_path / "auth_pause.json"
+    pause = PrewarmAuthPause(path, business_date="2026-12-12")
+    assert pause.pause("auth_rejected", business_date="2026-12-12") is True
+    first = path.read_bytes()
+    assert pause.pause("auth_rejected", business_date="2026-12-12") is False
+    assert path.read_bytes() == first
