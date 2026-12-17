@@ -1151,6 +1151,9 @@ class IncrementalDaySimulation:
             cutoff_at=DAY_START_UTC
             + timedelta(seconds=self.day_plan.cutoff_offset_seconds),
             source_stability_seconds=self.day_plan.source_stability_seconds,
+            # Mirror the production runtime entry: aggregate small incremental
+            # crawl batches instead of submitting one task per mall per tick.
+            crawl_submit_aggregation_enabled=True,
         )
         return _SimulationRuntime(
             shape=shape,

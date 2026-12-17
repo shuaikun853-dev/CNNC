@@ -1144,6 +1144,21 @@ def build_dashboard_summary(
             ) or {}
         except Exception:
             progress_map = {}
+    try:
+        from app.services.performance_monitor import build_performance_snapshot
+
+        performance = build_performance_snapshot(
+            business_date=business_date,
+            runtime_root=runtime_root,
+            status=status,
+        )
+    except Exception as exc:  # observability must never break the main summary
+        performance = {
+            "schema_version": 1,
+            "available": False,
+            "message": "性能监控暂不可用",
+            "error_type": type(exc).__name__,
+        }
     payload = {
         "generated_at": _datetime.now(_UTC).isoformat(timespec="seconds"),
         "overall": compute_overall_status(status, recovering=recovering,
@@ -1160,6 +1175,7 @@ def build_dashboard_summary(
         "scheduler": project_scheduler_status(),
         "status": status,
         "local_fallback": dict((status.get("metrics") or {}).get("local_fallback") or {}),
+        "performance": performance,
     }
     payload["fingerprint"] = fingerprint_payload(payload)
     return payload

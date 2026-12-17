@@ -608,10 +608,11 @@ def _post_model_payload(payload: dict, timeout_seconds: float | None = None) -> 
             outcome="rate_limited" if exc.code == 429 else "http_error",
             http_status=exc.code,
             retry_after_seconds=retry_after_from_http_error(exc),
+            error_type=type(exc).__name__,
         )
         raise
-    except BaseException:
-        gate.end_call(ticket, outcome="error")
+    except BaseException as exc:
+        gate.end_call(ticket, outcome="error", error_type=type(exc).__name__)
         raise
     gate.end_call(ticket, outcome="ok", http_status=200)
     return raw

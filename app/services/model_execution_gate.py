@@ -60,6 +60,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import errno
 import hashlib
 import json
 import os
@@ -140,6 +141,16 @@ MODEL_GATE_SLOT_POLL_MAX_SECONDS = 0.25
 #: caps are sequential (local wait, then shared wait), so a call without a
 #: scope deadline can wait at most roughly twice this value.
 MODEL_GATE_SLOT_WAIT_CAP_SECONDS = 30.0
+#: Bounded retry for this Windows-only sharing conflict on the shared Provider
+#: quota document.  A reader opens the file for microseconds and a writer
+#: publishes with one atomic ``os.replace``, so the conflicting window is tiny.
+#: When a handle is stuck, the budget bounds the fail-closed delay; exhausting
+#: it raises the normal quota state/unavailable error (never a fallback to 256
+#: and never an unbounded sleep).  Backoff is exponential and capped.
+MODEL_PROVIDER_QUOTA_IO_RETRY_BUDGET_SECONDS = 2.0
+MODEL_PROVIDER_QUOTA_IO_RETRY_INITIAL_SECONDS = 0.002
+MODEL_PROVIDER_QUOTA_IO_RETRY_MAX_SECONDS = 0.05
+MODEL_PROVIDER_QUOTA_IO_RETRY_MAX_ATTEMPTS = 128
 #: Bounded wait for the cross-process audit append lock.  Each append holds it
 #: for one short line write, so this is orders of magnitude above normal
 #: contention; it is deliberately short (0.5 s) so a wedged holder cannot stall
@@ -975,15 +986,47 @@ def _acquire_gate_control_lock(
 def _read_provider_quota_state(
     path: Path, identity: Mapping[str, str]
 ) -> dict[str, Any] | None:
-    """Read + validate one quota document; ``None`` means "not initialised"."""
-    try:
-        text = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        raise ProviderQuotaStateError(
-            "cannot read the shared Provider quota document %s: %s" % (path, exc)
-        ) from exc
+    """Read + validate one quota document; ``None`` means "not initialised".
+
+    On Windows an atomic ``os.replace`` by the quota updater can collide with a
+    reader's open handle (``PermissionError`` / ``Errno 13``).  That conflict is
+    transient: retry with exponential backoff inside a fixed time budget, then
+    fail closed with ``ProviderQuotaStateError``.  A missing document still
+    means "not initialised"; malformed JSON, an invalid quota or a foreign
+    Provider scope are never retried and never treated as absent.
+    """
+    deadline = time.monotonic() + max(
+        0.0, float(MODEL_PROVIDER_QUOTA_IO_RETRY_BUDGET_SECONDS)
+    )
+    attempts = 0
+    while True:
+        attempts += 1
+        try:
+            text = path.read_text(encoding="utf-8")
+            break
+        except FileNotFoundError:
+            return None
+        except UnicodeDecodeError as exc:
+            _bump_quota_io_stat("read_failures")
+            raise ProviderQuotaStateError(
+                "shared Provider quota document is not valid UTF-8 JSON: %s" % path
+            ) from exc
+        except OSError as exc:
+            if not _is_transient_quota_io_error(exc):
+                _bump_quota_io_stat("read_failures")
+                raise ProviderQuotaStateError(
+                    "cannot read the shared Provider quota document %s: %s" % (path, exc)
+                ) from exc
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or attempts > MODEL_PROVIDER_QUOTA_IO_RETRY_MAX_ATTEMPTS:
+                _bump_quota_io_stat("read_failures")
+                raise ProviderQuotaStateError(
+                    "cannot read the shared Provider quota document %s after %d "
+                    "attempts within the bounded retry budget: %s"
+                    % (path, attempts, exc)
+                ) from exc
+            _bump_quota_io_stat("read_retries")
+            time.sleep(min(remaining, _quota_io_retry_delay(attempts)))
     try:
         document = json.loads(text)
     except ValueError as exc:
@@ -1028,23 +1071,135 @@ def _read_provider_quota_state(
     return dict(document)
 
 
-def _write_provider_quota_state(path: Path, payload: Mapping[str, Any]) -> None:
-    """Atomically replace the quota document (readers never see a partial file)."""
+_QUOTA_IO_STATS_LOCK = threading.Lock()
+_QUOTA_IO_STATS: dict[str, int] = {
+    "read_retries": 0,
+    "read_failures": 0,
+    "write_retries": 0,
+    "write_failures": 0,
+    "cleanup_failures": 0,
+}
+
+
+def provider_quota_io_stats() -> dict[str, int]:
+    """Cumulative in-process quota document I/O retry/failure counters."""
+    with _QUOTA_IO_STATS_LOCK:
+        return dict(_QUOTA_IO_STATS)
+
+
+def _bump_quota_io_stat(key: str) -> None:
+    with _QUOTA_IO_STATS_LOCK:
+        _QUOTA_IO_STATS[key] = _QUOTA_IO_STATS.get(key, 0) + 1
+
+
+def _is_transient_quota_io_error(exc: OSError) -> bool:
+    """True only for sharing conflicts a short retry can resolve.
+
+    Windows surfaces a competing open handle as ``WinError 5/32/33`` (Python
+    maps the same condition to ``PermissionError`` / ``EACCES`` / ``EBUSY``).
+    Everything else is a permanent/environmental failure and is classified
+    immediately without retry.
+    """
+    if isinstance(exc, FileNotFoundError):
+        return False
+    winerror = getattr(exc, "winerror", None)
+    if winerror in (5, 32, 33):
+        return True
+    return isinstance(exc, PermissionError) or getattr(exc, "errno", None) in (
+        errno.EACCES,
+        errno.EPERM,
+        errno.EBUSY,
+    )
+
+
+def _quota_io_retry_delay(attempt: int) -> float:
+    """Deterministic exponential backoff, 2 ms .. 50 ms, for retry ``attempt``."""
+    exponential = MODEL_PROVIDER_QUOTA_IO_RETRY_INITIAL_SECONDS * (
+        2 ** max(0, int(attempt) - 1)
+    )
+    return max(0.0, min(MODEL_PROVIDER_QUOTA_IO_RETRY_MAX_SECONDS, exponential))
+
+
+def _unlink_quota_artifact(path: Path) -> None:
+    """Best-effort cleanup that can never mask the original write outcome.
+
+    A leftover ``.tmp`` sibling is inert (only the quota document and the
+    two-phase marker are authority, and every writer uses a unique temp name).
+    Windows can deny even this cleanup while a scanner or racing handle still
+    owns the temp file; count it and keep the original exception intact.
+    """
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        _bump_quota_io_stat("cleanup_failures")
+
+
+def _write_provider_quota_json(
+    path: Path,
+    payload: Mapping[str, Any],
+    *,
+    description: str,
+) -> None:
+    """Write + fsync one temp sibling, then publish it with a bounded replace.
+
+    ``os.replace`` on Windows fails with ``WinError 5`` while a reader's handle
+    is still open.  Retry only that transient sharing conflict, with capped
+    exponential backoff and a hard time/attempt budget.  The source temp file is
+    written and fsynced once; retries only re-attempt the atomic publish, so a
+    reader can only ever observe the previous or the complete new document.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
     try:
-        with temporary.open("x", encoding="utf-8", newline="\n") as stream:
-            json.dump(payload, stream, ensure_ascii=False, sort_keys=True)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    except OSError as exc:
-        raise ProviderQuotaUnavailable(
-            "cannot write the shared Provider quota document %s: %s" % (path, exc)
-        ) from exc
+        try:
+            with temporary.open("x", encoding="utf-8", newline="\n") as stream:
+                json.dump(payload, stream, ensure_ascii=False, sort_keys=True)
+                stream.write("\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+        except OSError as exc:
+            _bump_quota_io_stat("write_failures")
+            raise ProviderQuotaUnavailable(
+                "%s %s: %s" % (description, path, exc)
+            ) from exc
+        deadline = time.monotonic() + max(
+            0.0, float(MODEL_PROVIDER_QUOTA_IO_RETRY_BUDGET_SECONDS)
+        )
+        attempts = 1
+        while True:
+            try:
+                os.replace(temporary, path)
+                return
+            except OSError as exc:
+                if not _is_transient_quota_io_error(exc):
+                    _bump_quota_io_stat("write_failures")
+                    raise ProviderQuotaUnavailable(
+                        "%s %s: %s" % (description, path, exc)
+                    ) from exc
+                attempts += 1
+                remaining = deadline - time.monotonic()
+                if (
+                    remaining <= 0
+                    or attempts > MODEL_PROVIDER_QUOTA_IO_RETRY_MAX_ATTEMPTS
+                ):
+                    _bump_quota_io_stat("write_failures")
+                    raise ProviderQuotaUnavailable(
+                        "%s %s after %d attempts within the bounded retry "
+                        "budget: %s" % (description, path, attempts, exc)
+                    ) from exc
+                _bump_quota_io_stat("write_retries")
+                time.sleep(min(remaining, _quota_io_retry_delay(attempts - 1)))
     finally:
-        temporary.unlink(missing_ok=True)
+        _unlink_quota_artifact(temporary)
+
+
+def _write_provider_quota_state(path: Path, payload: Mapping[str, Any]) -> None:
+    """Atomically replace the quota document (readers never see a partial file)."""
+    _write_provider_quota_json(
+        path,
+        payload,
+        description="cannot write the shared Provider quota document",
+    )
 
 
 def _assert_no_active_slots(slot_dir: Path) -> None:
@@ -1138,7 +1293,7 @@ def _ensure_shared_quota(
             _assert_no_active_slots(slot_dir)
             _write_provider_quota_state(config_path, payload)
         finally:
-            _provider_quota_marker_path(slot_dir).unlink(missing_ok=True)
+            _unlink_quota_artifact(_provider_quota_marker_path(slot_dir))
     else:
         _write_provider_quota_state(config_path, payload)
     return payload
@@ -1171,13 +1326,19 @@ def _clear_stale_quota_marker(slot_dir: Path) -> None:
                 file=sys.stderr,
                 flush=True,
             )
-    except OSError:
-        pass
+    except OSError as exc:
+        # A marker that cannot be removed would make every admission loop back
+        # here forever (and a call without a timeout would spin indefinitely).
+        # Fail closed instead of swallowing the permission error.
+        _bump_quota_io_stat("cleanup_failures")
+        raise ProviderQuotaUnavailable(
+            "cannot clear the stale Provider quota update marker %s: %s"
+            % (marker, exc)
+        ) from exc
 
 
 def _write_quota_update_marker(slot_dir: Path, *, generation: int, quota: int) -> None:
     marker = _provider_quota_marker_path(slot_dir)
-    temporary = marker.with_name(f".{marker.name}.{os.getpid()}.{time.time_ns()}.tmp")
     payload = {
         "schema_version": MODEL_PROVIDER_QUOTA_SCHEMA_VERSION,
         "generation": int(generation),
@@ -1185,20 +1346,11 @@ def _write_quota_update_marker(slot_dir: Path, *, generation: int, quota: int) -
         "updated_by_pid": os.getpid(),
         "started_at": _iso(utc_now()),
     }
-    try:
-        slot_dir.mkdir(parents=True, exist_ok=True)
-        with temporary.open("x", encoding="utf-8", newline="\n") as stream:
-            json.dump(payload, stream, ensure_ascii=False, sort_keys=True)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, marker)
-    except OSError as exc:
-        raise ProviderQuotaUnavailable(
-            "cannot write the Provider quota update marker %s: %s" % (marker, exc)
-        ) from exc
-    finally:
-        temporary.unlink(missing_ok=True)
+    _write_provider_quota_json(
+        marker,
+        payload,
+        description="cannot write the Provider quota update marker",
+    )
 
 
 def set_provider_quota(
@@ -1304,7 +1456,7 @@ def set_provider_quota(
                 slot_dir / MODEL_PROVIDER_QUOTA_FILENAME, payload
             )
         finally:
-            _provider_quota_marker_path(slot_dir).unlink(missing_ok=True)
+            _unlink_quota_artifact(_provider_quota_marker_path(slot_dir))
         return payload
     finally:
         _release_process_lock(control)
@@ -1350,6 +1502,9 @@ class ModelCallTicket:
     started_monotonic: float
     breaker: "ModelRateLimitBreaker"
     global_slot: "ProcessLock | None" = None
+    #: Time spent in begin_call waiting for the process-local + shared gate
+    #: slots (observability only; never used for scheduling decisions).
+    slot_wait_ms: float = 0.0
 
 
 class ModelRateLimitBreaker:
@@ -1880,18 +2035,21 @@ class ModelExecutionGate:
             )
         with self._condition:
             self._ramp_limit = _clamp_limit(decision.ramp_limit)
+        slot_wait_started = time.monotonic()
         self._acquire_slot(timeout)
         try:
             global_slot = self._acquire_global_slot(scope, timeout)
         except BaseException:
             self._release_slot()
             raise
+        acquired_monotonic = time.monotonic()
         return ModelCallTicket(
             scope=scope,
             probe=decision.probe,
-            started_monotonic=time.monotonic(),
+            started_monotonic=acquired_monotonic,
             breaker=breaker,
             global_slot=global_slot,
+            slot_wait_ms=max(0.0, (acquired_monotonic - slot_wait_started) * 1000.0),
         )
 
     def _breaker_for(self, scope: ModelScope) -> ModelRateLimitBreaker:
@@ -2075,6 +2233,7 @@ class ModelExecutionGate:
         http_status: int | None = None,
         retry_after_seconds: float | None = None,
         duration_ms: float | None = None,
+        error_type: str | None = None,
     ) -> None:
         measured_ms = (
             max(0.0, (time.monotonic() - ticket.started_monotonic) * 1000.0)
@@ -2106,6 +2265,8 @@ class ModelExecutionGate:
             duration_ms=measured_ms,
             retry_after_seconds=retry_after_seconds,
             probe=ticket.probe,
+            slot_wait_ms=ticket.slot_wait_ms,
+            error_type=error_type,
         )
 
     # -- audit ------------------------------------------------------------
@@ -2121,6 +2282,8 @@ class ModelExecutionGate:
         duration_ms: float,
         retry_after_seconds: float | None,
         probe: bool,
+        slot_wait_ms: float | None = None,
+        error_type: str | None = None,
     ) -> None:
         record = {
             "kind": "model_call",
@@ -2136,6 +2299,12 @@ class ModelExecutionGate:
             "duration_ms": round(duration_ms, 3),
             "probe": probe,
             "pid": os.getpid(),
+            "slot_wait_ms": (
+                round(max(0.0, float(slot_wait_ms)), 3)
+                if slot_wait_ms is not None
+                else None
+            ),
+            "error_type": error_type,
         }
         self._append_audit(scope, record)
 

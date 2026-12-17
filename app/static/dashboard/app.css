@@ -149,3 +149,7 @@ td.mono{max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowra
 .pi-status{display:grid;gap:2px;margin:2px 0 6px;font-size:12.5px;overflow-wrap:anywhere}
 .pi-status div{min-width:0}
 #prod-identity .kv span{overflow-wrap:anywhere;word-break:break-word;min-width:0}
+#perf-card .perf-rows { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 4px 18px; margin-top: 8px; }
+#perf-card .perf-row { display: flex; justify-content: space-between; gap: 10px; padding: 4px 0; border-bottom: 1px dashed var(--line, #e5e7eb); font-size: 12px; }
+#perf-card .perf-row span { color: var(--muted, #64748b); }
+#perf-card .perf-row b { font-weight: 600; text-align: right; }
