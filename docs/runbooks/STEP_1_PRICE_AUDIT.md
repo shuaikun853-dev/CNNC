@@ -146,7 +146,7 @@ python scripts\audit_saas_excel_file.py `
 ## 必须暂停
 
 - SaaS 或中核实际分页行数与 `count` 不一致；快照无法证明完整性或被标记不可证明。
-- 中核 query/detail 认证、代理或请求头大小写异常；认证中断（`CnncAuthUnavailable`）按 auth-paused/`WAITING_USER` 处理，不重试到终态、不烧 DETAIL attempt。
+- 中核 query/detail 认证、代理或请求头大小写异常；认证中断（`CnncAuthUnavailable`）按 auth-paused/`WAITING_USER` 处理，不重试到终态、不烧 DETAIL attempt。瞬时认证异常（`AUTH_RETRY_FAILED` / `BROWSER_START_FAILED` / `AUTH_REFRESH_DEADLINE_EXCEEDED` 等）同样停止当前 Tick 并退还已领取 attempt，但不要求人工登录，下一 Tick 自动重试；已确认失效的登录态（`SSO_LOGIN_REQUIRED` 等）才进入人工登录条件。
 - 模型配置存在但持续失败；并发/超时参数无效或超过硬上限（启动即失败）。
 - 收到 HTTP 429 且持久熔断未恢复；不得自行放量绕过。
 - 招商局 `/add` 认证失败、payload/模板错误、任务创建或启用失败。

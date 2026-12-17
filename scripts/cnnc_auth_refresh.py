@@ -208,10 +208,19 @@ def _default_login_runner(persistent: bool = False):
     return int(completed.returncode), token
 
 
-def _login_failed_mutator(rc: int):
-    """构造 login 失败落盘 mutator：只写失败元数据，绝不触碰 access_token。"""
+def _login_failed_mutator(
+    rc: int, *, observed_signature: core.CredentialSignature | None = None
+):
+    """构造 login 失败落盘 mutator：只写失败元数据，绝不触碰 access_token。
+
+    若登录期间其他线程/进程已成功发布新凭证，旧登录失败不得覆盖新成功状态。
+    """
 
     def mutator(state: dict) -> None:
+        if observed_signature is not None and core._credential_superseded(
+            observed_signature, state
+        ):
+            return
         state["last_status"] = core.CnncAuthStatus.LOGIN_RECOVERY_FAILED
         state["last_error"] = "login exit=%d" % rc
         state["last_failure_at"] = datetime.now(timezone.utc).isoformat()
@@ -366,6 +375,16 @@ def run_login_and_recover(login_runner=None, provider=None, result_path=None,
                         else (lambda: _default_login_runner(persistent=persistent)))
         result_path = (Path(result_path) if result_path is not None
                        else LOGIN_RECOVERY_RESULT_PATH)
+        observed_signature = None
+        state_reader = getattr(provider, "_state_read", None)
+        if callable(state_reader):
+            try:
+                loaded = state_reader()
+                observed_signature = core._credential_signature(
+                    loaded.state if loaded.condition == core.STATE_OK else None
+                )
+            except Exception:  # noqa: BLE001 — duck-type/legacy provider seam
+                observed_signature = core._credential_signature(None)
         login_result = login_runner()
         legacy_runner = not isinstance(login_result, tuple)
         if not legacy_runner:
@@ -377,8 +396,12 @@ def run_login_and_recover(login_runner=None, provider=None, result_path=None,
             rc = 3
         if rc != 0:
             try:
-                provider.mutate_state(_login_failed_mutator(rc))
-            except OSError:
+                provider.mutate_state(
+                    _login_failed_mutator(
+                        rc, observed_signature=observed_signature
+                    )
+                )
+            except (OSError, core.CnncAuthError):
                 pass  # 状态落盘尽力而为，不改变返回码语义
             _write_recovery_result(result_path, "LOGIN_RECOVERY_FAILED")
             print(

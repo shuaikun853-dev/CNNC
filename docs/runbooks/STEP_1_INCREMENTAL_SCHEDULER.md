@@ -598,17 +598,31 @@ python -m pytest tests\test_incremental_audit_runtime.py tests\test_incremental_
 - 状态落在独立跨日库 `runtime\incremental_price_audit\customer_prewarm.sqlite3`;共享缓存为
   `runtime\incremental_price_audit\shared_crawl_cache.sqlite3`。STEP1 tick 通过 `prewarm_intake` 旁路入队,
   任何异常只计数,绝不改变 tick 结果、trace、审批或收口。
-- 中核认证收割超时在认证 provider 记录失败时就写入
-  `runtime\incremental_price_audit\customer_prewarm_auth_pause.json` 持久暂停标记；认证状态缺失或损坏时
-  扫描器也持久暂停。**普通 401/`rspCode=3333` 同样武装持久暂停闩锁**（含 `.armed` 墓碑），不再只是
-  “停止本轮网络查询”；暂停按事件时间/凭证版本/业务日 fenced，旧事件或同瞬刻 `Z`/`+00:00` 不得重新暂停。
-  预爬自身始终不自动刷新认证、不从旧 cURL 初始化认证状态，也不打开浏览器；本地 intake 和缓存刷新继续。
-  认证状态的 `last_status` 后续变化不能自动解除暂停；删除 pause JSON 也不会静默解除（墓碑 fail-closed）。
+- 预爬认证暂停分为两类（AUTH-09，2026-12-14 第三轮；分类唯一权威在
+  `scripts\cnnc_auth_core.py` 的 `classify_auth_status`，Provider/Dashboard/Closeout/Prewarm 共用）：
+  - **需要人工登录**：认证状态为 `SSO_LOGIN_REQUIRED` / `AT_VERIFY_FAILED` / `OC_EXCHANGE_FAILED` /
+    `OC_NOT_CAPTURED` / `WAF_CHALLENGE_FAILED` / `LOGIN_RECOVERY_FAILED`，或 detail/customer recovery
+    真实返回 401 / `rspCode=3333` 时，武装持久暂停闩锁
+    `runtime\incremental_price_audit\customer_prewarm_auth_pause.json`（含 `.armed` 墓碑）并阻断本轮；
+    暂停按事件时间/凭证版本/业务日 fenced，旧事件或同瞬刻 `Z`/`+00:00` 不得重新暂停；事件时间
+    缺失/损坏时使用当前 UTC 安全回退并 fail-closed（绝不因时间戳或暂停文件异常放行），暂停创建
+    失败也阻断当前 pass，下一 Tick 重新尝试。
+  - **瞬时认证故障**：`AUTH_RETRY_FAILED` / `AUTH_REFRESH_DEADLINE_EXCEEDED` / `BROWSER_START_FAILED` /
+    `BROWSER_CONNECT_FAILED` / `CREDENTIAL_PUBLISH_FAILED` / `CURL_SYNC_FAILED` /
+    `CNNC_WAF_CONTEXT_STALE` / `CNNC_AUTH_REFRESH_IN_PROGRESS` 只通过进程内 `defer()` 停止当前 Tick 的
+    远程查询，**绝不**武装 durable 暂停；后续 Tick 会重新读取认证状态，恢复后自动继续扫描，无需人工
+    `resume()`。认证 provider 的 harvest deadline 也不再直接写 durable 暂停。
+  - 认证状态文件缺失、不可读或内容损坏：只阻断当前 Tick（不写 pause 文件/不覆盖原 state），下一次 Tick
+    重新读取；修复或初始化后自动继续。预爬自身始终不自动刷新认证、不从旧 cURL 初始化认证状态，也不打开浏览器；
+    本地 intake 和缓存刷新继续。`get_access_token(allow_bootstrap=False)` 只表示本次调用禁止 bootstrap，
+    不构成人工登录结论；只有持久化状态确认人工登录时才创建 durable 暂停。
+- 人工登录失效的持久暂停不会因为 `last_status` 字段被直接改写而自动解除；删除 pause JSON 也不会静默解除（墓碑 fail-closed）。
   暂停闩锁按业务日失效（新业务日不再单凭旧日暂停阻断），但**旧业务日的暂停必须允许被当日新的认证失败重新武装**：
   2026-12-13 前 `pause()` 对已暂停的旧闩锁直接返回 False，导致跨日后既不受旧暂停保护、又无法重新暂停，
   预爬会用失效凭证每轮继续请求 CNNC；该 fail-open 已修复，当前日失败会覆盖旧日闩锁。
-  仅 Dashboard 人工重新登录并完成认证恢复，或人工 cURL 刷新且核验成功后，清除暂停标记；下一次自然扫描恢复网络查询。
-  失败或定时预检不清除。不修改中核认证状态文件，也不清理已有浏览器 Profile。
+  Token 发布/验证成功入口（Dashboard 人工重新登录、人工 cURL 刷新、preflight 从合法 cURL 或新门户
+  bootstrap、provider refresh、publish_manual_token 成功发布新 Token）会清除已有人工登录暂停标记；
+  下一次自然扫描恢复网络查询。失败或仅 `last_status` 字段变化不清除。不修改中核认证状态文件，也不清理已有浏览器 Profile。
 - dry-run 一行用法:`python scripts\customer_prewarm_scan.py --dry-run`(prewarm 状态与缓存写入全部落在
   `--sandbox-root`,默认 `<runtime_root>\prewarm_dry_run`)。dry-run 会先把生产共享缓存以只读快照
   (SQLite `mode=ro` + backup API,零写入生产)复制进 sandbox,当日 daily internet 成功行真实写入 sandbox

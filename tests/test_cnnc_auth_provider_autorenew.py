@@ -46,8 +46,9 @@ import scripts.cnnc_auth_core as cnnc_auth_core
 from app.services.cnnc_saas_snapshot_adapter import CnncSaasSnapshotAdapter
 from scripts.cnnc_auth_core import CnncAuthError, CnncAuthProvider, CnncAuthStatus
 
-OLD_AT = "AT-1-old"
-NEW_AT = "AT-2-new"
+OLD_AT = "AT-20261216-oldtoken0123456789"
+NEW_AT = "AT-20261216-newtoken0123456789"
+CASE1_AT = "AT-20261216-case1token0123456789"
 CUSTOMER_QUERY_URL = (
     "https://one.cnncecp.com/emp/onecode/improxy/iio2/"
     "quasiStandardCommodityDocumentModel/query"
@@ -219,7 +220,7 @@ def _seed_valid_state(state_path: Path, at: str = OLD_AT,
 
 def test_case1_valid_at_business_request_skips_refresh(tmp_path):
     state_path, _ledger_path = _auth_paths(tmp_path)
-    _seed_valid_state(state_path, at="AT-111-aaa")
+    _seed_valid_state(state_path, at=CASE1_AT)
     opener = _FakeOpener([{"rspCode": "0000", "rows": []}])
     provider, calls = _make_provider(tmp_path, opener=opener)
 
@@ -230,7 +231,7 @@ def test_case1_valid_at_business_request_skips_refresh(tmp_path):
     assert payload == {"rspCode": "0000", "rows": []}
     assert calls["harvest"] == 0
     assert len(opener.requests) == 1
-    assert opener.requests[0].headers["access-token"] == "AT-111-aaa"
+    assert opener.requests[0].headers["access-token"] == CASE1_AT
 
 
 # ---------------------------------------------------------------------- Case 2
@@ -434,8 +435,8 @@ def test_case5_exchange_failure_preserves_old_credentials(tmp_path):
     state = _read_state(state_path)
     assert state["access_token"] == OLD_AT
     curl_now = curl.read_text(encoding="utf-8")
-    assert "AT-1-old" in curl_now
-    assert "AT-2-new" not in curl_now
+    assert OLD_AT in curl_now
+    assert NEW_AT not in curl_now
 
 
 # ---------------------------------------------------------------------- Case 6
@@ -462,8 +463,8 @@ def test_case6_verify_failure_does_not_publish(tmp_path):
     assert state["access_token"] == OLD_AT
     assert state["last_status"] == CnncAuthStatus.AT_VERIFY_FAILED
     curl_now = curl.read_text(encoding="utf-8")
-    assert "AT-1-old" in curl_now
-    assert "AT-2-new" not in curl_now
+    assert OLD_AT in curl_now
+    assert NEW_AT not in curl_now
 
 
 # ---------------------------------------------------------------------- Case 7
@@ -843,7 +844,8 @@ def test_case20_harvest_retry_budget_decays_across_attempts(tmp_path, monkeypatc
     with pytest.raises(CnncAuthError) as excinfo:
         provider._default_harvest(timeout_seconds=10.0)
 
-    assert excinfo.value.status == CnncAuthStatus.OC_NOT_CAPTURED  # exit=5 → 原语义
+    # exit=5 是 harvest 超时（瞬时故障），不再是需要人工登录的 OC_NOT_CAPTURED。
+    assert excinfo.value.status == CnncAuthStatus.AUTH_RETRY_FAILED
     assert len(timeouts) == 2  # 两次 attempt 都启动了 subprocess
     assert timeouts[0] <= 10.0  # 第 1 次拿满总预算
     assert timeouts[1] <= 3.0  # 第 2 次只拿剩余量（10-7）
@@ -885,7 +887,7 @@ def test_case20_harvest_no_second_subprocess_when_budget_exhausted(
 
 
 def test_case21_preflight_verify_failure_returns_status_without_refresh(tmp_path):
-    """preflight verify 失败 → 只返回 AT_VERIFY_FAILED，不主动 refresh（R2 F2）。"""
+    """preflight verify 失败 → 返回 AT_VERIFY_FAILED、不刷新，并清除健康状态（AUTH-08）。"""
     state_path, _ledger_path = _auth_paths(tmp_path)
     _seed_valid_state(state_path, at=OLD_AT)
     provider, calls = _make_provider(tmp_path, verify=lambda at, timeout=30.0: False)
@@ -896,7 +898,12 @@ def test_case21_preflight_verify_failure_returns_status_without_refresh(tmp_path
     assert calls["harvest"] == 0  # refresh 未被触发
     assert calls["exchange"] == 0
     state = _read_state(state_path)
-    assert state["access_token"] == OLD_AT  # 不写 state、不动凭证
+    assert state["access_token"] == OLD_AT  # 不动凭证
+    # AUTH-08：verify 失败后 state 不得继续保留健康状态。
+    assert state["last_status"] == CnncAuthStatus.AT_VERIFY_FAILED
+    view = provider.get_status()
+    assert view["status"] == CnncAuthStatus.AT_VERIFY_FAILED
+    assert view["login_required"] is True
 
 
 def test_case21_preflight_verify_ok_still_returns_ok(tmp_path):
@@ -916,19 +923,32 @@ def test_case21_preflight_verify_ok_still_returns_ok(tmp_path):
 
 
 def test_case22_login_required_covers_recovery_failure(tmp_path):
-    """login_required 必须覆盖 LOGIN_RECOVERY_FAILED（R2 F3，后端契约）。"""
+    """login_required 必须与权威状态分类一致（AUTH-07 单一权威）。"""
     provider, _calls = _make_provider(tmp_path)
     state_path, _ledger_path = _auth_paths(tmp_path)
     for status in (
         CnncAuthStatus.SSO_LOGIN_REQUIRED,
         CnncAuthStatus.LOGIN_RECOVERY_FAILED,
+        CnncAuthStatus.OC_NOT_CAPTURED,
+        # AUTH-07: OC 换 AT 失败是已确认的凭证/交换业务失败，Closeout 判 auth；
+        # Dashboard 必须同样要求人工处理，不能再出现相反结论。
+        CnncAuthStatus.OC_EXCHANGE_FAILED,
+        CnncAuthStatus.WAF_CHALLENGE_FAILED,
+        CnncAuthStatus.AT_VERIFY_FAILED,
     ):
         _write_state(state_path, access_token=OLD_AT, last_status=status)
         assert provider.get_status()["login_required"] is True, status
     for status in (
         CnncAuthStatus.OK,
         CnncAuthStatus.REFRESHED,
-        CnncAuthStatus.OC_EXCHANGE_FAILED,
+        CnncAuthStatus.BROWSER_START_FAILED,
+        CnncAuthStatus.BROWSER_CONNECT_FAILED,
+        CnncAuthStatus.AUTH_RETRY_FAILED,
+        CnncAuthStatus.AUTH_REFRESH_DEADLINE_EXCEEDED,
+        CnncAuthStatus.CREDENTIAL_PUBLISH_FAILED,
+        CnncAuthStatus.CURL_SYNC_FAILED,
+        CnncAuthStatus.CNNC_WAF_CONTEXT_STALE,
+        CnncAuthStatus.REFRESH_IN_PROGRESS,
     ):
         _write_state(state_path, access_token=OLD_AT, last_status=status)
         assert provider.get_status()["login_required"] is False, status

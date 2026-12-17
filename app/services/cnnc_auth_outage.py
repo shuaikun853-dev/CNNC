@@ -34,6 +34,13 @@ from __future__ import annotations
 
 from typing import Any
 
+from scripts.cnnc_auth_core import (
+    HEALTHY_AUTH_STATUSES,
+    MANUAL_LOGIN_AUTH_STATUSES,
+    TRANSIENT_AUTH_STATUSES,
+    classify_auth_status,
+)
+
 #: Exception type names that mean "the tick-level CNNC auth path is unavailable".
 AUTH_OUTAGE_TYPE_NAMES = frozenset({"CnncAuthUnavailable", "CnncAuthError"})
 
@@ -41,15 +48,19 @@ AUTH_OUTAGE_TYPE_NAMES = frozenset({"CnncAuthUnavailable", "CnncAuthError"})
 #: still stop the DETAIL sweep (the credential path is unusable for this tick),
 #: but they do **not** mean "a human must log in again".  Every member must be a
 #: real ``CnncAuthStatus`` value (locked by a regression test).
-AUTH_OUTAGE_EXCLUDED_STATUSES = frozenset({
-    "CNNC_AUTH_REFRESH_IN_PROGRESS",
-    "AUTH_REFRESH_DEADLINE_EXCEEDED",
-    "CREDENTIAL_PUBLISH_FAILED",
-    "CURL_SYNC_FAILED",
-    "AUTH_RETRY_FAILED",
-    "BROWSER_CONNECT_FAILED",
-    "CNNC_WAF_CONTEXT_STALE",
-})
+#: AUTH-07: derived from the single authoritative classifier in
+#: ``scripts.cnnc_auth_core`` — never maintain a second status list here.
+AUTH_OUTAGE_EXCLUDED_STATUSES = frozenset(TRANSIENT_AUTH_STATUSES)
+
+#: All known statuses (longest first) used to recover an explicit status token
+#: embedded in a durable error string before applying the shared classifier.
+_KNOWN_STATUSES = tuple(
+    sorted(
+        HEALTHY_AUTH_STATUSES | MANUAL_LOGIN_AUTH_STATUSES | TRANSIENT_AUTH_STATUSES,
+        key=len,
+        reverse=True,
+    )
+)
 
 
 def is_auth_outage_exception(exc: BaseException) -> bool:
@@ -76,14 +87,26 @@ def auth_outage_type_name_from_error_text(error: Any) -> str | None:
     Accepts the durable forms ``<TypeName>``, ``<TypeName>: <text>`` and
     ``<TypeName>(<args>)``; anything else (including a different failure type)
     yields ``None`` so the generic retryable/permanent classification applies.
+
+    AUTH-07: when the text names a known provider status, the decision is made
+    by the shared :func:`scripts.cnnc_auth_core.classify_auth_status` so
+    Provider/Dashboard/Closeout/Prewarm always agree.  Only confirmed manual-login
+    statuses produce an auth outage; transient/healthy known statuses do not.
+    A type-only error with no explicit status stays fail-safe (manual auth
+    outage), preserving the historical operator-attention default.
     """
     text = str(error or "").strip()
     type_name = text.split("(", 1)[0].strip()
     auth_key = type_name.split(":", 1)[0].strip()
     if auth_key not in AUTH_OUTAGE_TYPE_NAMES:
         return None
-    # A persisted transient provider status (e.g. a deadline/lock timeout
-    # rendered into the message) is not "the credential needs a human".
-    if any(status in text for status in AUTH_OUTAGE_EXCLUDED_STATUSES):
-        return None
+    known_status = next(
+        (status for status in _KNOWN_STATUSES if status in text), None
+    )
+    if known_status is not None:
+        return (
+            auth_key
+            if classify_auth_status(known_status).requires_manual_login
+            else None
+        )
     return auth_key

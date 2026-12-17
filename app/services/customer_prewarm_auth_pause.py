@@ -8,6 +8,7 @@ import os
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from enum import Enum
 from pathlib import Path
 from uuid import uuid4
 
@@ -18,7 +19,16 @@ logger = logging.getLogger(__name__)
 _ARMED_SUFFIX = ".armed"
 
 
-def _parse_ts(value: object) -> datetime | None:
+class PauseOutcome(str, Enum):
+    """durable pause 创建结果（互斥结果不得由一个布尔值同时表示）。"""
+
+    ARMED = "armed"
+    ALREADY_ACTIVE = "already_active"
+    REFUSED = "refused"
+    FAILED = "failed"
+
+
+def parse_pause_timestamp(value: object) -> datetime | None:
     """Parse an ISO-8601 timestamp into an aware UTC datetime (None if unusable).
 
     Timestamps must be compared as instants, never as strings: the same instant
@@ -37,6 +47,18 @@ def _parse_ts(value: object) -> datetime | None:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
+
+
+def safe_pause_event_at(value: object) -> str:
+    """返回可解析的绝对 ISO 事件时间；缺失/损坏时回退当前 UTC。
+
+    AUD-05：人工登录状态必须 fail-closed，不能因时间戳损坏而拒绝建立暂停并
+    放行请求。原始损坏值不得进入日志、暂停文件或比较逻辑。
+    """
+    text = str(value or "").strip()
+    if text and parse_pause_timestamp(text) is not None:
+        return text
+    return datetime.now(timezone.utc).isoformat()
 
 
 DEFAULT_PAUSE_PATH = (
@@ -79,6 +101,13 @@ class PrewarmAuthPause:
         """
         return self.path.with_name(self.path.name + _ARMED_SUFFIX)
 
+    def source_event_at(self) -> str:
+        """The auth failure event that armed the durable latch ('' if unknown)."""
+        payload = self._read()
+        if not isinstance(payload, dict):
+            return ""
+        return str(payload.get("source_event_at") or "")
+
     def _armed(self) -> bool:
         try:
             return self.armed_path.is_file()
@@ -90,14 +119,33 @@ class PrewarmAuthPause:
             payload = json.loads(self.path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return None
-        except (OSError, UnicodeError, json.JSONDecodeError):
+        except Exception:  # noqa: BLE001 — corrupt/unreadable pause must fail closed
             return {"paused": True}
         return payload if isinstance(payload, dict) else {"paused": True}
 
     def active(self, business_date: str = "") -> bool:
-        payload = self._read()
         if self._deferred:
             return True
+        return self._latch_active(business_date)
+
+    @property
+    def deferred(self) -> bool:
+        """True when this pass is already stopped by an in-process transient failure."""
+        return self._deferred
+
+    def durable_active(self, business_date: str = "") -> bool:
+        """True only when the on-disk durable latch is armed.
+
+        Unlike :meth:`active`, this ignores the in-process ``defer`` flag, so
+        callers can distinguish "this pass is deferred" from "a durable pause
+        latch will block later processes".  The cross-day stale-latch rule and
+        the ``.armed`` tombstone fail-closed semantics are identical to
+        :meth:`active`.
+        """
+        return self._latch_active(business_date)
+
+    def _latch_active(self, business_date: str = "") -> bool:
+        payload = self._read()
         if payload is None:
             if self._armed():
                 logger.warning(
@@ -134,67 +182,101 @@ class PrewarmAuthPause:
         business_date: str = "",
         force: bool = False,
     ) -> bool:
-        with self._locked():
-            payload = self._read()
-            current_day = str(business_date or self._business_date or "")
-            if (
-                payload is not None
-                and payload.get("paused") is not False
-                and not _is_stale_business_date_latch(payload, current_day)
-            ):
-                return False
-            if not force:
-                event_dt = None
-                if event_at:
-                    event_dt = _parse_ts(event_at)
-                    if event_dt is None:
-                        logger.warning(
-                            "prewarm auth pause refused: unparseable event_at %r",
-                            event_at,
-                        )
-                        return False
-                    resumed_dt = _parse_ts(payload.get("resumed_at")) if payload else None
-                    if resumed_dt is not None and resumed_dt >= event_dt:
-                        return False
-                event_version_dt = (
-                    _parse_ts(credential_version) if credential_version else None
-                )
-                resume_version_dt = (
-                    _parse_ts(payload.get("resume_credential_version"))
-                    if payload
-                    else None
-                )
+        outcome = self.arm(
+            reason,
+            event_at=event_at,
+            credential_version=credential_version,
+            business_date=business_date,
+            force=force,
+        )
+        if outcome is PauseOutcome.FAILED:
+            raise OSError("prewarm auth pause write failed")
+        return outcome is PauseOutcome.ARMED
+
+    def arm(
+        self,
+        reason: str,
+        *,
+        event_at: str = "",
+        credential_version: str = "",
+        business_date: str = "",
+        force: bool = False,
+    ) -> PauseOutcome:
+        """创建 durable pause，并返回互斥结果（AUD-05）。
+
+        ARMED=本次成功创建；ALREADY_ACTIVE=已存在有效暂停；REFUSED=事件已被
+        恢复/凭证代际围栏判定为过旧；FAILED=锁或写入失败。内部 I/O 失败不抛异常，
+        由调用方 fail-closed 阻断当前 pass 并在下一 Tick 重试。
+        """
+        try:
+            with self._locked():
+                payload = self._read()
+                current_day = str(business_date or self._business_date or "")
                 if (
-                    event_version_dt is not None
-                    and resume_version_dt is not None
-                    and event_version_dt <= resume_version_dt
+                    payload is not None
+                    and payload.get("paused") is not False
+                    and not _is_stale_business_date_latch(payload, current_day)
                 ):
-                    # The event belongs to the credential that was already
-                    # recovered: a late event must not re-pause.
-                    logger.warning(
-                        "prewarm auth pause refused: stale credential_version "
-                        "%s <= resumed credential_version %s",
-                        credential_version,
-                        payload.get("resume_credential_version"),
+                    return PauseOutcome.ALREADY_ACTIVE
+                if not force:
+                    event_dt = None
+                    if event_at:
+                        event_dt = parse_pause_timestamp(event_at)
+                        if event_dt is None:
+                            logger.warning(
+                                "prewarm auth pause refused: unparseable event_at"
+                            )
+                            return PauseOutcome.REFUSED
+                        resumed_dt = (
+                            parse_pause_timestamp(payload.get("resumed_at"))
+                            if payload
+                            else None
+                        )
+                        if resumed_dt is not None and resumed_dt >= event_dt:
+                            return PauseOutcome.REFUSED
+                    event_version_dt = (
+                        parse_pause_timestamp(credential_version)
+                        if credential_version
+                        else None
                     )
-                    return False
-            self._write({
-                "schema": 2,
-                "paused": True,
-                "reason": reason,
-                "paused_at": datetime.now(timezone.utc).isoformat(),
-                "source_event_at": event_at,
-                "credential_version": str(credential_version or ""),
-                "business_date": str(business_date or self._business_date or ""),
-            })
-            try:
-                self.armed_path.write_text("armed\n", encoding="utf-8")
-            except OSError as exc:  # pragma: no cover - best-effort tombstone
-                logger.warning(
-                    "prewarm auth pause armed marker write failed (%s)",
-                    type(exc).__name__,
-                )
-            return True
+                    resume_version_dt = (
+                        parse_pause_timestamp(payload.get("resume_credential_version"))
+                        if payload
+                        else None
+                    )
+                    if (
+                        event_version_dt is not None
+                        and resume_version_dt is not None
+                        and event_version_dt <= resume_version_dt
+                    ):
+                        # The event belongs to the credential that was already
+                        # recovered: a late event must not re-pause.
+                        logger.warning(
+                            "prewarm auth pause refused: stale credential_version"
+                        )
+                        return PauseOutcome.REFUSED
+                self._write({
+                    "schema": 2,
+                    "paused": True,
+                    "reason": reason,
+                    "paused_at": datetime.now(timezone.utc).isoformat(),
+                    "source_event_at": event_at,
+                    "credential_version": str(credential_version or ""),
+                    "business_date": str(business_date or self._business_date or ""),
+                })
+                try:
+                    self.armed_path.write_text("armed\n", encoding="utf-8")
+                except OSError as exc:  # pragma: no cover - best-effort tombstone
+                    logger.warning(
+                        "prewarm auth pause armed marker write failed (%s)",
+                        type(exc).__name__,
+                    )
+                return PauseOutcome.ARMED
+        except OSError as exc:
+            logger.warning(
+                "prewarm auth pause write failed (%s)", type(exc).__name__
+            )
+            return PauseOutcome.FAILED
 
     def resume(self, *, credential_version: str = "") -> bool:
         with self._locked():

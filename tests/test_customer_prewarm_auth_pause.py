@@ -41,6 +41,33 @@ def test_transient_defer_is_not_durable(tmp_path):
     assert PrewarmAuthPause(pause.path).active() is False
 
 
+def test_durable_active_ignores_in_process_defer(tmp_path):
+    path = tmp_path / "auth_pause.json"
+    pause = PrewarmAuthPause(path, business_date="2026-12-14")
+    pause.defer()
+    assert pause.active("2026-12-14") is True
+    assert pause.durable_active("2026-12-14") is False
+    assert not path.exists()
+
+    assert pause.pause("auth_rejected", business_date="2026-12-14") is True
+    assert pause.durable_active("2026-12-14") is True
+    assert pause.active("2026-12-14") is True
+
+    assert pause.resume() is True
+    assert pause.durable_active("2026-12-14") is False
+
+
+def test_durable_active_respects_stale_business_date(tmp_path):
+    path = tmp_path / "auth_pause.json"
+    assert PrewarmAuthPause(path).pause(
+        "auth_rejected",
+        event_at="2026-12-01T10:00:00+00:00",
+        business_date="2026-12-01",
+    ) is True
+    assert PrewarmAuthPause(path).durable_active() is True
+    assert PrewarmAuthPause(path, business_date="2026-12-02").durable_active() is False
+
+
 # ---- WP7: stale-event fences (parsed datetimes + credential version) ---------
 
 

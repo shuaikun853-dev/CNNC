@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from pathlib import Path
 
@@ -193,6 +194,94 @@ def test_case13_login_failure_records_login_recovery_failed(tmp_path, capsys):
     assert artifact["curl_expected"] == 0
     assert artifact["curl_synced"] == 0
     assert artifact["at_redacted"] == ""  # 绝无 AT 形态的值
+
+
+def test_login_failure_does_not_overwrite_concurrent_published_token(tmp_path):
+    state_path = tmp_path / "state.json"
+    state_path.write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "access_token": "AT-20261217-oldtoken0123456789",
+                "obtained_at": "2026-12-16T00:00:00+00:00",
+                "last_status": core.CnncAuthStatus.OK,
+                "last_verify_at": "2020-01-01T00:00:00+00:00",
+                "last_failure_at": "",
+            }
+        ),
+        encoding="utf-8",
+    )
+    provider = core.CnncAuthProvider(
+        state_path=state_path,
+        ledger_path=tmp_path / "ledger.jsonl",
+        curl_files=(),
+        verify_func=lambda _at, timeout=30.0: True,
+    )
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_failed_login():
+        entered.set()
+        assert release.wait(10), "test deadlocked waiting for publish"
+        return 1
+
+    outcome = {}
+
+    def worker():
+        try:
+            outcome["rc"] = cnnc_auth_refresh.run_login_and_recover(
+                login_runner=slow_failed_login,
+                provider=provider,
+                result_path=tmp_path / "recovery_result.json",
+                lock_path=tmp_path / "login_recovery.lock",
+            )
+        except BaseException as exc:  # noqa: BLE001
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    assert entered.wait(10)
+    new_token = "AT-20261217-newtoken0123456789"
+    publisher = core.CnncAuthProvider(
+        state_path=state_path,
+        ledger_path=tmp_path / "publisher_ledger.jsonl",
+        curl_files=(),
+        verify_func=lambda _at, timeout=30.0: True,
+    )
+    publisher.publish_manual_token(new_token, source="manual-portal")
+    release.set()
+    thread.join(10)
+    assert not thread.is_alive()
+    assert outcome.get("rc") == 1
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert state["access_token"] == new_token
+    assert state["last_status"] == core.CnncAuthStatus.REFRESHED
+    assert state["last_failure_at"] == ""
+
+
+def test_login_failure_with_damaged_state_stays_best_effort(tmp_path):
+    state_path = tmp_path / "state.json"
+    state_path.write_text("{broken json", encoding="utf-8")
+    before = state_path.read_bytes()
+    provider = core.CnncAuthProvider(
+        state_path=state_path,
+        ledger_path=tmp_path / "ledger.jsonl",
+        curl_files=(),
+        verify_func=lambda _at, timeout=30.0: True,
+    )
+    result_path = tmp_path / "recovery_result.json"
+
+    rc = cnnc_auth_refresh.run_login_and_recover(
+        login_runner=lambda: 1,
+        provider=provider,
+        result_path=result_path,
+        lock_path=tmp_path / "login_recovery.lock",
+    )
+
+    assert rc == 1
+    assert state_path.read_bytes() == before  # 损坏 state 不得被覆盖
+    artifact = _read_artifact(result_path)
+    assert artifact["outcome"] == "LOGIN_RECOVERY_FAILED"
 
 
 def test_case13_refresh_sso_failure_maps_to_exit_2(tmp_path, capsys):

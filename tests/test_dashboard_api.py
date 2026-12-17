@@ -1023,6 +1023,47 @@ def test_cnnc_auth_status_bad_json_curl_refresh_artifact_ignored(
     assert r.status_code == 200
     assert "last_curl_refresh" not in r.json()
 
+
+def test_cnnc_auth_status_redacts_historical_error(client, monkeypatch, tmp_path):
+    """历史 state.last_error 含凭证时，Dashboard 状态响应也不得回显。"""
+    from scripts import cnnc_auth_core as core
+
+    state_path = tmp_path / "state.json"
+    state_path.write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "access_token": "AT-20261217-validtoken0123456789",
+                "last_status": "SSO_LOGIN_REQUIRED",
+                "last_verify_at": "2020-01-01T00:00:00+00:00",
+                "last_failure_at": "2026-12-17T00:00:00+00:00",
+                "last_error": (
+                    "historical verify failed: AT-SECRET-9f8e "
+                    "Cookie-SECRET-abc Authorization: Bearer SECRET-xyz "
+                    "Cookie: a=1; SESSION=SESSION-SECRET; b=2 "
+                    "Authorization: Basic dXNlcjpwYXNz"
+                ),
+            }
+        ),
+        encoding="utf-8",
+    )
+    provider = core.CnncAuthProvider(
+        state_path=state_path,
+        ledger_path=tmp_path / "ledger.jsonl",
+        curl_files=(),
+    )
+    monkeypatch.setattr(core, "CnncAuthProvider", lambda: provider)
+
+    r = client.get("/dashboard/api/cnnc-auth/status")
+
+    assert r.status_code == 200
+    assert "AT-SECRET-9f8e" not in r.text
+    assert "Cookie-SECRET-abc" not in r.text
+    assert "Bearer SECRET-xyz" not in r.text
+    assert "SESSION-SECRET" not in r.text
+    assert "dXNlcjpwYXNz" not in r.text
+
+
 def test_cnnc_auth_import_token_publishes_without_echo(client, monkeypatch):
     """从当前浏览器手动导入 token：受控端点发布、响应/日志不回显 token。"""
     from app import dashboard_api
@@ -1057,6 +1098,61 @@ def test_cnnc_auth_import_token_rejects_bad_shape(client, monkeypatch):
     )
     assert r.status_code == 400
     assert r.json()["detail"]["error_code"] == "CNNC_TOKEN_INVALID"
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        "CREDENTIAL_PUBLISH_FAILED",
+        # AUTH-07：WAF 412 是瞬时状态（Closeout/Prewarm 同分类），dashboard
+        # 不能用 400 "token 只读验证失败" 误导操作员重新登录。
+        "CNNC_WAF_CONTEXT_STALE",
+    ],
+)
+def test_cnnc_auth_import_token_transient_failure_is_503_unavailable(
+    client, monkeypatch, status
+):
+    """AUTH-03 结果：瞬时写入/刷新/WAF 故障保持 503 暂时不可用，不误报验证失败。"""
+    from app import dashboard_api
+    import scripts.cnnc_auth_core as core
+
+    def fail_publish(self, token, *, source="manual-portal"):
+        raise core.CnncAuthError(
+            getattr(core.CnncAuthStatus, status), "AT-SECRET state locked"
+        )
+
+    monkeypatch.setattr(core.CnncAuthProvider, "publish_manual_token", fail_publish)
+    token = "AT-{WEB}:TEST-0123456789ABCDEF0123456789ABCDEF"
+    r = client.post(
+        "/dashboard/api/cnnc-auth/import-token",
+        headers={"X-Dashboard-Action-Token": dashboard_api._ACTION_TOKEN},
+        json={"token": token},
+    )
+    assert r.status_code == 503, r.text
+    assert r.json()["detail"]["error_code"] == "CNNC_TOKEN_IMPORT_UNAVAILABLE"
+    assert "AT-SECRET" not in r.text
+    assert token not in r.text
+
+
+def test_cnnc_auth_import_token_verify_failure_stays_400(client, monkeypatch):
+    from app import dashboard_api
+    import scripts.cnnc_auth_core as core
+
+    def fail_verify(self, token, *, source="manual-portal"):
+        raise core.CnncAuthError(
+            core.CnncAuthStatus.AT_VERIFY_FAILED, "verify rejected"
+        )
+
+    monkeypatch.setattr(core.CnncAuthProvider, "publish_manual_token", fail_verify)
+    token = "AT-{WEB}:TEST-0123456789ABCDEF0123456789ABCDEF"
+    r = client.post(
+        "/dashboard/api/cnnc-auth/import-token",
+        headers={"X-Dashboard-Action-Token": dashboard_api._ACTION_TOKEN},
+        json={"token": token},
+    )
+    assert r.status_code == 400, r.text
+    assert r.json()["detail"]["error_code"] == "CNNC_TOKEN_IMPORT_FAILED"
+
 
 def test_cnnc_auth_import_token_accepts_known_extension_origin(client, monkeypatch):
     from app import dashboard_api
