@@ -4437,6 +4437,11 @@ def _run_runtime_command_locked(
         model_batch_size=effective_batch_size,
         model_max_concurrency=effective_concurrency,
         matching_policy=matching_policy,
+        # Production submits crawl work in aggregated slices: pending work is
+        # held briefly (bounded by target size, max wait and cutoff lead) and
+        # then re-planned from exactly the pending members.  Legacy/offline
+        # callers that construct TickConfig directly keep the eager default.
+        crawl_submit_aggregation_enabled=not lifecycle_only,
         **(
             {"source_stability_seconds": source_stability_seconds}
             if source_stability_seconds is not None

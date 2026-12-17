@@ -82,7 +82,7 @@ const { createPollController, createSaasFlowPoller, safeProgressText, sfPartialN
         remoteJobDiagnosticView,
         cpStatusCn, cpStatusPill, cpRowMatchesFilter, cpSortRows,
         piStatusText, piStatusWord, piWorkingTreeText,
-        localFallbackView, renderLocalFallback } = require(
+        localFallbackView, renderLocalFallback, performanceView } = require(
   path.join(__dirname, "..", "..", "app", "static", "dashboard", "app.js"));
 
 let failed = 0;
@@ -95,6 +95,36 @@ function check(name, cond, detail) {
   }
 }
 const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+function test_performance_view_seams() {
+  const missing = performanceView(null);
+  check("perf: missing -> 暂无数据", missing.bottleneck.includes("暂无数据"));
+  const view = performanceView({
+    bottleneck: { text: "主要等待人工处理" }, scopes: { day: "当日" },
+    model: {
+      available: true, requests: 4, success: 2, failed: 2, avg_concurrency: 1.5,
+      peak_inflight: 2, qps: 3, configured: { effective_concurrency: 256 },
+      latency_ms: { available: true, p50_ms: 10, p95_ms: 20, p99_ms: 30 },
+      slot_wait_ms: { available: false }, rate_limited: 1, retried_calls: 1, timeouts: 0,
+    },
+    detail: { available: true, processed: 1, success_rate: 1, response_ms: { available: true, p95_ms: 5 } },
+    auth: { available: true, auto_refresh_success: 1, manual_login_required_events: 0, auth_exception_events: 1 },
+    zhaoshang: { available: true, created_tasks: 2, avg_task_size: 3, unfinished_tasks: 0, remote_errors: 0, queue_wait_seconds: { available: false } },
+    sqlite: { available: true, latest_command: { tx_count: 10, commit_ms_avg: 0.5, lock_wait_ms_max: 0.1, busy_count: 0 } },
+    business: { total_products: 10, processed: 9, backlog: 1 },
+  });
+  check("perf: bottleneck text", view.bottleneck === "主要等待人工处理");
+  const byLabel = Object.fromEntries(view.rows.map((r) => [r.label, r.value]));
+  check("perf: configured vs actual", byLabel["模型：配置并发上限（非实际）"] === "256" &&
+    byLabel["模型：实际平均并发 / 峰值在途"] === "1.5 / 2");
+  check("perf: zero is 0", byLabel["模型：429 / 重试 / 超时"] === "1 / 1 / 0");
+  check("perf: unknown slot wait is 暂无数据", byLabel["模型：槽位等待 P95"] === "暂无数据");
+  check("perf: unknown queue wait", byLabel["招商局：平均排队等待（秒）"] === "暂无数据");
+  const zeros = performanceView({ model: { available: true, requests: 0, success: 0, failed: 0 } });
+  const zr = Object.fromEntries(zeros.rows.map((r) => [r.label, r.value]));
+  check("perf: zero requests stays 0", zr["模型：当日请求 / 成功 / 失败"] === "0 / 0 / 0");
+  check("perf: active-window QPS label is explicit", !!zr["模型：实际完成吞吐 QPS（活跃时段）"]);
+}
 
 function test_remote_job_diagnostic_view() {
   const manual = remoteJobDiagnosticView({
@@ -1808,6 +1838,7 @@ function test_production_identity_seams() {
   test_rebuild_drawer_switch_seam();
   test_production_identity_seams();
   test_local_fallback_visible_metrics();
+  test_performance_view_seams();
   if (failed === 0) { console.log("ALL PASS"); process.exit(0); }
   console.error(failed + " failing checks");
   process.exit(1);

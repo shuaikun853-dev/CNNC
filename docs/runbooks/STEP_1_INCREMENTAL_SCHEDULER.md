@@ -702,3 +702,21 @@ powershell -NoProfile -File scripts\unregister_incremental_price_audit_tasks.ps1
 
 随后按 `STEP_1_PRICE_AUDIT.md` 运行 legacy 全量流程。未完成的增量远端任务仍保留 durable identity；
 恢复增量前先 `status` / `doctor` 并完成精确对账，不能因回滚而盲目创建新任务。
+
+## 2026-12-17 增量爬虫任务聚合（生产 runtime 默认开启）
+
+- 生产 `run_runtime_command` 构造的 `TickConfig` 启用 `crawl_submit_aggregation_enabled=True`；
+  默认目标 `crawl_submit_target_members=100`（仍由 `CnncBatchZhaoshangAdapter.prepare_jobs` 按
+  `(mall_key, mall_source_id, mall_name)` 分组并切片，绝不跨商城合并）、`crawl_submit_max_wait_seconds=3600`、
+  `crawl_submit_cutoff_lead_seconds=3600`。
+- 每个 tick 照常 `ensure_crawl_work`（并保存 `pending_since` 锚点，`claim` 时同一事务续租），但只有满足以下
+  之一才提交：单商城 pending 达目标、最老 pending 达最大等待、进入 cutoff 前 1 小时、pending 无锚点/时钟
+  异常（直接放行）、或**全 run 未绑定 pending 总数 ≤ `crawl_submit_low_flow_threshold_members=200`**
+  （低流量及时提交，不等待凑满目标）；否则计数 `crawl_submit_deferred_*` 并等待下一 tick。放行时会用**当前全部 pending 成员**
+  重新调用现有 planner，再对每个计划调用既有 finalize → 同一商城切片、≤100、身份与 payload 规则不变。
+- 关闭/自定义：直接构造 `TickConfig` 的离线调用保持历史 eager 默认（`enabled=False`）；生产如需回退本轮
+  聚合行为，可回滚本次提交并重启调度，不需要清库。`crawl_work.pending_since` 是加性可空列（旧库启动时
+  ALTER TABLE ADD COLUMN，NULL 视为已到期立即提交）；`crawl_work.source_row_json` 保存首次创建时的源行快照，
+  每 tick 的聚合放行前会扫描**全部**未绑定 `PENDING/RETRYABLE_FAILED` crawl（不只当前快照计划），这样延迟期间
+  商品行消失/改链也不会留下永不提交的孤儿；缺少源快照的旧孤儿行 fail-closed 报错，不会静默丢。这一策略只减少任务碎片，不改变 `SUBMIT_UNKNOWN`、
+  Priority、claim/recovery、DETAIL 频率/锁或招商局只读 ≤3 路并发。

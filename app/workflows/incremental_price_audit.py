@@ -58,6 +58,7 @@ from app.services.model_execution_gate import (
     ProviderQuotaUpdateBusy,
     get_gate,
     model_scope,
+    provider_quota_io_stats,
 )
 from app.services.incremental_local_fallback import (
     MAX_CHILD_TIMEOUT_SECONDS,
@@ -123,6 +124,21 @@ class TickConfig:
     heavy_work_reserve_seconds: float = 120
     lease_ttl_seconds: float = 1440
     cutoff_at: datetime | None = None
+    # Crawl submit aggregation (opt-in; production composes it in the runtime
+    # entry, legacy callers/tests keep eager submission).  Pending unbound crawl
+    # work is held briefly and grouped into near-full Zhaoshang slices when one
+    # mall reaches ``target_members``, when the oldest pending anchor is older
+    # than ``max_wait_seconds``, or inside the final ``cutoff_lead_seconds``
+    # before the cutoff.  Different malls are never merged; grouping/slicing is
+    # still done by the existing planner/adapter on exactly the pending rows.
+    crawl_submit_aggregation_enabled: bool = False
+    crawl_submit_target_members: int = 100
+    crawl_submit_max_wait_seconds: float = 3600.0
+    crawl_submit_cutoff_lead_seconds: float = 3600.0
+    # Low-flow fast path: when total unbound pending work is at or below this
+    # threshold there is not enough traffic to fill useful slices soon, so
+    # submit immediately instead of making a sparse mall wait the full max-wait.
+    crawl_submit_low_flow_threshold_members: int = 200
     detail_max_attempts: int = 3
     detail_max_elapsed_seconds: float = 300
     # NOTE: every *_max_elapsed_seconds budget below (model, harvest, priority)
@@ -192,6 +208,7 @@ class TickConfig:
             self.external_timeout_seconds, self.snapshot_discovery_timeout_seconds,
             self.harvest_max_elapsed_seconds, self.priority_retry_max_elapsed_seconds,
             self.source_stability_seconds,
+            self.crawl_submit_max_wait_seconds, self.crawl_submit_cutoff_lead_seconds,
         )
         if not all(math.isfinite(value) for value in numeric):
             raise ValueError("tick limits must be finite")
@@ -234,6 +251,19 @@ class TickConfig:
             raise ValueError("source stability window must be zero or positive")
         if self.model_timeout_seconds < 0:
             raise ValueError("model timeout must not be negative")
+        if isinstance(self.crawl_submit_target_members, bool) or not (
+            1 <= int(self.crawl_submit_target_members) <= 100
+        ):
+            raise ValueError("crawl submit target members must be in 1..100")
+        if isinstance(self.crawl_submit_low_flow_threshold_members, bool) or int(
+            self.crawl_submit_low_flow_threshold_members
+        ) < 0:
+            raise ValueError("crawl submit low-flow threshold must be zero or positive")
+        if (
+            self.crawl_submit_max_wait_seconds < 0
+            or self.crawl_submit_cutoff_lead_seconds < 0
+        ):
+            raise ValueError("crawl submit wait/cutoff lead must not be negative")
 
     @property
     def effective_model_timeout_seconds(self) -> float:
@@ -1569,6 +1599,13 @@ def _stage_model_batches(
         except Exception:  # noqa: BLE001 - audit is observability, never control flow
             pass
 
+    # Coarse per-tick persistence timers (monitoring only; never control flow).
+    # Reported in the tick counters, so the dashboard can show the latest run's
+    # model claim/complete cost without adding any per-row telemetry write.
+    persist_claim_ms = 0.0
+    persist_settle_ms = 0.0
+    persist_batches = 0
+
     grouped: dict[str, list[tuple[Mapping[str, Any], Mapping[str, Any]]]] = {}
     entries: list[tuple[int, str, str]] = []
     fingerprints: dict[int, str] = {}
@@ -1645,12 +1682,20 @@ def _stage_model_batches(
                 eligible_ids.append(work_id)
         if not eligible_ids:
             return []
+        claim_started = time.perf_counter()
         claimed_rows = store.claim_stage_work_batch(
             token,
             eligible_ids,
             max_attempts=config.model_max_attempts,
             max_elapsed_seconds=config.model_max_elapsed_seconds,
+            # Lease validation + extension ride the same immediate transaction
+            # as the claim.  The MODEL hot path (batch size 1) therefore pays
+            # claim -> complete (2 commits) instead of claim -> renew ->
+            # complete (3 commits); fencing is unchanged.
+            renew_lease_ttl=max(1, budget.remaining() + budget.reserve_seconds),
         )
+        nonlocal persist_claim_ms
+        persist_claim_ms += (time.perf_counter() - claim_started) * 1000.0
         claimed_by_id = {int(row["id"]): row for row in claimed_rows}
         claimed_groups: list[list[tuple[Mapping[str, Any], Mapping[str, Any]]]] = []
         emitted: set[int] = set()
@@ -1671,6 +1716,8 @@ def _stage_model_batches(
         outcome: tuple[str, Any],
         granted_timeout: float,
     ) -> dict[str, int]:
+        nonlocal persist_settle_ms, persist_batches
+        settle_started = time.perf_counter()
         kind, payload = outcome
         counts = {"success": 0, "retryable": 0, "terminal": 0, "late": 0}
         late_retryable = False
@@ -1750,6 +1797,8 @@ def _stage_model_batches(
         counters["model_batches"] = counters.get("model_batches", 0) + 1
         if counts["success"]:
             counters["model_success_batches"] = counters.get("model_success_batches", 0) + 1
+        persist_settle_ms += (time.perf_counter() - settle_started) * 1000.0
+        persist_batches += 1
         return counts
 
     def dispatch_callback(claimed_groups: list[list[tuple[Mapping[str, Any], Mapping[str, Any]]]], timeout: float) -> tuple[str, Any]:
@@ -1825,7 +1874,6 @@ def _stage_model_batches(
             started_real = time.monotonic()
             batch_key = _batch_key(claimed_groups)
             row_count = _batch_row_count(claimed_groups)
-            store.renew_lease(token, max(1, budget.remaining() + budget.reserve_seconds))
             outcome = _dispatch_with_scope(claimed_groups, timeout)
             elapsed = budget.monotonic() - started_monotonic
             counts = settle_batch(claimed_groups, elapsed, outcome, timeout)
@@ -1955,7 +2003,6 @@ def _stage_model_batches(
                 started_real = time.monotonic()
                 batch_key = _batch_key(claimed_groups)
                 row_count = _batch_row_count(claimed_groups)
-                store.renew_lease(token, max(1, budget.remaining() + budget.reserve_seconds))
                 work_queue.put((sequence, claimed_groups, timeout, batch_key, row_count))
                 inflight[sequence] = (
                     claimed_groups,
@@ -2104,6 +2151,66 @@ def _stage_model_batches(
             counters["model_settle_timeouts"] = counters.get("model_settle_timeouts", 0) + 1
             _write_batch_audit(batch_key, row_count, started_real, "abandoned", counts)
     counters["model_max_inflight"] = max(counters.get("model_max_inflight", 0), max_inflight)
+    counters["model_claim_ms"] = counters.get("model_claim_ms", 0) + int(round(persist_claim_ms))
+    counters["model_complete_ms"] = counters.get("model_complete_ms", 0) + int(round(persist_settle_ms))
+    counters["model_persist_ms"] = (
+        counters.get("model_persist_ms", 0)
+        + int(round(persist_claim_ms + persist_settle_ms))
+    )
+    counters["model_persist_batches"] = counters.get("model_persist_batches", 0) + persist_batches
+    quota_io = provider_quota_io_stats()
+    counters["provider_quota_read_retries"] = int(quota_io.get("read_retries", 0))
+    counters["provider_quota_read_failures"] = int(quota_io.get("read_failures", 0))
+    counters["provider_quota_write_retries"] = int(quota_io.get("write_retries", 0))
+    counters["provider_quota_write_failures"] = int(quota_io.get("write_failures", 0))
+
+
+def _crawl_submit_flush_reason(
+    crawls: Sequence[Mapping[str, Any]],
+    now: datetime,
+    config: TickConfig,
+) -> str | None:
+    """Why pending crawl work must be submitted now, or ``None`` to defer it.
+
+    Pure policy seam: only the release decision lives here.  Grouping and
+    slicing remain with the existing planner/adapter so different malls or
+    source identities can never be merged by this logic.
+    """
+    if not config.crawl_submit_aggregation_enabled:
+        return "disabled"
+    cutoff = config.cutoff_utc
+    if cutoff is not None and now >= cutoff - timedelta(
+        seconds=config.crawl_submit_cutoff_lead_seconds
+    ):
+        return "near_cutoff"
+    counts: dict[str, int] = {}
+    for crawl in crawls:
+        mall = str(crawl.get("mall_key") or "")
+        counts[mall] = counts.get(mall, 0) + 1
+    if counts and max(counts.values()) >= int(config.crawl_submit_target_members):
+        return "batch_target"
+    if (
+        config.crawl_submit_low_flow_threshold_members > 0
+        and sum(counts.values()) <= int(config.crawl_submit_low_flow_threshold_members)
+    ):
+        return "low_flow"
+    for crawl in crawls:
+        raw = crawl.get("pending_since")
+        if not raw:
+            # Pre-migration / externally-created pending work has no anchor;
+            # submit it immediately instead of deferring with unknown age.
+            return "age_unknown"
+        try:
+            anchored = datetime.fromisoformat(str(raw)).astimezone(UTC)
+        except (TypeError, ValueError):
+            return "age_unknown"
+        if anchored > now:
+            # A clock behind the durable anchor cannot prove elapsed wait;
+            # flush instead of holding the item indefinitely.
+            return "age_unknown"
+        if (now - anchored).total_seconds() >= config.crawl_submit_max_wait_seconds:
+            return "max_wait"
+    return None
 
 
 def _submit(
@@ -2175,7 +2282,14 @@ def _submit(
     if deps.plan_crawl is None or not budget.can_start_heavy():
         return True
     store.renew_lease(token, max(1, budget.remaining() + budget.reserve_seconds))
+    pending_anchor = deps.wall_clock().astimezone(UTC).isoformat(timespec="seconds")
     plans = deps.plan_crawl(eligible_items, budget.callback_timeout(config.external_timeout_seconds))
+    # Phase 1: materialise the durable crawl intent for every proposal member.
+    # This happens every pass (also while aggregation defers), so pending work
+    # and its pending_since anchor survive process restarts.
+    pending_entries: list[
+        tuple[CrawlPlan, tuple[CrawlMember, ...], list[Mapping[str, Any]]]
+    ] = []
     for plan in plans:
         if not budget.can_start_heavy():
             return False
@@ -2188,6 +2302,8 @@ def _submit(
             fingerprint = crawl_fingerprint(member.row, member.mall_key, config.business_date, member.backend_version)
             crawl = store.ensure_crawl_work(
                 token, member.mall_key, member.sku_id, member.exact_url, member.backend_version, fingerprint, source_id=member.source_id,
+                pending_since=pending_anchor,
+                source_row=member.row,
             )
             reused_crawl = store.reuse_successful_crawl_work(token, int(crawl["id"]))
             if reused_crawl is not None:
@@ -2202,6 +2318,147 @@ def _submit(
                 pending_members.append(member)
         if not crawls:
             continue
+        pending_entries.append((plan, tuple(pending_members), crawls))
+
+    entries_to_dispatch = pending_entries
+    if config.crawl_submit_aggregation_enabled:
+        combined_crawls: list[Mapping[str, Any]] = []
+        combined_members: list[CrawlMember] = []
+        seen_combined: set[int] = set()
+        for _plan, members, crawls in pending_entries:
+            for member, crawl in zip(members, crawls):
+                crawl_id = int(crawl["id"])
+                if crawl_id in seen_combined:
+                    continue
+                seen_combined.add(crawl_id)
+                combined_members.append(member)
+                combined_crawls.append(crawl)
+        # Recovery invariant: a deferred pending crawl must not become
+        # unreachable when its source row later changes or disappears from the
+        # current snapshot.  Scan every unbound pending crawl for this run and
+        # include it in the same release decision using the durable source-row
+        # snapshot captured by ensure_crawl_work.  This closes the stranding
+        # path that used to leave crawl_work PENDING forever and block closeout.
+        for crawl in store.list_crawl_work(
+            token, states={"PENDING", "RETRYABLE_FAILED"}
+        ):
+            if crawl.get("remote_job_id") is not None:
+                continue
+            crawl_id = int(crawl["id"])
+            if crawl_id in seen_combined:
+                continue
+            raw_source = crawl.get("source_row_json")
+            source_row: Mapping[str, Any] | None = None
+            if raw_source:
+                try:
+                    decoded = json.loads(str(raw_source))
+                except (TypeError, ValueError):
+                    decoded = None
+                if isinstance(decoded, Mapping):
+                    source_row = decoded
+            if source_row is None:
+                # Fail closed and visible: a legacy/malformed pending row must
+                # not silently vanish from the planner.  No new path creates
+                # such a row; this protects pre-upgrade orphans.
+                raise ValueError(
+                    "deferred crawl work has no durable source row snapshot: crawl_id=%d"
+                    % crawl_id
+                )
+            seen_combined.add(crawl_id)
+            combined_crawls.append(crawl)
+            combined_members.append(
+                CrawlMember(
+                    mall_key=str(crawl["mall_key"]),
+                    source_id=str(crawl["source_id"]),
+                    sku_id=str(crawl["sku_id"]),
+                    exact_url=str(crawl["exact_url"]),
+                    backend_version=str(crawl["backend_version"]),
+                    row=source_row,
+                )
+            )
+            counters["crawl_submit_orphan_pending"] = (
+                counters.get("crawl_submit_orphan_pending", 0) + 1
+            )
+        if not combined_crawls:
+            return True
+        reason = _crawl_submit_flush_reason(
+            combined_crawls, deps.wall_clock().astimezone(UTC), config
+        )
+        if reason is None:
+            counters["crawl_submit_deferred_members"] = (
+                counters.get("crawl_submit_deferred_members", 0) + len(combined_crawls)
+            )
+            counters["crawl_submit_deferred_passes"] = (
+                counters.get("crawl_submit_deferred_passes", 0) + 1
+            )
+            counters["crawl_submit_pending_peak"] = max(
+                counters.get("crawl_submit_pending_peak", 0), len(combined_crawls)
+            )
+            return True
+        counters["crawl_submit_flush_events"] = (
+            counters.get("crawl_submit_flush_events", 0) + 1
+        )
+        counters["crawl_submit_flushed_members"] = (
+            counters.get("crawl_submit_flushed_members", 0) + len(combined_crawls)
+        )
+        counters["crawl_submit_flush_reason_" + reason] = (
+            counters.get("crawl_submit_flush_reason_" + reason, 0) + 1
+        )
+        # Re-plan exactly the pending members so slices aggregate across the
+        # snapshot-wide chunk numbering instead of producing one tiny task per
+        # original slice.  The existing planner still owns mall/source grouping
+        # and the adapter still slices at <=100.
+        item_by_row_id = {id(item["row"]): item for item in eligible_items}
+        pending_items = [
+            item_by_row_id.get(id(member.row), {"row": member.row})
+            for member in combined_members
+        ]
+        replanned = deps.plan_crawl(
+            pending_items, budget.callback_timeout(config.external_timeout_seconds)
+        )
+        crawl_by_identity: dict[tuple[str, str, str, str, str], Mapping[str, Any]] = {}
+        for crawl in combined_crawls:
+            key = (
+                str(crawl["mall_key"]),
+                str(crawl["source_id"]),
+                str(crawl["sku_id"]),
+                str(crawl["exact_url"]).strip(),
+                str(crawl["backend_version"]),
+            )
+            if key in crawl_by_identity:
+                raise ValueError("duplicate crawl work identity in pending aggregation set")
+            crawl_by_identity[key] = crawl
+        entries_to_dispatch = []
+        assigned: set[int] = set()
+        for new_plan in replanned:
+            new_members = tuple(new_plan.members)
+            new_crawls: list[Mapping[str, Any]] = []
+            for member in new_members:
+                key = (
+                    str(member.mall_key),
+                    str(member.source_id),
+                    str(member.sku_id),
+                    str(member.exact_url).strip(),
+                    str(member.backend_version),
+                )
+                crawl = crawl_by_identity.get(key)
+                if crawl is None or int(crawl["id"]) in assigned:
+                    raise ValueError(
+                        "crawl submit aggregation planner did not preserve the exact pending set"
+                    )
+                assigned.add(int(crawl["id"]))
+                new_crawls.append(crawl)
+            entries_to_dispatch.append((new_plan, new_members, new_crawls))
+        if assigned != {int(crawl["id"]) for crawl in combined_crawls}:
+            raise ValueError(
+                "crawl submit aggregation planner did not cover every pending crawl member"
+            )
+    elif not pending_entries:
+        return True
+
+    for plan, pending_members, crawls in entries_to_dispatch:
+        if not budget.can_start_heavy():
+            return False
         if deps.finalize_crawl_plan is None:
             # A full proposal is safe only when it already equals the durable
             # request multiset. Otherwise old members could leak into a new

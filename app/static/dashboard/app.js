@@ -163,6 +163,7 @@
     closeoutWriterRunning = isCloseoutWriter(p.status && p.status.production_writer);
     renderHero(p.overall); renderAttention(p.overall.attention);
     renderStages(applyCloseoutRunningOverlay(p.overall.stages, { closeoutRunning: closeoutUIRunning() }));
+    renderPerf(p.performance);
     renderZs(p.overall.zs_summary);
     renderLocalFallback(p.local_fallback);
     renderCustomerPrice(p.customer_price);
@@ -1992,7 +1993,71 @@
     cnncPoller.run();  // CNNC 认证状态独立启动(30s 只读轮询)
     prodIdentityPoller.run();  // 生产运行版本独立启动(60s 只读轮询)
   }
+  // ---- 全链路性能监控(只读、纯展示) ------------------------------------
+  // Unknown values stay "暂无数据"; a real zero is rendered as 0.  This view
+  // never mixes the configured concurrency ceiling with observed in-flight.
+  function perfVal(v) {
+    if (v === null || v === undefined || v === "") return "暂无数据";
+    const num = Number(v);
+    if (!Number.isFinite(num)) return "暂无数据";
+    return String(v);
+  }
+  function perfLatency(latency, keys) {
+    if (!latency || latency.available === false) return "暂无数据";
+    const values = keys.map((k) => perfVal(latency[k]));
+    if (values.every((v) => v === "暂无数据")) return "暂无数据";
+    return values.join(" / ") + " 毫秒";
+  }
+  function performanceView(perf) {
+    if (!perf || perf.available === false) {
+      return { bottleneck: (perf && (perf.bottleneck || perf.message)) || "暂无数据", rows: [] };
+    }
+    const m = perf.model || {}, d = perf.detail || {}, z = perf.zhaoshang || {};
+    const s = perf.sqlite || {}, b = perf.business || {}, a = perf.auth || {};
+    const modelAvail = m.available !== false;
+    const detailAvail = d.available !== false;
+    const zsAvail = z.available !== false;
+    const sql = s.latest_command || null;
+    const wait = m.slot_wait_ms || {};
+    const cfg = m.configured || {};
+    const rows = [
+      ["模型：当日请求 / 成功 / 失败", modelAvail ? `${perfVal(m.requests)} / ${perfVal(m.success)} / ${perfVal(m.failed)}` : "暂无数据"],
+      ["模型：实际平均并发 / 峰值在途", modelAvail ? `${perfVal(m.avg_concurrency)} / ${perfVal(m.peak_inflight)}` : "暂无数据"],
+      ["模型：配置并发上限（非实际）", perfVal(cfg.effective_concurrency)],
+      ["模型：实际完成吞吐 QPS（活跃时段）", modelAvail ? `${perfVal(m.qps)} 次/秒` : "暂无数据"],
+      ["模型：响应耗时 P50 / P95 / P99", modelAvail ? perfLatency(m.latency_ms, ["p50_ms", "p95_ms", "p99_ms"]) : "暂无数据"],
+      ["模型：槽位等待 P95", perfLatency(wait, ["p95_ms"])],
+      ["模型：429 / 重试 / 超时", modelAvail ? `${perfVal(m.rate_limited)} / ${perfVal(m.retried_calls)} / ${perfVal(m.timeouts)}` : "暂无数据"],
+      ["模型：配额读取失败 / 重试（最近运行）", `${perfVal((m.quota_io || {}).read_failures)} / ${perfVal((m.quota_io || {}).read_retries)}`],
+      ["DETAIL：已处理 / 成功率", detailAvail ? `${perfVal(d.processed)} / ${perfVal(d.success_rate)}` : "暂无数据"],
+      ["DETAIL：响应耗时 P95", detailAvail ? perfLatency(d.response_ms, ["p95_ms"]) : "暂无数据"],
+      ["认证：今日刷新成功 / 人工登录需求 / 异常事件", a.available ? `${perfVal(a.auto_refresh_success)} / ${perfVal(a.manual_login_required_events)} / ${perfVal(a.auth_exception_events)}` : "暂无数据"],
+      ["招商局：创建任务数 / 平均任务大小", zsAvail ? `${perfVal(z.created_tasks)} / ${perfVal(z.avg_task_size)}` : "暂无数据"],
+      ["招商局：未完成任务 / 远端异常", zsAvail ? `${perfVal(z.unfinished_tasks)} / ${perfVal(z.remote_errors)}` : "暂无数据"],
+      ["招商局：平均排队等待（秒）", zsAvail && (z.queue_wait_seconds || {}).available ? perfVal(z.queue_wait_seconds.avg) : "暂无数据"],
+      ["SQLite：事务数 / 平均提交（毫秒）", sql ? `${perfVal(sql.tx_count)} / ${perfVal(sql.commit_ms_avg)}` : "暂无数据"],
+      ["SQLite：最大锁等待（毫秒） / 繁忙次数", sql ? `${perfVal(sql.lock_wait_ms_max)} / ${perfVal(sql.busy_count)}` : "暂无数据"],
+      ["业务：商品总数 / 已处理 / 当前积压", `${perfVal(b.total_products)} / ${perfVal(b.processed)} / ${perfVal(b.backlog)}`],
+    ].map(([label, value]) => ({ label, value }));
+    return {
+      bottleneck: (perf.bottleneck || {}).text || "暂无数据",
+      rows,
+      scopeNote: (perf.scopes || {}).day || "",
+    };
+  }
+  function renderPerf(perf) {
+    const view = performanceView(perf);
+    const bottleneck = $("#perf-bottleneck");
+    if (bottleneck) bottleneck.textContent = view.bottleneck;
+    const box = $("#perf-rows");
+    if (box) {
+      box.innerHTML = view.rows.map((r) =>
+        `<div class="perf-row"><span>${esc(r.label)}</span><b>${esc(r.value)}</b></div>`
+      ).join("");
+    }
+  }
   const api = { start, stop: () => { ctl.stop(); sfPoller.stop(); cnncPoller.stop(); prodIdentityPoller.stop(); closeoutActionsPoller.stop(); },
+    performanceView, renderPerf,
     createPollController, createSaasFlowPoller, safeProgressText, sfPartialNotice,
     sfTreeHtml, sfGrowthText, sfCoverageText, jobProgressCell, progressDetail, outputDisplayName, drawerActionAvailability,
     createActionClient, actionOutcomeText, cnncStatusText, renderCnncAuth, cnncAuthView,

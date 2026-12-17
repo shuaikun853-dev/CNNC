@@ -307,3 +307,28 @@ wrapper 共用，因此不在那里导出模型根，避免它们将来误用不
    `recovered_records` / `skipped_live_files`；未恢复的 spill 不会丢，但不会自动进入主 JSONL。
 10. **Demo/历史资料**中的旧 work_01 “batch 30 / 并发 12”属历史资料；当前 work_01 路径强制单 target、
     线程上限 4，不应再当作运行配置。
+
+## 8. 2026-12-17 QUOTA-RACE-01 与观测补充
+
+- **Windows 瞬时共享冲突有界重试**：`provider_quota.json` 的读取遇到瞬态 `PermissionError`
+  （Errno 13 / WinError 5/32/33）时，以 2 ms 起、50 ms 封顶的指数退避在 2 s 预算（最多 128 次）
+  内重试；耗尽后仍抛 `ProviderQuotaStateError`，绝不回退 256。写入侧的 `os.replace` 对同类冲突
+  在相同预算内重试，耗尽抛 `ProviderQuotaUnavailable`；临时文件只在同目录原子替换，清理异常不会
+  遮盖原始错误。损坏 JSON / 非法 UTF-8 / 错误 quota、generation、provider_scope 立即 fail closed，
+  不重试也不当作未初始化。`provider_quota_io_stats()` 暴露 `read_retries`、`read_failures`、
+  `write_retries`、`write_failures`、`cleanup_failures` 五个计数；tick 摘要可带出
+  `provider_quota_read_*` / `provider_quota_write_*` 的最近进程快照。
+- **槽位等待观测**：`ModelCallTicket.slot_wait_ms` 记录 `begin_call` 进入 gate 到取得本地+共享槽位
+  的等待；`model_call_audit.jsonl` 增加加性字段 `slot_wait_ms`、`error_type`（旧消费者忽略）。
+  它只是观测，不参与调度决定。
+- **Dashboard 性能投影**：`app/services/performance_monitor.py` 只读派生 `model_call_audit.jsonl`、
+  当日 SQLite、auth ledger/state 与 `sqlite_metrics.json`（`DailyAuditStore.update_daily_metrics`
+  每 tick 写一次的小 sidecar）。`build_dashboard_summary()["performance"]` 严格区分 day 累计、
+  latest_tick、configured；缺数据为 `None`→前端“暂无数据”。`performance` 不含每次变化的
+  `generated_at`，因此不破坏 summary ETag。
+- **SQLite 指标范围**：`sqlite_metrics.json` 的 tx_count/commit/lock_wait/busy 是最近一次命令的
+  `DailyAuditStore` 实例进程内累计（`sqlite_metrics_snapshot()`），不是当天跨进程累计；它只在
+  `update_daily_metrics` 时落盘，不在每条业务记录上同步写。
+- **Provider 配额仍未知**：产品 256 与 251 个已存在槽位文件不是 Provider 授权。2026-12-17 官方
+  模型列表仍标注当前模型最大 RPM 30000 / TPM 5000000（非刚性，受平台负载影响），未提供可核实的
+  账户并发连接数；无授权控制台凭证，`provider_quota.json` 不存在，`PROVIDER_QUOTA_VERIFIED=NO`。

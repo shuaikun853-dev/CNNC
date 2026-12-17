@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from time import time_ns
+from time import perf_counter, time_ns
 from typing import Any, Iterator, Mapping, Sequence
 
 from app.services.customer_price_semantics import CUSTOMER_PRICE_RETRYABLE_DETAIL_STATUSES
@@ -287,6 +287,20 @@ class DailyAuditStore:
             os.environ.get("CNNC_REUSE_SNAPSHOT_MEMBERSHIP", "") == "1"
             if reuse_snapshot_membership is None else reuse_snapshot_membership
         )
+        # Lightweight in-process SQLite observability.  These counters are
+        # written to a small sidecar only when a tick already persists its
+        # day metrics (never per row), so monitoring adds no business write.
+        self._sqlite_metrics_lock = threading.Lock()
+        self._sqlite_metrics: dict[str, float] = {
+            "tx_count": 0,
+            "committed_tx_count": 0,
+            "tx_total_ms_sum": 0.0,
+            "lock_wait_ms_sum": 0.0,
+            "lock_wait_ms_max": 0.0,
+            "commit_ms_sum": 0.0,
+            "commit_ms_max": 0.0,
+            "busy_count": 0,
+        }
         if self.path != Path(":memory:"):
             self.path.parent.mkdir(parents=True, exist_ok=True)
         self._initialize()
@@ -319,15 +333,132 @@ class DailyAuditStore:
     @contextmanager
     def _transaction(self, immediate: bool = False) -> Iterator[sqlite3.Connection]:
         connection = self._connect()
+        started = perf_counter()
+        lock_wait_ms = 0.0
+        commit_ms = 0.0
+        committed = False
+        busy = False
         try:
-            connection.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+            try:
+                connection.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+            except sqlite3.OperationalError as exc:
+                if "locked" in str(exc).lower() or "busy" in str(exc).lower():
+                    busy = True
+                raise
+            lock_wait_ms = (perf_counter() - started) * 1000.0
             yield connection
-            connection.commit()
+            commit_started = perf_counter()
+            try:
+                connection.commit()
+            except sqlite3.OperationalError as exc:
+                if "locked" in str(exc).lower() or "busy" in str(exc).lower():
+                    busy = True
+                raise
+            commit_ms = (perf_counter() - commit_started) * 1000.0
+            committed = True
         except BaseException:
             connection.rollback()
             raise
         finally:
+            total_ms = (perf_counter() - started) * 1000.0
+            try:
+                self._record_sqlite_transaction(
+                    total_ms=total_ms,
+                    lock_wait_ms=lock_wait_ms,
+                    commit_ms=commit_ms,
+                    committed=committed,
+                    busy=busy,
+                )
+            except Exception:  # pragma: no cover - telemetry never breaks a write
+                pass
             connection.close()
+
+    def _record_sqlite_transaction(
+        self,
+        *,
+        total_ms: float,
+        lock_wait_ms: float,
+        commit_ms: float,
+        committed: bool,
+        busy: bool,
+    ) -> None:
+        with self._sqlite_metrics_lock:
+            metrics = self._sqlite_metrics
+            metrics["tx_count"] += 1
+            metrics["tx_total_ms_sum"] += max(0.0, total_ms)
+            metrics["lock_wait_ms_sum"] += max(0.0, lock_wait_ms)
+            metrics["lock_wait_ms_max"] = max(
+                metrics["lock_wait_ms_max"], max(0.0, lock_wait_ms)
+            )
+            if committed:
+                metrics["committed_tx_count"] += 1
+                metrics["commit_ms_sum"] += max(0.0, commit_ms)
+                metrics["commit_ms_max"] = max(
+                    metrics["commit_ms_max"], max(0.0, commit_ms)
+                )
+            if busy:
+                metrics["busy_count"] += 1
+
+    def sqlite_metrics_snapshot(self) -> dict[str, Any]:
+        """Per-instance (one command/process) SQLite transaction telemetry."""
+        with self._sqlite_metrics_lock:
+            metrics = dict(self._sqlite_metrics)
+        committed = int(metrics["committed_tx_count"])
+        transactions = int(metrics["tx_count"])
+        total_ms = float(metrics["tx_total_ms_sum"])
+        return {
+            "scope": "current_process_store_instance",
+            "tx_count": transactions,
+            "committed_tx_count": committed,
+            "tx_total_ms": round(total_ms, 3),
+            "tx_avg_ms": round(total_ms / transactions, 3) if transactions else None,
+            "tx_per_second": (
+                round(transactions / (total_ms / 1000.0), 3) if total_ms > 0 else None
+            ),
+            "commit_ms_sum": round(float(metrics["commit_ms_sum"]), 3),
+            "commit_ms_avg": (
+                round(float(metrics["commit_ms_sum"]) / committed, 3) if committed else None
+            ),
+            "commit_ms_max": round(float(metrics["commit_ms_max"]), 3),
+            "lock_wait_ms_sum": round(float(metrics["lock_wait_ms_sum"]), 3),
+            "lock_wait_ms_avg": (
+                round(float(metrics["lock_wait_ms_sum"]) / transactions, 3)
+                if transactions else None
+            ),
+            "lock_wait_ms_max": round(float(metrics["lock_wait_ms_max"]), 3),
+            "busy_count": int(metrics["busy_count"]),
+        }
+
+    def _write_sqlite_metrics_sidecar(self) -> None:
+        """Persist one small telemetry sidecar for the dashboard (best effort).
+
+        Called from ``update_daily_metrics`` (once per tick/pass), never from
+        the per-row transaction path.  Failure here must never fail the tick.
+        """
+        if str(self.path) in {":memory:", ""}:
+            return
+        temporary: Path | None = None
+        try:
+            snapshot = self.sqlite_metrics_snapshot()
+            snapshot["pid"] = os.getpid()
+            snapshot["updated_at"] = self._utcnow()
+            target = self.path.with_name("sqlite_metrics.json")
+            temporary = target.with_name(
+                f".{target.name}.{os.getpid()}.{time_ns()}.tmp"
+            )
+            with temporary.open("x", encoding="utf-8", newline="\n") as stream:
+                json.dump(snapshot, stream, ensure_ascii=False, sort_keys=True)
+                stream.write("\n")
+                stream.flush()
+            os.replace(temporary, target)
+        except OSError:
+            pass
+        finally:
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     @contextmanager
     def _reader(self) -> Iterator[sqlite3.Connection]:
@@ -453,6 +584,8 @@ class DailyAuditStore:
                     identity_evidence_json TEXT,
                     identity_checked_at TEXT,
                     review_status TEXT,
+                    pending_since TEXT,
+                    source_row_json TEXT,
                     updated_at TEXT NOT NULL,
                     UNIQUE(run_id, mall_key, source_id, sku_id, exact_url, backend_version)
                 );
@@ -524,6 +657,15 @@ class DailyAuditStore:
                 ("identity_evidence_json", "TEXT"),
                 ("identity_checked_at", "TEXT"),
                 ("review_status", "TEXT"),
+                # Crawl-submit aggregation anchor: when this crawl first became
+                # PENDING/eligible for remote submission.  Additive + nullable
+                # for old databases; NULL is treated as "already due".
+                ("pending_since", "TEXT"),
+                # Snapshot of the source row that first created this crawl work.
+                # A deferred (not yet submitted) crawl must remain recoverable even
+                # if a later snapshot no longer contains the row; the submit
+                # aggregation pass uses this to include orphaned pending work.
+                ("source_row_json", "TEXT"),
             ):
                 if column_name not in crawl_columns:
                     connection.execute(
@@ -1411,12 +1553,44 @@ class DailyAuditStore:
                 results[work_id] = self._row(connection.execute("SELECT * FROM stage_work WHERE id=?", (work_id,)).fetchone())
         return results
 
-    def claim_stage_work_batch(self, token: LeaseToken, work_ids: Sequence[int], *, max_attempts: int, max_elapsed_seconds: float) -> list[dict[str, Any]]:
-        """Batched claim_stage_work; returns only the rows actually claimed, in order."""
+    def claim_stage_work_batch(
+        self,
+        token: LeaseToken,
+        work_ids: Sequence[int],
+        *,
+        max_attempts: int,
+        max_elapsed_seconds: float,
+        renew_lease_ttl: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Batched claim_stage_work; returns only the rows actually claimed, in order.
+
+        When ``renew_lease_ttl`` is given, the lease is revalidated and extended
+        (same monotonic ``max`` rule as :meth:`renew_lease`) inside this same
+        immediate transaction.  The MODEL hot path uses this to remove the
+        separate per-batch claim -> renew -> complete commit while preserving
+        exact owner/generation/expiry fencing: an expired or superseded lease
+        raises ``StaleLease`` and rolls the whole claim back before any row
+        changes state.
+        """
         now = self._utcnow()
         claimed: list[dict[str, Any]] = []
         with self._transaction(immediate=True) as connection:
-            self._validate_lease(connection, token)
+            run = self._validate_lease(connection, token)
+            if renew_lease_ttl is not None:
+                renewed_expiry = max(
+                    str(run["lease_expires_at"]), self._expiry(renew_lease_ttl)
+                )
+                connection.execute(
+                    "UPDATE daily_runs SET lease_expires_at=?, updated_at=? "
+                    "WHERE id=? AND lease_owner=? AND lease_generation=?",
+                    (
+                        renewed_expiry,
+                        self._utcnow(),
+                        token.run_id,
+                        token.owner,
+                        token.generation,
+                    ),
+                )
             for work_id in work_ids:
                 work = connection.execute("SELECT s.*, a.run_id FROM stage_work s JOIN audit_items a ON a.id=s.audit_item_id WHERE s.id=?", (work_id,)).fetchone()
                 if work is None or int(work["run_id"]) != token.run_id:
@@ -2891,14 +3065,29 @@ class DailyAuditStore:
         fingerprint: str,
         *,
         source_id: str = "",
+        pending_since: str | None = None,
+        source_row: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         normalized_url = exact_url.strip()
         now = self._utcnow()
+        # Wall-clock anchor used only by the submit aggregation policy.  The
+        # caller passes deps.wall_clock() time so the virtual-clock capacity lab
+        # and production agree; absent callers fall back to the store clock.
+        anchor = (
+            self._utc_timestamp(pending_since, field="pending_since")
+            if pending_since is not None
+            else now
+        )
+        encoded_source_row = (
+            self._canonical_json(dict(source_row))
+            if source_row is not None
+            else None
+        )
         with self._transaction(immediate=True) as connection:
             self._validate_lease(connection, token)
             work = connection.execute("SELECT * FROM crawl_work WHERE run_id=? AND mall_key=? AND source_id=? AND sku_id=? AND exact_url=? AND backend_version=?", (token.run_id, mall_key, source_id, sku_id, normalized_url, backend_version)).fetchone()
             if work is None:
-                cursor = connection.execute("INSERT INTO crawl_work(run_id, mall_key, source_id, sku_id, exact_url, backend_version, fingerprint, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (token.run_id, mall_key, source_id, sku_id, normalized_url, backend_version, fingerprint, now))
+                cursor = connection.execute("INSERT INTO crawl_work(run_id, mall_key, source_id, sku_id, exact_url, backend_version, fingerprint, updated_at, pending_since, source_row_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (token.run_id, mall_key, source_id, sku_id, normalized_url, backend_version, fingerprint, now, anchor, encoded_source_row))
                 work = connection.execute("SELECT * FROM crawl_work WHERE id=?", (cursor.lastrowid,)).fetchone()
             elif (
                 work["remote_job_id"] is None
@@ -2907,13 +3096,21 @@ class DailyAuditStore:
                 and is_placeholder_code(sku_id)
             ):
                 connection.execute(
-                    "UPDATE crawl_work SET fingerprint=?, state='PENDING', result_json=NULL, error_text=NULL, updated_at=? WHERE id=?",
-                    (fingerprint, now, work["id"]),
+                    "UPDATE crawl_work SET fingerprint=?, state='PENDING', result_json=NULL, error_text=NULL, updated_at=?, pending_since=?, source_row_json=COALESCE(?, source_row_json) WHERE id=?",
+                    (fingerprint, now, anchor, encoded_source_row, work["id"]),
                 )
                 work = connection.execute("SELECT * FROM crawl_work WHERE id=?", (work["id"],)).fetchone()
             elif work["fingerprint"] != fingerprint:
                 if work["remote_job_id"] is None and work["state"] in {"PENDING", "RETRYABLE_FAILED"}:
-                    connection.execute("UPDATE crawl_work SET fingerprint=?, state='PENDING', result_json=NULL, error_text=NULL, updated_at=? WHERE id=?", (fingerprint, now, work["id"]))
+                    connection.execute("UPDATE crawl_work SET fingerprint=?, state='PENDING', result_json=NULL, error_text=NULL, updated_at=?, pending_since=?, source_row_json=COALESCE(?, source_row_json) WHERE id=?", (fingerprint, now, anchor, encoded_source_row, work["id"]))
+                work = connection.execute("SELECT * FROM crawl_work WHERE id=?", (work["id"],)).fetchone()
+            elif work["source_row_json"] is None and encoded_source_row is not None:
+                # Pre-migration pending rows gain a recoverable row snapshot on
+                # the first pass after deployment without changing state/time.
+                connection.execute(
+                    "UPDATE crawl_work SET source_row_json=? WHERE id=?",
+                    (encoded_source_row, work["id"]),
+                )
                 work = connection.execute("SELECT * FROM crawl_work WHERE id=?", (work["id"],)).fetchone()
             return self._row(work)  # type: ignore[return-value]
 
@@ -4059,7 +4256,9 @@ class DailyAuditStore:
                     raise FrozenSnapshotConflict("finalized metrics are immutable")
             existing.update(metrics)
             connection.execute("UPDATE daily_runs SET metrics_json=?, updated_at=? WHERE id=?", (self._canonical_json(existing), self._utcnow(), token.run_id))
-            return self._row(connection.execute("SELECT * FROM daily_runs WHERE id=?", (token.run_id,)).fetchone())  # type: ignore[return-value]
+            updated = self._row(connection.execute("SELECT * FROM daily_runs WHERE id=?", (token.run_id,)).fetchone())
+        self._write_sqlite_metrics_sidecar()
+        return updated  # type: ignore[return-value]
 
     def freeze_snapshot(self, token: LeaseToken, snapshot_id: int) -> dict[str, Any]:
         with self._transaction(immediate=True) as connection:
