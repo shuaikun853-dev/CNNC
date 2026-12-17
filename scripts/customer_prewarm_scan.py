@@ -26,6 +26,7 @@ import json
 import os
 import sys
 import time
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -38,7 +39,12 @@ from app.services.customer_prewarm_discovery import (
     run_prewarm_scan,
     snapshot_cache_readonly,
 )
-from app.services.customer_prewarm_auth_pause import PrewarmAuthPause
+from app.services.customer_prewarm_auth_pause import (
+    PauseOutcome,
+    PrewarmAuthPause,
+    parse_pause_timestamp,
+    safe_pause_event_at,
+)
 from app.services.customer_prewarm_store import CustomerPrewarmStore
 from app.services.cnnc_saas_snapshot_adapter import CnncSaasSnapshotAdapter
 from app.services.daily_audit_store import LeaseUnavailable, ProcessLock
@@ -53,7 +59,13 @@ from app.services.incremental_audit_runtime import (
 from app.services.shared_crawl_cache import SharedCrawlCache
 from scripts.audit_saas_excel_file import call_detail_api
 from scripts.auth_manager import AuthManager, _payload_is_auth_failure
-from scripts.cnnc_auth_core import CnncAuthError, CnncAuthStatus
+from scripts.cnnc_auth_core import (
+    HEALTHY_AUTH_STATUSES,
+    CnncAuthError,
+    classify_auth_status,
+    is_access_token,
+    requires_manual_login,
+)
 from scripts.curl_utils import load_curl_command
 from scripts.zhaoshang_mall_mapping import load_zhaoshang_mall_mappings
 
@@ -94,9 +106,12 @@ def _build_detail_fetcher(
     runtime detail worker owns it while ticking). Unattended prewarm never
     refreshes CNNC authentication or starts a browser.
 
-    An authentication rejection arms the **durable** prewarm latch (with the
-    auth-state failure time + credential version), not just the in-process
-    ``defer`` flag: a plain 401 must survive process exit.
+    A genuine authentication rejection (HTTP 401 / rspCode 3333 or a manual-login
+    provider status) arms the **durable** prewarm latch (with the auth-state
+    failure time + credential version), not just the in-process ``defer`` flag:
+    a plain 401 must survive process exit.  Transient provider failures
+    (``AUTH_RETRY_FAILED`` / deadline / browser infrastructure) stop only the
+    current pass via ``defer`` and never write the durable latch.
     """
     template_config = dict(template)
 
@@ -122,9 +137,12 @@ def _build_detail_fetcher(
             if provider is not None:
                 try:
                     current_at = provider.get_access_token(allow_bootstrap=False)
-                except CnncAuthError:
+                except CnncAuthError as exc:
                     auth_pause.defer()
-                    _arm_pause_from_auth_state(auth_pause, "auth_rejected", business_date)
+                    if _should_arm_durable_pause(provider, str(exc.status)):
+                        _arm_pause_from_auth_state(
+                            auth_pause, "auth_rejected", business_date
+                        )
                     raise
                 _apply_cnnc_at(config, current_at)
             response = call_detail_api(
@@ -139,7 +157,15 @@ def _build_detail_fetcher(
             )
             if auth_rejected:
                 auth_pause.defer()
-                _arm_pause_from_auth_state(auth_pause, "auth_rejected", business_date)
+                # A real 401 / rspCode=3333 is direct manual-login evidence.  It
+                # is not persisted to state, so fence the pause with this
+                # rejection time rather than a stale state failure timestamp.
+                _arm_pause_from_auth_state(
+                    auth_pause,
+                    "auth_rejected",
+                    business_date,
+                    event_at=datetime.now(UTC).isoformat(),
+                )
         finally:
             lock.release()
         return {
@@ -192,26 +218,36 @@ def _build_customer_recovery_fetch(
             return adapter[0].fetch_customer_documents(
                 max_elapsed_seconds=detail_timeout
             ).customer_rows
-        except CnncAuthError:
+        except CnncAuthError as exc:
             auth_pause.defer()
-            _arm_pause_from_auth_state(auth_pause, "auth_rejected", business_date)
+            if _should_arm_durable_pause(
+                shared_cnnc_provider(), str(exc.status)
+            ):
+                _arm_pause_from_auth_state(
+                    auth_pause, "auth_rejected", business_date
+                )
             raise
 
     return customer_recovery_fetch
 
 
-def _auth_state_context() -> tuple[str, str]:
+def _auth_state_context(
+    state: Mapping[str, object] | None = None,
+) -> tuple[str, str]:
     """Best-effort (failure_event_at, credential_version) from the auth state.
 
     Only timestamps are read; no token/credential value is returned or logged.
+    Callers that already parsed the state snapshot pass it in so the pause is
+    fenced against the exact status they classified.
     """
-    try:
-        provider = shared_cnnc_provider()
-        state = json.loads(Path(provider.state_path).read_text(encoding="utf-8"))
-        if not isinstance(state, dict):
+    if state is None:
+        try:
+            provider = shared_cnnc_provider()
+            state = _read_auth_state(provider)
+            if not isinstance(state, dict):
+                return "", ""
+        except Exception:  # noqa: BLE001 — unreadable state is not manual evidence
             return "", ""
-    except (OSError, UnicodeError, ValueError, AttributeError):
-        return "", ""
     event_at = str(state.get("last_failure_at") or state.get("last_attempt_at") or "")
     credential_version = str(
         state.get("obtained_at") or state.get("last_refresh_at") or ""
@@ -219,76 +255,160 @@ def _auth_state_context() -> tuple[str, str]:
     return event_at, credential_version
 
 
+def _read_auth_state(provider: object) -> object:
+    """Read the persisted auth state snapshot without returning any credential."""
+    state_path = getattr(provider, "state_path", None)
+    if state_path is None:
+        raise AttributeError("provider has no state_path")
+    return json.loads(Path(state_path).read_text(encoding="utf-8"))
+
+
+def _persisted_auth_status(provider: object) -> str | None:
+    """读取持久化认证状态（只用于 durable pause 分类，不返回任何凭证）。"""
+    try:
+        state = _read_auth_state(provider)
+    except Exception:  # noqa: BLE001 — unreadable state is not manual evidence
+        return None
+    if not isinstance(state, dict):
+        return None
+    return _state_auth_status(state)
+
+
+def _should_arm_durable_pause(provider: object, exception_status: str) -> bool:
+    """只有持久化状态未反驳的人工登录证据才允许创建 durable pause。
+
+    AUD-02：``get_access_token(allow_bootstrap=False)`` 的异常状态单独出现
+    时不足以证明持久化认证已经需要人工登录。只有持久化状态可读且确认人工
+    登录时才创建 durable 暂停；状态缺失/不可读或为瞬时/健康时只 defer 当前
+    pass（不因文件异常放行业务，也不创建永久暂停）。
+    """
+    if not requires_manual_login(exception_status):
+        return False
+    persisted = _persisted_auth_status(provider)
+    if persisted is None:
+        return False
+    return requires_manual_login(persisted)
+
+
 def _arm_pause_from_auth_state(
-    auth_pause: PrewarmAuthPause, reason: str, business_date: str = ""
-) -> None:
-    """Arm the durable latch for a plain auth rejection (not only deadlines)."""
-    event_at, credential_version = _auth_state_context()
-    if not event_at:
-        event_at = datetime.now(UTC).isoformat(timespec="seconds")
-    _pause_cnnc_reads(
-        auth_pause,
+    auth_pause: PrewarmAuthPause,
+    reason: str,
+    business_date: str = "",
+    *,
+    state: Mapping[str, object] | None = None,
+    event_at: str | None = None,
+) -> PauseOutcome:
+    """Arm the durable latch for genuine manual-login evidence.
+
+    返回 ``PauseOutcome``（ARMED / ALREADY_ACTIVE / REFUSED / FAILED）；缺失或
+    损坏的时间戳使用安全 UTC 回退时间，绝不原样进入日志或暂停文件（AUD-05）。
+    """
+    context_event_at, credential_version = _auth_state_context(state)
+    chosen_event_at = event_at if event_at is not None else context_event_at
+    return auth_pause.arm(
         reason,
-        event_at=event_at,
+        event_at=safe_pause_event_at(chosen_event_at),
         credential_version=credential_version,
-        business_date=business_date,
+        business_date=business_date or auth_pause._business_date,
     )
 
 
-def _pause_cnnc_reads(
-    auth_pause: PrewarmAuthPause,
-    reason: str,
-    *,
-    event_at: str = "",
-    credential_version: str = "",
-    business_date: str = "",
-) -> None:
-    try:
-        auth_pause.pause(
-            reason,
-            event_at=event_at,
-            credential_version=credential_version,
-            business_date=business_date or auth_pause._business_date,
-        )
-    except OSError as exc:
-        print(f"WARNING CNNC prewarm pause write failed ({type(exc).__name__})")
+def _state_auth_status(state: Mapping[str, object]) -> str:
+    """Current auth status: ``last_status`` primary, ``failure_type`` fallback.
+
+    ``_mark_verify_ok`` may set ``last_status=OK`` without clearing a stale
+    ``failure_type``; a stale failure type must never override a non-empty
+    current ``last_status``.
+    """
+    last_status = str(state.get("last_status") or "").strip()
+    if last_status:
+        return last_status
+    return str(state.get("failure_type") or "").strip()
+
+
+def _state_recovered_after_pause(
+    state: Mapping[str, object], auth_pause: PrewarmAuthPause
+) -> bool:
+    """持久化状态是否已由晚于暂停事件的验证成功确认恢复（AUD-02 要求 6）。"""
+    if _state_auth_status(state) not in HEALTHY_AUTH_STATUSES:
+        return False
+    if not is_access_token(state.get("access_token")):
+        return False
+    verified_at = parse_pause_timestamp(state.get("last_verify_at"))
+    source_at = parse_pause_timestamp(auth_pause.source_event_at())
+    return (
+        verified_at is not None
+        and source_at is not None
+        and verified_at > source_at
+    )
 
 
 def _cnnc_auth_read_gate(auth_pause: PrewarmAuthPause, business_date: str = ""):
-    """Use the durable prewarm latch, not mutable last_status alone."""
+    """Gate CNNC remote prewarm reads by durable latch + shared status class.
+
+    - Armed durable latch (or in-process defer): block.
+    - Auth state missing / unreadable / invalid: defer this pass only and never
+      write the durable latch; the next tick re-reads state and can auto-resume.
+    - Manual-login status: arm the durable latch (fenced by the state's failure
+      time + credential version + business date) and block.
+    - Transient status: never arm the durable latch; allow the pass to re-check
+      auth (a dead credential surfaces as a real 401/SSO in the fetchers).
+    - Healthy / empty status: allow.
+    """
     if auth_pause.active(business_date):
-        return True, None
+        if auth_pause.deferred or not auth_pause.durable_active(business_date):
+            return True, None
+        # 持久暂停已存在：只有持久化状态证明了更晚的成功验证才允许自动解除；
+        # 损坏 payload/状态不可读仍 fail-closed（AUD-02 要求 6）。
+        try:
+            provider = shared_cnnc_provider()
+            state = _read_auth_state(provider)
+            if not isinstance(state, dict):
+                raise ValueError("CNNC auth state is not an object")
+        except Exception:  # noqa: BLE001 — damaged state must stay fail-closed
+            return True, None
+        if not _state_recovered_after_pause(state, auth_pause):
+            return True, None
+        try:
+            auth_pause.resume(credential_version=_auth_state_context(state)[1])
+        except OSError:
+            return True, None
+        return False, provider
     try:
         provider = shared_cnnc_provider()
-        state = json.loads(Path(provider.state_path).read_text(encoding="utf-8"))
+        state = _read_auth_state(provider)
         if not isinstance(state, dict):
             raise ValueError("CNNC auth state is not an object")
-    except (OSError, UnicodeError, ValueError, AttributeError) as exc:
-        print(f"WARNING CNNC auth status unavailable ({type(exc).__name__}); remote prewarm reads paused")
-        _pause_cnnc_reads(
-            auth_pause,
-            "auth_state_unavailable",
-            event_at=datetime.now(UTC).isoformat(timespec="seconds"),
-            business_date=business_date,
+    except FileNotFoundError:
+        print(
+            "WARNING CNNC auth state missing; remote prewarm reads deferred "
+            "for this pass (no durable pause armed)"
         )
+        auth_pause.defer()
         return True, None
-    if CnncAuthStatus.AUTH_REFRESH_DEADLINE_EXCEEDED in (
-        state.get("failure_type"), state.get("last_status")
-    ):
-        try:
-            auth_pause.pause(
-                "harvest_deadline",
-                event_at=str(state.get("last_failure_at") or ""),
-                credential_version=str(
-                    state.get("obtained_at") or state.get("last_refresh_at") or ""
-                ),
-                business_date=business_date,
-            )
-        except OSError as exc:
-            print(f"WARNING CNNC prewarm pause write failed ({type(exc).__name__})")
+    except Exception as exc:  # noqa: BLE001 — damaged state must stay fail-closed
+        print(
+            f"WARNING CNNC auth status unavailable ({type(exc).__name__}); "
+            "remote prewarm reads deferred for this pass (no durable pause armed)"
+        )
+        auth_pause.defer()
+        return True, None
+    status_class = classify_auth_status(_state_auth_status(state))
+    if status_class.requires_manual_login:
+        outcome = _arm_pause_from_auth_state(
+            auth_pause, "auth_rejected", business_date, state=state
+        )
+        if outcome is PauseOutcome.FAILED:
+            # Latch write failed: fail closed for the current pass.
+            auth_pause.defer()
             return True, None
-        blocked = auth_pause.active(business_date)
-        return blocked, None if blocked else provider
+        if outcome is PauseOutcome.REFUSED:
+            # Resume/stale credential fence proves auth already recovered.
+            return False, provider
+        # ARMED / ALREADY_ACTIVE: durable latch blocks this pass and later ticks.
+        return True, None
+    # Transient failures stop only the tick that encountered them; the gate
+    # lets later ticks re-check auth and auto-resume once it recovers.
     return False, provider
 
 
@@ -662,11 +782,13 @@ def _run_scan_pass(args: argparse.Namespace, business_date: str, resolved: dict)
         summary["cache_snapshot"] = cache_snapshot
     summary["detail_enabled"] = detail_fetch is not _disabled_detail_fetch
     summary["cnnc_auth_blocked"] = auth_pause.active(business_date)
+    summary["cnnc_auth_pause_armed"] = auth_pause.durable_active(business_date)
     summary["mappings"] = len(mappings)
     print(
         f"customer_prewarm_scan business_date={business_date} "
         f"dry_run={bool(args.dry_run)} detail_enabled={summary['detail_enabled']} "
-        f"cnnc_auth_blocked={summary['cnnc_auth_blocked']}"
+        f"cnnc_auth_blocked={summary['cnnc_auth_blocked']} "
+        f"cnnc_auth_pause_armed={summary['cnnc_auth_pause_armed']}"
     )
     print(
         f"intake={summary.get('intake_count', 0)} "

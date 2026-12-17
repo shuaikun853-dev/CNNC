@@ -66,6 +66,7 @@
     3   login 超时（LOGIN_TIMEOUT）
     4   storage_state 不存在（需先 login）
     5   harvest 60 秒内未拿到 OC
+    6   storage_state 存在但读取/解码失败（瞬时认证基础设施故障，可重试）
     130 用户中断
 """
 
@@ -750,11 +751,27 @@ def cmd_harvest(args):
         # 只注入 SSO 会话 cookie：全量注入含陈旧 WAF cookie（K5/SF 等）会让
         # 门户首页卡在 WAF 412 挑战循环；WAF 空状态挑战自算反而秒过
         try:
-            state = json.loads(STORAGE_STATE.read_text(encoding="utf-8"))
-        except Exception as exc:
-            print("WARN：storage_state 读取失败: %s" % exc, file=sys.stderr)
+            raw_state = STORAGE_STATE.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            print(
+                "STORAGE_STATE_READ_FAILED：登录态文件读取失败（%s），"
+                "本次按瞬时认证故障处理" % type(exc).__name__,
+                file=sys.stderr,
+            )
+            return 6
+        try:
+            state = json.loads(raw_state)
+        except (ValueError, TypeError) as exc:
+            print("WARN：storage_state 解析失败: %s" % type(exc).__name__,
+                  file=sys.stderr)
             state = {}
-        session_cookies = select_session_cookies(state.get("cookies", []))
+        if not isinstance(state, dict):
+            print("WARN：storage_state 结构无效", file=sys.stderr)
+            state = {}
+        cookies = state.get("cookies", [])
+        if not isinstance(cookies, list):
+            cookies = []
+        session_cookies = select_session_cookies(cookies)
         if not session_cookies:
             print("NO_SESSION_COOKIE：storage_state 中无 SSO 会话 cookie，请运行 "
                   "python scripts/cnnc_auth_browser.py login 重新登录",

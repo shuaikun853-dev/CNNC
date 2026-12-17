@@ -89,6 +89,10 @@ TRANSIENT_AUTH_STATUSES = (
     "AUTH_RETRY_FAILED",
     "BROWSER_CONNECT_FAILED",
     "CNNC_WAF_CONTEXT_STALE",
+    # The harvest browser subprocess cannot start/finish: infrastructure, not a
+    # credential.  "No credential at all" and "storage_state missing" raise
+    # SSO_LOGIN_REQUIRED from their own sites instead of overloading this status.
+    "BROWSER_START_FAILED",
 )
 
 DEAD_CREDENTIAL_AUTH_STATUSES = (
@@ -98,10 +102,6 @@ DEAD_CREDENTIAL_AUTH_STATUSES = (
     "OC_EXCHANGE_FAILED",
     "WAF_CHALLENGE_FAILED",
     "LOGIN_RECOVERY_FAILED",
-    # ``cnnc_auth_core.bootstrap`` raises this exact status with
-    # "无任何 CNNC 凭证，请先 login": it is a real manual-login condition, not a
-    # transient transport failure.
-    "BROWSER_START_FAILED",
 )
 
 
@@ -222,33 +222,35 @@ def test_auth_unavailable_wrapper_status_reaches_the_durable_classifier():
     )
 
 
-def test_deadline_pause_carries_the_current_business_date(tmp_path, monkeypatch):
-    """A date-less pause call can never pass the cross-day re-arm guard."""
+def test_deadline_failure_never_arms_durable_prewarm_pause(tmp_path):
+    """AUTH-09：harvest deadline 是瞬时认证故障，不得武装 durable pause。
+
+    旧实现由 ``_record_failure_event`` → ``_pause_prewarm_on_deadline()`` 在
+    refresh 捕获 AUTH_REFRESH_DEADLINE_EXCEEDED 时写 durable latch，导致同一
+    业务日后续 Prewarm tick 永不重新检查认证。现在 deadline 只在当前 tick 内
+    停止（见 customer_prewarm_scan）；核心不再写 PrewarmAuthPause。
+    """
     import scripts.cnnc_auth_core as core
-    from app.services import customer_prewarm_auth_pause as pause_module
+    from app.services.customer_prewarm_auth_pause import PrewarmAuthPause
 
-    captured: dict[str, object] = {}
+    pause_path = tmp_path / "pause.json"
 
-    class _FakePause:
-        def __init__(self, path):
-            captured["path"] = path
+    def timed_out_harvest(**_kwargs):
+        raise core.CnncAuthError(
+            core.CnncAuthStatus.AUTH_REFRESH_DEADLINE_EXCEEDED, "harvest deadline"
+        )
 
-        def pause(self, reason, **kwargs):
-            captured["reason"] = reason
-            captured["kwargs"] = kwargs
-            return True
+    provider = core.CnncAuthProvider(
+        state_path=tmp_path / "state.json",
+        ledger_path=tmp_path / "ledger.jsonl",
+        curl_files=(),
+        prewarm_pause_path=pause_path,
+        harvest_func=timed_out_harvest,
+    )
+    with pytest.raises(core.CnncAuthError):
+        provider.refresh(force=True)
 
-    monkeypatch.setattr(pause_module, "PrewarmAuthPause", _FakePause)
-    monkeypatch.setattr(core, "_shanghai_business_date", lambda: "2026-12-13")
-
-    provider = object.__new__(core.CnncAuthProvider)
-    provider.prewarm_pause_path = tmp_path / "pause.json"
-    provider._read_state = lambda: {
-        "obtained_at": "2026-12-11T01:20:30+00:00",
-        "last_failure_at": "2026-12-11T11:20:31+00:00",
-    }
-
-    provider._pause_prewarm_on_deadline()
-
-    assert captured["reason"] == "harvest_deadline"
-    assert captured["kwargs"]["business_date"] == "2026-12-13"
+    pause = PrewarmAuthPause(pause_path)
+    assert pause.active() is False
+    assert not pause_path.exists()
+    assert not pause.armed_path.exists()

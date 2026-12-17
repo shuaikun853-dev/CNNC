@@ -316,6 +316,39 @@ def test_case17_cmd_harvest_source_never_touches_persistent_profile():
     assert "_remove_browser_profile" in source
 
 
+def test_cmd_harvest_storage_state_read_failure_is_transient_exit(
+    monkeypatch, tmp_path, capsys
+):
+    """登录态文件存在但读取失败必须是瞬时退出码，不得误报 SSO 人工登录。"""
+    storage_state = tmp_path / "cnnc_auth_storage_state.json"
+    storage_state.mkdir()  # exists(), but read_text raises IsADirectoryError (OSError)
+    monkeypatch.setattr(browser, "STORAGE_STATE", storage_state)
+    monkeypatch.setattr(browser, "BROWSER_TMP_ROOT", tmp_path / "browser_tmp")
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    monkeypatch.setattr(
+        browser, "_make_browser_profile_dir", lambda _prefix: profile
+    )
+
+    class _FakeCtx:
+        pass
+
+    class _FakeBrowser:
+        contexts = [_FakeCtx()]
+
+    monkeypatch.setattr(
+        browser, "_launch_chrome_cdp", lambda **_kwargs: (None, _FakeBrowser(), None)
+    )
+    monkeypatch.setattr(browser, "_close_cdp", lambda *_a, **_k: None)
+    monkeypatch.setattr(browser, "_remove_browser_profile", lambda *_a, **_k: None)
+
+    rc = browser.cmd_harvest(types.SimpleNamespace(headless=True))
+    captured = capsys.readouterr()
+
+    assert rc == 6
+    assert "STORAGE_STATE_READ_FAILED" in captured.err
+
+
 # --------------------------------------------------------------------- Case 18
 
 

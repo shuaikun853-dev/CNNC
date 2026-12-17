@@ -181,7 +181,7 @@ def test_scan_cli_seeded_runtime_root_skip_detail(tmp_path):
     assert cache.lookup_current("nbdeli", url) is not None
 
 
-def test_scan_pauses_cnnc_reads_after_auth_deadline_until_manual_recovery(
+def test_scan_deadline_state_does_not_durably_pause_and_auto_resumes_after_recovery(
     tmp_path, monkeypatch
 ):
     data_root = tmp_path / "data"
@@ -219,29 +219,30 @@ def test_scan_pauses_cnnc_reads_after_auth_deadline_until_manual_recovery(
     monkeypatch.setattr(cli, "run_prewarm_scan", record_scan)
     runtime_root = tmp_path / "runtime"
     assert _run_scan(runtime_root) == 0
-    assert calls[0]["max_documents"] == 0
-    assert calls[0]["customer_recovery_fetch"] is None
-    assert calls[0]["detail_fetch"] is cli._disabled_detail_fetch
+    # A persisted deadline is transient: no durable latch, and the tick is
+    # allowed to re-check auth instead of being blocked forever.
+    assert calls[0]["max_documents"] == cli.DEFAULT_MAX_DOCUMENTS
+    assert callable(calls[0]["customer_recovery_fetch"])
+    assert calls[0]["detail_fetch"] is detail_fetch
     pause = PrewarmAuthPause(runtime_root / "customer_prewarm_auth_pause.json")
-    assert pause.active()
+    assert not pause.path.exists()
+    assert pause.active() is False
 
-    provider.status = CnncAuthStatus.OK
+    provider.status = CnncAuthStatus.REFRESHED
     provider.state_path.write_text(json.dumps({
-        "last_status": provider.status, "failure_type": provider.status,
+        "last_status": provider.status, "failure_type": "",
     }), encoding="utf-8")
     assert _run_scan(runtime_root) == 0
-    assert calls[1]["max_documents"] == 0
-    assert calls[1]["customer_recovery_fetch"] is None
-
-    pause.resume()  # verified manual recovery acknowledgement
-    provider.status = CnncAuthStatus.REFRESHED
-    assert _run_scan(runtime_root) == 0
-    assert calls[2]["max_documents"] == cli.DEFAULT_MAX_DOCUMENTS
-    assert callable(calls[2]["customer_recovery_fetch"])
-    assert calls[2]["detail_fetch"] is detail_fetch
+    # Recovery needs no manual resume(): the next tick re-checks auth state.
+    assert calls[1]["max_documents"] == cli.DEFAULT_MAX_DOCUMENTS
+    assert callable(calls[1]["customer_recovery_fetch"])
+    assert calls[1]["detail_fetch"] is detail_fetch
+    assert not pause.path.exists()
 
 
-def test_scan_auth_state_corruption_fails_closed(tmp_path, monkeypatch):
+def test_scan_auth_state_corruption_blocks_pass_without_durable_pause(
+    tmp_path, monkeypatch
+):
     state_path = tmp_path / "auth.json"
     state_path.write_text("{broken", encoding="utf-8")
     provider = type("Provider", (), {"state_path": state_path})()
@@ -252,10 +253,23 @@ def test_scan_auth_state_corruption_fails_closed(tmp_path, monkeypatch):
 
     assert blocked is True
     assert selected is None
-    assert pause.active()
+    # Corruption blocks the current pass only; it must not create a durable
+    # latch (or tombstone) that survives into the next tick.
+    assert not pause.path.exists()
+    assert PrewarmAuthPause(pause.path).active() is False
+
+    state_path.write_text(
+        json.dumps({"last_status": CnncAuthStatus.OK, "access_token": "AT-x"}),
+        encoding="utf-8",
+    )
+    blocked, selected = cli._cnnc_auth_read_gate(PrewarmAuthPause(pause.path))
+    assert blocked is False
+    assert selected is provider
 
 
-def test_scan_missing_auth_state_fails_closed(tmp_path, monkeypatch):
+def test_scan_missing_auth_state_blocks_pass_without_durable_pause(
+    tmp_path, monkeypatch
+):
     provider = type("Provider", (), {"state_path": tmp_path / "missing.json"})()
     monkeypatch.setattr(cli, "shared_cnnc_provider", lambda: provider)
     pause = PrewarmAuthPause(tmp_path / "pause.json")
@@ -264,11 +278,21 @@ def test_scan_missing_auth_state_fails_closed(tmp_path, monkeypatch):
 
     assert blocked is True
     assert selected is None
-    assert pause.active()
+    assert not pause.path.exists()
+    assert PrewarmAuthPause(pause.path).active() is False
+
+    (tmp_path / "missing.json").write_text(
+        json.dumps({"last_status": CnncAuthStatus.OK, "access_token": "AT-x"}),
+        encoding="utf-8",
+    )
+    blocked, selected = cli._cnnc_auth_read_gate(PrewarmAuthPause(pause.path))
+    assert blocked is False
+    assert selected is provider
 
 
-def test_deadline_event_latches_before_mutable_state_is_overwritten(tmp_path, monkeypatch):
+def test_deadline_event_never_latches_durable_pause(tmp_path, monkeypatch):
     pause_path = tmp_path / "pause.json"
+
     def timed_out_harvest(**_kwargs):
         raise auth_core.CnncAuthError(
             CnncAuthStatus.AUTH_REFRESH_DEADLINE_EXCEEDED, "harvest deadline",
@@ -282,6 +306,9 @@ def test_deadline_event_latches_before_mutable_state_is_overwritten(tmp_path, mo
     )
     with pytest.raises(auth_core.CnncAuthError):
         provider.refresh(force=True)
+    # A harvest deadline is transient: it never writes the durable latch.
+    assert not pause_path.exists()
+    assert PrewarmAuthPause(pause_path).active() is False
     provider.mutate_state(lambda state: state.update(
         last_status=CnncAuthStatus.OK, failure_type="",
     ))
@@ -289,15 +316,18 @@ def test_deadline_event_latches_before_mutable_state_is_overwritten(tmp_path, mo
 
     blocked, selected = cli._cnnc_auth_read_gate(PrewarmAuthPause(pause_path))
 
-    assert blocked is True
-    assert selected is None
+    assert blocked is False
+    assert selected is provider
 
 
 @pytest.mark.parametrize("status", [
     CnncAuthStatus.AUTH_RETRY_FAILED,
     CnncAuthStatus.AUTH_REFRESH_DEADLINE_EXCEEDED,
+    CnncAuthStatus.BROWSER_START_FAILED,
 ])
-def test_customer_recovery_failure_pauses_detail_in_same_pass(tmp_path, monkeypatch, status):
+def test_customer_recovery_transient_failure_defers_current_pass_without_durable_pause(
+    tmp_path, monkeypatch, status
+):
     data_root = tmp_path / "data"
     data_root.mkdir()
     for name in (cli.RECOVERY_SAAS_CURL_NAME, cli.RECOVERY_CUSTOMER_CURL_NAME):
@@ -322,9 +352,76 @@ def test_customer_recovery_failure_pauses_detail_in_same_pass(tmp_path, monkeypa
     with pytest.raises(cli.CnncAuthError):
         recovery_fetch()
     assert pause.active()
-    # WP7: a plain auth rejection now arms the DURABLE latch (survives process
-    # exit); the read budget alone is not a harvest failure.
+    # Transient failures stop only the current in-process pass (defer); they
+    # never write the durable latch or its .armed tombstone.
+    assert not PrewarmAuthPause(pause.path).active()
+    assert not pause.path.exists()
+    assert adapter_options[0]["cnnc_allow_refresh"] is False
+
+    detail_fetch = cli._build_detail_fetcher(
+        {}, detail_lock_path=tmp_path / "detail.lock", detail_timeout=30,
+        provider=None, auth_pause=pause,
+    )
+    with pytest.raises(RuntimeError, match="auth paused"):
+        detail_fetch("DOC-1", "CAT-1")
+
+
+@pytest.mark.parametrize("status", [
+    CnncAuthStatus.SSO_LOGIN_REQUIRED,
+    CnncAuthStatus.AT_VERIFY_FAILED,
+])
+def test_customer_recovery_manual_failure_arms_durable_pause(tmp_path, monkeypatch, status):
+    data_root = tmp_path / "data"
+    data_root.mkdir()
+    for name in (cli.RECOVERY_SAAS_CURL_NAME, cli.RECOVERY_CUSTOMER_CURL_NAME):
+        (data_root / name).write_text("fixture", encoding="utf-8")
+    monkeypatch.setattr(cli, "PROJECT_DATA_ROOT", data_root)
+    monkeypatch.setattr(cli, "AuthManager", lambda: object())
+    state_path = tmp_path / "auth_state.json"
+    state_path.write_text(
+        json.dumps(
+            {
+                "last_status": CnncAuthStatus.AUTH_RETRY_FAILED,
+                "failure_type": CnncAuthStatus.AUTH_RETRY_FAILED,
+                "last_failure_at": datetime.now(UTC).isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    provider = type("Provider", (), {"state_path": state_path})()
+    monkeypatch.setattr(cli, "shared_cnnc_provider", lambda: provider)
+    adapter_options = []
+
+    class RejectingAdapter:
+        def __init__(self, *_args, **kwargs):
+            adapter_options.append(kwargs)
+
+        def fetch_customer_documents(self, **_kwargs):
+            # The real provider persists the confirmed manual-login status
+            # before raising; keep that contract for the durable-pause check.
+            state_path.write_text(
+                json.dumps(
+                    {
+                        "last_status": status,
+                        "failure_type": status,
+                        "last_failure_at": datetime.now(UTC).isoformat(),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            raise cli.CnncAuthError(status, "request failed")
+
+    monkeypatch.setattr(cli, "CnncSaasSnapshotAdapter", RejectingAdapter)
+    pause = PrewarmAuthPause(tmp_path / "pause.json")
+    recovery_fetch = cli._build_customer_recovery_fetch(30, pause)
+    assert recovery_fetch is not None
+
+    with pytest.raises(cli.CnncAuthError):
+        recovery_fetch()
+    assert pause.active()
+    # Genuine manual-login status still arms the durable latch (survives exit).
     assert PrewarmAuthPause(pause.path).active()
+    assert pause.path.is_file()
     assert adapter_options[0]["cnnc_allow_refresh"] is False
 
     detail_fetch = cli._build_detail_fetcher(

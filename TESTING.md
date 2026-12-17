@@ -22,7 +22,7 @@ $env:PSExecutionPolicyPreference='Bypass'    # 仅当本机策略阻止 E 盘未
 python -m pytest --collect-only -q
 python -m pytest tests -q
 ```
-不要在文档中长期写死测试总数；以收集命令实时输出为准。`StarletteDeprecationWarning` 与本机 requests 依赖兼容警告不等于测试失败。
+TESTING.md 不长期写死任何测试总数或通过数；以 `--collect-only` 与实际执行实时输出为准，带日期的实测数量/结果只记录在 `docs/audits/` 的交付报告中。`StarletteDeprecationWarning` 与本机 requests 依赖兼容警告不等于测试失败。
 
 ### 按改动范围（关键回归）
 ```powershell
@@ -45,6 +45,54 @@ python -m pytest tests\test_customer_prewarm_step1_isolation.py tests\test_auth_
 # 2026-12-13 最终恢复轮（启动日志真实 bound / transient auth status 不误报人工重登 / 跨日 pause re-arm /
 # DETAIL 生产 seam：ensure_valid 单次重试、失败即停、第二次仍被拒有界停止）
 python -m pytest tests\test_issue55_model_concurrency.py tests\test_auth_outage_attempts.py tests\test_customer_prewarm_auth_pause.py tests\test_issue55_detail_auth_propagation.py -q
+# 2026-12-14/15/16 认证异常恢复（第三轮 AUTH-01..11 + 第四轮 AUD-01..08）
+# 集合清单（名称互斥，不可混称；以下 PowerShell 代码块可整体执行）：
+#   文件清单以下方 PowerShell 数组为准：O12=任务书旧 12 文件；O8=O12 中被 22 文件命令包含的 8 文件；
+#   R2=第 2 轮 1 文件；R3=第 3 轮 9 文件；R4=第 4 轮 7 文件；X4=22 文件命令独有的 4 文件；I5=集成 5 文件。
+# 集合关系：13 文件任务书集合=O12+R2；22 文件命令=O8+X4+R2+R3；26 文件并集=O12+X4+R2+R3=13∪22；
+#   13∩22=O8+R2（9 文件）；22 是 26 并集的子集；R4 与 13/22/26 均无文件交集；I5 与 26 仅交于
+#   test_customer_prewarm_step1_isolation.py。禁止把不同集合称为同一范围，禁止把各集合通过数相加。
+$o12 = @(
+  'tests\test_auth_outage_attempts.py', 'tests\test_cnnc_auth_provider_autorenew.py',
+  'tests\test_cnnc_auth_write_amplification.py', 'tests\test_cnnc_auth_recover.py',
+  'tests\test_cnnc_new_portal_auth.py', 'tests\test_issue55_detail_auth_propagation.py',
+  'tests\test_cnnc_curl_refresh.py', 'tests\test_cnnc_daily_curl_guard.py',
+  'tests\test_customer_prewarm_step1_isolation.py', 'tests\test_customer_prewarm_auth_pause.py',
+  'tests\test_m2_step1_cross_contract.py', 'tests\test_auth_manager.py')
+$o8 = $o12 | Where-Object { $_ -notin @('tests\test_cnnc_curl_refresh.py',
+  'tests\test_cnnc_daily_curl_guard.py', 'tests\test_customer_prewarm_step1_isolation.py',
+  'tests\test_m2_step1_cross_contract.py') }
+$r2 = @('tests\test_cnnc_auth_transient_recovery.py')
+$r3 = @(
+  'tests\test_cnnc_auth_harvest_exit_recovery.py', 'tests\test_cnnc_auth_state_integrity.py',
+  'tests\test_cnnc_auth_detail_refund.py', 'tests\test_cnnc_auth_cooldown_recovery.py',
+  'tests\test_cnnc_auth_preflight_status.py', 'tests\test_cnnc_auth_status_consistency.py',
+  'tests\test_cnnc_auth_at_format_validation.py', 'tests\test_cnnc_auth_diagnostics.py',
+  'tests\test_customer_prewarm_auth_recovery.py')
+$r4 = @(
+  'tests\test_cnnc_auth_concurrent_recovery.py', 'tests\test_customer_prewarm_auth_autoresume.py',
+  'tests\test_cnnc_auth_manual_status_consistency.py', 'tests\test_cnnc_auth_persisted_format_guard.py',
+  'tests\test_customer_prewarm_auth_fail_closed.py', 'tests\test_cnnc_auth_exception_boundary.py',
+  'tests\test_cnnc_auth_verify_template_errors.py')
+$x4 = @(
+  'tests\test_cnnc_auth_browser_harvest.py', 'tests\test_cnnc_auth_browser_login_autofill.py',
+  'tests\test_cnnc_auth_browser_tmp_root.py', 'tests\test_customer_prewarm_scan_cli.py')
+$i5 = @(
+  'tests\test_closeout_transient_recovery.py', 'tests\test_incremental_audit_runtime.py',
+  'tests\test_customer_prewarm_customer_recovery.py', 'tests\test_customer_prewarm_step1_isolation.py',
+  'tests\test_dashboard_api.py')
+# 13 文件任务书集合（历史口径；不是当前 22/29 文件集合）
+python -m pytest @($o12 + $r2) -q
+# 22 文件命令（第三轮 TESTING 认证集合）
+python -m pytest @($o8 + $x4 + $r2 + $r3) -q
+# 26 文件历史并集（= 13 文件集合 ∪ 22 文件命令）
+python -m pytest @($o12 + $x4 + $r2 + $r3) -q
+# 第四轮定向回归 R4
+python -m pytest @($r4) -q
+# 当前认证全量 = 22 文件命令 + R4（29 文件）
+python -m pytest @($o8 + $x4 + $r2 + $r3 + $r4) -q
+# 受影响 DETAIL / Prewarm / Dashboard 集成 I5（与认证集合仅交于 step1_isolation）
+python -m pytest @($i5) -q
 # 备份验证器 fail-closed 负向套件（额外/缺失/哈希/不可读/空清单/DB failed/伪 SQLite/恢复副本不一致）
 python -m pytest tests\test_backup_verifier.py -q
 # 配置显式降级/校验
@@ -52,6 +100,11 @@ python -m pytest tests\test_config_validation.py tests\test_same_product_binary_
 # 文档预算/结构
 python -m pytest tests\test_context_documents.py -q
 ```
+第三轮/第四轮各缺陷对应的新增测试、命令、带日期实测结果与退出码见
+`docs/audits/CNNC_AUTH_TRANSIENT_RECOVERY_ROUND4_20261216.md`（第三轮见
+`docs/audits/CNNC_AUTH_TRANSIENT_RECOVERY_ROUND3_20261215.md`）。不要把
+`pytest --collect-only` 描述为测试通过，也不要把不同集合的通过数量简单相加。
+新测试文件不得命名为含 `token` 的名称（`.gitignore` 会忽略）。
 ### 增量价格审计（固定本地预爬二阶段契约）
 必须用真实临时 Store/Cache 和 fake clock 验证：首次 ready 前的缓存同步/缺脚本维护不饿死后续 zdet；待采执行和结算先于未 claim 维护；无待采、慢 lookup 时仍按边界保留维护余量；维护只读重检前后及逐文档引用读取/attach 均保留 10 秒余量；精确 key/identity 已同步引用不重复写；错 mall/URL 或冲突 identity 不误跳过；过时 cache/identity 或已恢复 capability 不回写旧证据，保护既有 RISK_STOP/FAILED/CLAIMED job；当日优先和 ID 顺序、两次 exact 预检、风险和未知提交阻断同时通过；canary 不扩散维护范围；不得增加总预算、重试或并发。零价和身份不一致不得成为完整缓存或导入数据；不改变注册商城、自动接管域名、风险不重试和生产锁契约。离线通过、发布、真实采集分别报告。
 统一本地兜底回归额外包含 `test_local_crawler_capability.py`、`test_customer_prewarm_local*.py`、`test_customer_prewarm_store.py`，必须连同 `test_incremental_local_fallback.py`、`test_incremental_audit_runtime.py`、`test_incremental_price_audit_finalize.py`、`test_harvest_only.py`、`test_customer_prewarm_dispatch.py`、`test_customer_prewarm_lifecycle.py`、`test_staples_prewarm.py`、`test_dashboard_projection.py`、`test_prewarm_dashboard_projection.py` 一起运行。新增 RED→GREEN 覆盖过期 claim 恢复、临时错误退避和次数上限、风险不重试、总预算与单批 child、claim 后第二次远端预检，以及 Staples 失败后 generic 仍执行。数据完整性专项还需验证 XLSX 解析保留真实 SKU/标题、完整 `CONFIRMED` 缓存、placeholder/缺字段拒绝，以及 fake executor 经 SharedCrawlCache 到 `apply_cached_customer_results()` 的 STEP3 离线 E2E。

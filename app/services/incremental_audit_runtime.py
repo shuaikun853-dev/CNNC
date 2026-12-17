@@ -177,7 +177,13 @@ from app.services.completion_integrity import (
 from scripts import cnnc_auth_refresh
 from scripts.audit_saas_excel_file import call_detail_api
 from scripts.auth_manager import AuthManager, _payload_is_auth_failure
-from scripts.cnnc_auth_core import AT_COOKIE_RE, CnncAuthError, CnncAuthProvider
+from scripts.cnnc_auth_core import (
+    AT_COOKIE_RE,
+    CnncAuthError,
+    CnncAuthProvider,
+    CnncAuthStatus,
+    classify_auth_status,
+)
 from scripts.curl_utils import load_curl_command
 from app.services.title_match_model_adapter import (
     ModelConfigurationError,
@@ -1562,12 +1568,9 @@ def snapshot_discoverer(
             # snapshot fetch still fail-closes on a dead token, so this stays
             # advisory and never couples STEP_1 to auth state).
             print("auth-preflight: %s" % preflight_status)
-            if preflight_status in {
-                "SSO_LOGIN_REQUIRED",
-                "BROWSER_START_FAILED",
-                "AT_VERIFY_FAILED",
-                "AUTH_RETRY_FAILED",
-            }:
+            # AUTH-07：复用唯一权威分类，不在 runtime 手写状态集合
+            # （旧实现漏掉 OC_EXCHANGE_FAILED/WAF_CHALLENGE_FAILED 等）。
+            if classify_auth_status(preflight_status).pauses_business:
                 print(
                     "auth-preflight-decision: proceed-to-fetch "
                     "(snapshot fetch fails closed if the token is dead)"
@@ -1767,6 +1770,14 @@ def _detail_worker(
                         f"CNNC auth unavailable: token fetch failed ({exc.status})",
                         status=str(exc.status),
                     ) from exc
+                except CnncAuthUnavailable:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - auth call path boundary
+                    raise CnncAuthUnavailable(
+                        "CNNC auth unavailable: token fetch failed "
+                        f"({type(exc).__name__})",
+                        status=CnncAuthStatus.AUTH_RETRY_FAILED,
+                    ) from exc
                 _apply_cnnc_at(config, current_at)
             response = call_detail_api(
                 config,
@@ -1778,17 +1789,35 @@ def _detail_worker(
                 # 新门户无 refresh token：认证被拒时只验证/落状态并要求人工
                 # 重登，绝不启动旧 SSO/OC harvest 浏览器。
                 if hasattr(cnnc_provider, "ensure_valid"):
-                    cnnc_provider.ensure_valid(
-                        deadline_monotonic=detail_deadline,
-                        allow_browser_refresh=False,
-                    )
-                    current_at = cnnc_provider.get_access_token()
+                    try:
+                        cnnc_provider.ensure_valid(
+                            deadline_monotonic=detail_deadline,
+                            allow_browser_refresh=False,
+                        )
+                        current_at = cnnc_provider.get_access_token()
+                    except (CnncAuthError, CnncAuthUnavailable):
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - auth call path boundary
+                        raise CnncAuthUnavailable(
+                            "CNNC auth unavailable: auth recovery failed "
+                            f"({type(exc).__name__})",
+                            status=CnncAuthStatus.AUTH_RETRY_FAILED,
+                        ) from exc
                 else:
                     # 旧 duck-type 测试/provider seam：保留 refresh 一次语义。
-                    current_at = cnnc_provider.refresh(
-                        stale_access_token=current_at,
-                        deadline_monotonic=detail_deadline,
-                    )
+                    try:
+                        current_at = cnnc_provider.refresh(
+                            stale_access_token=current_at,
+                            deadline_monotonic=detail_deadline,
+                        )
+                    except (CnncAuthError, CnncAuthUnavailable):
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - auth call path boundary
+                        raise CnncAuthUnavailable(
+                            "CNNC auth unavailable: auth recovery failed "
+                            f"({type(exc).__name__})",
+                            status=CnncAuthStatus.AUTH_RETRY_FAILED,
+                        ) from exc
                 config = dict(template)
                 _apply_cnnc_at(config, current_at)
                 remaining = timeout_seconds - (monotonic() - started)

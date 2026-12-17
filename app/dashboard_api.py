@@ -801,7 +801,8 @@ def dashboard_cnnc_auth_import_token(
              "status_name": "AUTH_MAINTENANCE_BUSY"},
             status_code=409, headers=_NO_STORE)
     from scripts.cnnc_auth_core import (
-        CnncAuthError, CnncAuthProvider, CnncAuthStatus, is_access_token,
+        CnncAuthError, CnncAuthProvider, CnncAuthStatus, classify_auth_status,
+        is_access_token,
     )
     if not is_access_token(token):
         raise HTTPException(status_code=400, detail={
@@ -821,6 +822,16 @@ def dashboard_cnnc_auth_import_token(
                  "curl_sync_status": "CURL_SYNC_FAILED",
                  "note": "Token 已导入并生效；cURL 未全部同步，请点击“刷新 cURL”补齐，无需重新登录"},
                 headers=_NO_STORE)
+        if classify_auth_status(exc.status).transient:
+            # AUTH-03：state 写入/刷新锁等本地基础设施瞬时故障不是 token
+            # 验证失败；保持原有 503 "暂时不可用"语义（旧版裸 OSError 走
+            # 通用 except → 503），不得误导操作员去重新登录。
+            # AUTH-07：复用唯一权威分类（含 WAF 412/浏览器基础设施等），
+            # 不在 dashboard 手写状态集合。
+            raise HTTPException(status_code=503, detail={
+                "error_code": "CNNC_TOKEN_IMPORT_UNAVAILABLE",
+                "message": "认证状态写入/刷新暂时不可用，请稍后重试",
+                "type": exc.status}) from exc
         # 只报受控文案，绝不把 token 或底层细节回显到页面/日志。
         raise HTTPException(status_code=400, detail={
             "error_code": "CNNC_TOKEN_IMPORT_FAILED",
