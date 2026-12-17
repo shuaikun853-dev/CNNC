@@ -169,6 +169,35 @@ def test_discovery_incomplete_twice_then_recovery_finishes(tmp_path):
     assert publication is not None
 
 
+def test_auth_outage_stops_in_waiting_user_on_first_pass_without_burning_budget(tmp_path):
+    """A global CNNC auth outage is a credential condition, not a data failure.
+
+    The closeout must NOT retry it until the deadline, must NOT classify it
+    permanently failed, and must leave the durable checkpoint intact so the next
+    closeout resumes after a manual login.  One pass -> WAITING_USER
+    (MANUAL_REVIEW_REQUIRED) with the original auth diagnostic preserved.
+    """
+    from app.services.incremental_audit_runtime import CnncAuthUnavailable
+
+    calls: list[int] = []
+
+    def discover(_timeout):
+        calls.append(len(calls))
+        raise CnncAuthUnavailable("CNNC 认证失败：刷新重试后仍被拒（401）")
+
+    harness = _Harness(tmp_path, discover)
+    summary, publication, blocked, blocked_error = harness.run()
+
+    assert len(calls) == 1  # no retry loop for an outage only a login can clear
+    assert summary.outcome == "MANUAL_REVIEW_REQUIRED"
+    assert "stop:auth_unavailable" in summary.phase_trace
+    assert summary.error is not None and "CnncAuthUnavailable" in summary.error
+    assert publication is None
+    assert harness.materialize_calls == []
+    # The pass is not a permanent failure and does not consume the whole budget.
+    assert harness.clock.sleeps == []
+
+
 def test_runtime_configuration_error_fails_fast_on_first_pass(tmp_path):
     calls: list[int] = []
 

@@ -34,25 +34,27 @@ def test_real_daily_guard_valid_auth_ten_rounds_no_harvest(tmp_path):
     assert calls == []
 
 
-@pytest.mark.parametrize('status', [core.CnncAuthStatus.SSO_LOGIN_REQUIRED,
-    core.CnncAuthStatus.BROWSER_START_FAILED, core.CnncAuthStatus.BROWSER_CONNECT_FAILED,
-    core.CnncAuthStatus.OC_NOT_CAPTURED, core.CnncAuthStatus.AUTH_REFRESH_DEADLINE_EXCEEDED])
-def test_failed_automatic_guard_obeys_cooldown_manual_bypasses(tmp_path, status):
+def test_failed_automatic_guard_fails_fast_without_harvest(tmp_path):
+    """新门户语义：周期 guard/人工刷新验证失败都 fail-fast，绝不 harvest。"""
     calls = []
+
     def harvest(**kw):
         calls.append(kw)
-        raise core.CnncAuthError(status, 'fixture failure')
+        raise AssertionError("new-portal guard must not harvest")
+
     provider = provider_at(tmp_path, harvest, verify=lambda at, **kw: False)
     for _ in range(2):
         refresh.ensure_daily_curl_fresh('2026-09-26', provider=provider, runner=refresh.run_curl_refresh,
             result_path=tmp_path / 'result.json', lock_path=tmp_path / 'maintenance.lock')
-    assert len(calls) == 1
-    failure = json.loads(provider.state_path.read_text())
-    assert failure['failure_type'] == status
+    assert calls == []
+    failure = json.loads(provider.state_path.read_text(encoding="utf-8"))
+    assert failure['last_status'] == core.CnncAuthStatus.SSO_LOGIN_REQUIRED
     assert failure['last_attempt_at']
-    refresh.run_curl_refresh(provider=provider, trigger='manual',
+    # 人工刷新同样只验证，不触发 harvest/浏览器。
+    rc = refresh.run_curl_refresh(provider=provider, trigger='manual',
         result_path=tmp_path / 'result.json', lock_path=tmp_path / 'maintenance.lock')
-    assert len(calls) == 2
+    assert rc == 2
+    assert calls == []
 
 
 @pytest.mark.parametrize('code', [412, 500, 502])
@@ -177,9 +179,9 @@ def test_automatic_failure_result_does_not_rewrite_during_cooldown(tmp_path):
     provider = provider_at(tmp_path, harvest, verify=lambda at, **kw: False)
     kwargs = dict(provider=provider, trigger='daily-preflight', business_date='2026-09-26',
                   result_path=tmp_path / 'result.json', lock_path=tmp_path / 'lock')
-    assert refresh.run_curl_refresh(**kwargs) == 1
+    assert refresh.run_curl_refresh(**kwargs) == 2
     before = kwargs['result_path'].read_bytes()
-    assert refresh.run_curl_refresh(**kwargs) == 1
+    assert refresh.run_curl_refresh(**kwargs) == 2
     assert kwargs['result_path'].read_bytes() == before
 
 

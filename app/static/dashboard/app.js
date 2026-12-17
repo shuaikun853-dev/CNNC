@@ -163,6 +163,7 @@
     closeoutWriterRunning = isCloseoutWriter(p.status && p.status.production_writer);
     renderHero(p.overall); renderAttention(p.overall.attention);
     renderStages(applyCloseoutRunningOverlay(p.overall.stages, { closeoutRunning: closeoutUIRunning() }));
+    renderPerf(p.performance);
     renderZs(p.overall.zs_summary);
     renderLocalFallback(p.local_fallback);
     renderCustomerPrice(p.customer_price);
@@ -1273,6 +1274,8 @@
     if (cnncLoginBtn) cnncLoginBtn.addEventListener("click", cnncAuthLogin);
     const cnncRefreshCurlBtn = $("#cnnc-auth-refresh-curl");
     if (cnncRefreshCurlBtn) cnncRefreshCurlBtn.addEventListener("click", cnncRefreshCurl);
+    const cnncImportBtn = $("#cnnc-auth-import");
+    if (cnncImportBtn) cnncImportBtn.addEventListener("click", cnncImportToken);
   }
   function renderTech(status) {
     $("#tech pre").textContent = JSON.stringify(status, null, 2);
@@ -1594,11 +1597,14 @@
   const CNNC_STATUS_LABELS = {
     CNNC_AUTH_OK: "正常",
     CNNC_AUTH_REFRESHED: "正常（已自动续签）",
-    SSO_LOGIN_REQUIRED: "⚠ 中核 SSO 已失效，需要重新登录",
+    SSO_LOGIN_REQUIRED: "⚠ 中核登录态已失效，需要重新登录",
     CNNC_AUTH_REFRESH_IN_PROGRESS: "正在续签",
     AUTH_REFRESH_DEADLINE_EXCEEDED: "续签超时（业务预算内未完成）",
     CNNC_WAF_CONTEXT_STALE: "WAF 安全层拦截（非登录失效）",
     LOGIN_RECOVERY_FAILED: "恢复失败（查看错误信息）",
+    OC_NOT_CAPTURED: "⚠ 登录态失效（旧刷新失败），需要重新登录",
+    AT_VERIFY_FAILED: "⚠ 登录态验证失败，需要重新登录",
+    AUTH_RETRY_FAILED: "⚠ 认证请求失败，请重试或重新登录",
   };
   function cnncStatusText(p) {
     return CNNC_STATUS_LABELS[p.status] || ("异常：" + p.status);
@@ -1793,6 +1799,44 @@
     }
   }
 
+  // 从用户当前已登录浏览器导入 token（不新登录、不弹新窗口）。
+  // 只把用户粘贴的值原样 POST 给本机受控端点；不写 console、不回显。
+  async function cnncImportToken() {
+    const btn = $("#cnnc-auth-import");
+    const input = $("#cnnc-auth-token-input");
+    const notice = $("#cnnc-auth-notice");
+    if (!btn || btn.disabled) return;
+    const token = String((input && input.value) || "").trim();
+    if (!token) {
+      if (notice) notice.textContent = "请先粘贴当前浏览器里的 token。";
+      return;
+    }
+    const client = getActionClient();
+    if (!client) {
+      if (notice) notice.textContent = "操作台不可用，无法导入登录态。";
+      return;
+    }
+    setBtnLoading(btn, true, "正在验证…");
+    if (notice) notice.textContent = "";
+    try {
+      const res = await client.refresh(
+        "/dashboard/api/cnnc-auth/import-token", { token });
+      if (res.error) {
+        if (notice) notice.textContent =
+          "token 导入失败；请确认它来自当前已登录门户且仍有效。";
+        return;
+      }
+      if (input) input.value = "";
+      if (notice) notice.textContent = (res && res.note) || "当前浏览器登录态已导入。";
+      cnncAuthFetcher.run();
+    } catch (e) {
+      if (notice) notice.textContent = "token 导入请求失败，请稍后重试。";
+    } finally {
+      setBtnLoading(btn, false, null, "导入当前登录态");
+    }
+  }
+
+
   // ---- 生产运行版本(Production Deployment Identity;只读 60s 轮询,与主看板解耦) ----
   const PI_POLL_INTERVAL_MS = 60000;
   const PI_FETCH_TIMEOUT_MS = 8000;
@@ -1949,7 +1993,71 @@
     cnncPoller.run();  // CNNC 认证状态独立启动(30s 只读轮询)
     prodIdentityPoller.run();  // 生产运行版本独立启动(60s 只读轮询)
   }
+  // ---- 全链路性能监控(只读、纯展示) ------------------------------------
+  // Unknown values stay "暂无数据"; a real zero is rendered as 0.  This view
+  // never mixes the configured concurrency ceiling with observed in-flight.
+  function perfVal(v) {
+    if (v === null || v === undefined || v === "") return "暂无数据";
+    const num = Number(v);
+    if (!Number.isFinite(num)) return "暂无数据";
+    return String(v);
+  }
+  function perfLatency(latency, keys) {
+    if (!latency || latency.available === false) return "暂无数据";
+    const values = keys.map((k) => perfVal(latency[k]));
+    if (values.every((v) => v === "暂无数据")) return "暂无数据";
+    return values.join(" / ") + " 毫秒";
+  }
+  function performanceView(perf) {
+    if (!perf || perf.available === false) {
+      return { bottleneck: (perf && (perf.bottleneck || perf.message)) || "暂无数据", rows: [] };
+    }
+    const m = perf.model || {}, d = perf.detail || {}, z = perf.zhaoshang || {};
+    const s = perf.sqlite || {}, b = perf.business || {}, a = perf.auth || {};
+    const modelAvail = m.available !== false;
+    const detailAvail = d.available !== false;
+    const zsAvail = z.available !== false;
+    const sql = s.latest_command || null;
+    const wait = m.slot_wait_ms || {};
+    const cfg = m.configured || {};
+    const rows = [
+      ["模型：当日请求 / 成功 / 失败", modelAvail ? `${perfVal(m.requests)} / ${perfVal(m.success)} / ${perfVal(m.failed)}` : "暂无数据"],
+      ["模型：实际平均并发 / 峰值在途", modelAvail ? `${perfVal(m.avg_concurrency)} / ${perfVal(m.peak_inflight)}` : "暂无数据"],
+      ["模型：配置并发上限（非实际）", perfVal(cfg.effective_concurrency)],
+      ["模型：实际完成吞吐 QPS（活跃时段）", modelAvail ? `${perfVal(m.qps)} 次/秒` : "暂无数据"],
+      ["模型：响应耗时 P50 / P95 / P99", modelAvail ? perfLatency(m.latency_ms, ["p50_ms", "p95_ms", "p99_ms"]) : "暂无数据"],
+      ["模型：槽位等待 P95", perfLatency(wait, ["p95_ms"])],
+      ["模型：429 / 重试 / 超时", modelAvail ? `${perfVal(m.rate_limited)} / ${perfVal(m.retried_calls)} / ${perfVal(m.timeouts)}` : "暂无数据"],
+      ["模型：配额读取失败 / 重试（最近运行）", `${perfVal((m.quota_io || {}).read_failures)} / ${perfVal((m.quota_io || {}).read_retries)}`],
+      ["DETAIL：已处理 / 成功率", detailAvail ? `${perfVal(d.processed)} / ${perfVal(d.success_rate)}` : "暂无数据"],
+      ["DETAIL：响应耗时 P95", detailAvail ? perfLatency(d.response_ms, ["p95_ms"]) : "暂无数据"],
+      ["认证：今日刷新成功 / 人工登录需求 / 异常事件", a.available ? `${perfVal(a.auto_refresh_success)} / ${perfVal(a.manual_login_required_events)} / ${perfVal(a.auth_exception_events)}` : "暂无数据"],
+      ["招商局：创建任务数 / 平均任务大小", zsAvail ? `${perfVal(z.created_tasks)} / ${perfVal(z.avg_task_size)}` : "暂无数据"],
+      ["招商局：未完成任务 / 远端异常", zsAvail ? `${perfVal(z.unfinished_tasks)} / ${perfVal(z.remote_errors)}` : "暂无数据"],
+      ["招商局：平均排队等待（秒）", zsAvail && (z.queue_wait_seconds || {}).available ? perfVal(z.queue_wait_seconds.avg) : "暂无数据"],
+      ["SQLite：事务数 / 平均提交（毫秒）", sql ? `${perfVal(sql.tx_count)} / ${perfVal(sql.commit_ms_avg)}` : "暂无数据"],
+      ["SQLite：最大锁等待（毫秒） / 繁忙次数", sql ? `${perfVal(sql.lock_wait_ms_max)} / ${perfVal(sql.busy_count)}` : "暂无数据"],
+      ["业务：商品总数 / 已处理 / 当前积压", `${perfVal(b.total_products)} / ${perfVal(b.processed)} / ${perfVal(b.backlog)}`],
+    ].map(([label, value]) => ({ label, value }));
+    return {
+      bottleneck: (perf.bottleneck || {}).text || "暂无数据",
+      rows,
+      scopeNote: (perf.scopes || {}).day || "",
+    };
+  }
+  function renderPerf(perf) {
+    const view = performanceView(perf);
+    const bottleneck = $("#perf-bottleneck");
+    if (bottleneck) bottleneck.textContent = view.bottleneck;
+    const box = $("#perf-rows");
+    if (box) {
+      box.innerHTML = view.rows.map((r) =>
+        `<div class="perf-row"><span>${esc(r.label)}</span><b>${esc(r.value)}</b></div>`
+      ).join("");
+    }
+  }
   const api = { start, stop: () => { ctl.stop(); sfPoller.stop(); cnncPoller.stop(); prodIdentityPoller.stop(); closeoutActionsPoller.stop(); },
+    performanceView, renderPerf,
     createPollController, createSaasFlowPoller, safeProgressText, sfPartialNotice,
     sfTreeHtml, sfGrowthText, sfCoverageText, jobProgressCell, progressDetail, outputDisplayName, drawerActionAvailability,
     createActionClient, actionOutcomeText, cnncStatusText, renderCnncAuth, cnncAuthView,

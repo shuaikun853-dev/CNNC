@@ -305,11 +305,41 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         help="optimistic-lock count confirmed by the dashboard operator",
     )
+    # WP6: four frozen-count thresholds (default 0) + operator exception file.
+    for name, help_text in (
+        ("--max-missing-price-rows", "max missing-price rows (informational; gaps need an exception)"),
+        ("--max-remote-incomplete", "max in-flight remote jobs (default 0; never excusable)"),
+        ("--max-unresolved-remote-tasks", "max unresolved remote tasks (default 0; never excusable)"),
+        ("--max-unaccounted-input-rows", "max unaccounted input rows (default 0; never excusable)"),
+    ):
+        force_finalize.add_argument(name, type=int, default=0, help=help_text)
+    force_finalize.add_argument(
+        "--missing-price-exception",
+        type=Path,
+        default=None,
+        help="operator-authored JSON missing-price exception (approved_by/at/reason/records/sha256)",
+    )
+    force_finalize.add_argument(
+        "--expected-exception-sha256",
+        default=None,
+        help="the exact records digest approved by the operator",
+    )
+    force_finalize.add_argument(
+        "--expected-exception-count",
+        type=int,
+        default=None,
+        help="the exact record count approved by the operator",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    # Do not mutate CNNC_MODEL_RUNTIME_ROOT here: this function is also called
+    # in-process by tests/embedded callers, and a permanent process-env write
+    # would leak across callers.  The scheduler wrapper exports the shared root
+    # for child processes; scoped tick/recover-model calls carry run_dir
+    # explicitly, so the gate derives the same root from the scope.
     business_date = args.business_date or business_date_in_shanghai()
     if args.command == "status":
         print(
@@ -365,9 +395,20 @@ def main(argv: list[str] | None = None) -> int:
             output_path=args.output,
             accept_unresolved_crawl=args.accept_unresolved_crawl,
             expected_missing_page_price_rows=args.expected_missing_page_price_rows,
+            max_remote_incomplete=args.max_remote_incomplete,
+            max_unresolved_remote_tasks=args.max_unresolved_remote_tasks,
+            max_unaccounted_input_rows=args.max_unaccounted_input_rows,
+            max_missing_price_rows=args.max_missing_price_rows,
+            missing_price_exception_path=args.missing_price_exception,
+            expected_exception_sha256=args.expected_exception_sha256,
+            expected_exception_count=args.expected_exception_count,
         )
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
-        return 0 if result.get("outcome") in {"FORCE_FINALIZED", "ALREADY_FINALIZED"} else 2
+        if result.get("outcome") not in {"FORCE_FINALIZED", "ALREADY_FINALIZED"}:
+            return 2
+        # Successful publication (COMPLETE / CWX / COMPLETE_LEGACY_UNVERIFIED);
+        # BLOCKED only appears when the publication was forced in observe mode.
+        return 0
     if args.command == "reexport-existing-remote":
         try:
             reexport = run_manual_reexport_command(
@@ -599,6 +640,7 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             status_path = None
+    final_block = (status or {}).get("final") or {}
     print(json.dumps({
         "business_date": business_date,
         "run_id": status.get("run_id") if status is not None else None,
@@ -612,9 +654,21 @@ def main(argv: list[str] | None = None) -> int:
         "error_type": result.tick.error,
         "publication": str(publication_path) if publication_path is not None else None,
         "publication_blocked": result.publication_blocked,
+        # WP6 durable completeness projection (additive; legacy payloads put the
+        # COMPLETE_LEGACY_UNVERIFIED state here, never a silent COMPLETE).
+        "state": final_block.get("state"),
+        "counts": (final_block.get("completeness") or {}).get("counts")
+        if isinstance(final_block.get("completeness"), dict) else None,
+        "thresholds": final_block.get("thresholds"),
+        "exception_sha256": (final_block.get("exception") or {}).get("id")
+        if isinstance(final_block.get("exception"), dict) else None,
+        "integrity_enforced": (final_block.get("completeness") or {}).get("enforced")
+        if isinstance(final_block.get("completeness"), dict) else None,
         "daily_status": str(status_path) if status_path is not None else None,
     }, ensure_ascii=False, sort_keys=True))
     if result.publication is not None:
+        return 0
+    if result.tick.outcome == "ALREADY_FINALIZED":
         return 0
     if result.tick.outcome == "ALREADY_RUNNING":
         return 0

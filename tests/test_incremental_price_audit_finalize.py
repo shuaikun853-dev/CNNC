@@ -56,7 +56,7 @@ def _seed(
         rows,
         "2026-08-11T10:01:00+00:00",
         headers=[name for name in rows[0] if not name.startswith("__")],
-        evidence={"observed_count": len(rows)},
+        evidence={"observed_count": len(rows), "saas_count": len(rows)},
     )["snapshot"]
     store.freeze_snapshot(token, snapshot["id"])
     items = store.ordered_snapshot_items(snapshot["id"])

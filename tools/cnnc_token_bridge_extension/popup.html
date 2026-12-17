@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  body { font: 13px/1.5 system-ui, "Microsoft YaHei", sans-serif; min-width: 320px; padding: 12px; color: #222; }
+  h1 { font-size: 15px; margin: 0 0 8px; }
+  button { margin: 0 6px 8px 0; padding: 6px 10px; cursor: pointer; }
+  pre { white-space: pre-wrap; word-break: break-all; background: #f4f6f8; padding: 8px; border-radius: 6px; max-height: 220px; overflow: auto; }
+  .muted { color: #666; }
+</style>
+</head>
+<body>
+  <h1>CNNC Token Bridge</h1>
+  <p class="muted">只读取 one.cnncecp.com 的 token，发送到本机 127.0.0.1:8765；不新登录、不关页面。</p>
+  <button id="capture">抓取当前 token 并导入</button>
+  <button id="open">打开中核门户</button>
+  <pre id="status">点击“抓取当前 token 并导入”查看结果。</pre>
+  <script src="popup.js"></script>
+</body>
+</html>
