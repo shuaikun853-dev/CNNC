@@ -315,7 +315,9 @@ wrapper 共用，因此不在那里导出模型根，避免它们将来误用不
   内重试；耗尽后仍抛 `ProviderQuotaStateError`，绝不回退 256。写入侧的 `os.replace` 对同类冲突
   在相同预算内重试，耗尽抛 `ProviderQuotaUnavailable`；临时文件只在同目录原子替换，清理异常不会
   遮盖原始错误。损坏 JSON / 非法 UTF-8 / 错误 quota、generation、provider_scope 立即 fail closed，
-  不重试也不当作未初始化。`model_gate_quota_io_*` 计数由 `provider_quota_io_stats()` 暴露。
+  不重试也不当作未初始化。`provider_quota_io_stats()` 暴露 `read_retries`、`read_failures`、
+  `write_retries`、`write_failures`、`cleanup_failures` 五个计数；tick 摘要可带出
+  `provider_quota_read_*` / `provider_quota_write_*` 的最近进程快照。
 - **槽位等待观测**：`ModelCallTicket.slot_wait_ms` 记录 `begin_call` 进入 gate 到取得本地+共享槽位
   的等待；`model_call_audit.jsonl` 增加加性字段 `slot_wait_ms`、`error_type`（旧消费者忽略）。
   它只是观测，不参与调度决定。

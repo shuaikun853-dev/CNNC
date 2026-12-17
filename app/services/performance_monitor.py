@@ -443,7 +443,7 @@ def _auth_section(
         "manual_login_required_events": manual_required if ledger_available else None,
         "auth_exception_events": abnormal if ledger_available else None,
         "current": state or None,
-        "note": "认证事件按上海业务日从脱敏 ledger 统计；状态来自 cnnc_auth_state.json（不含 token）。",
+        "note": "认证事件按上海业务日从脱敏 ledger 统计（CNNC_AUTH_REFRESHED 含自动刷新与人工登录后的发布，ledger 不能单独区分）；状态来自 cnnc_auth_state.json（不含 token）。",
     }
 
 
@@ -680,8 +680,11 @@ def _bottleneck_text(
     final = status.get("final") or {}
     blockers = final.get("blocker_summary") or {}
     manual = int(blockers.get("crawl_manual") or 0) + int(blockers.get("remote_manual") or 0)
-    detail_pending = int(blockers.get("detail_pending") or 0) + int(blockers.get("detail_terminal") or 0)
-    model_pending = int(blockers.get("model_pending") or 0) + int(blockers.get("model_terminal") or 0)
+    detail_pending = int(blockers.get("detail_pending") or 0)
+    model_pending = int(blockers.get("model_pending") or 0)
+    terminal_failed = int(blockers.get("detail_terminal") or 0) + int(
+        blockers.get("model_terminal") or 0
+    )
     crawl_pending = int(blockers.get("crawl_pending") or 0) + int(blockers.get("crawl_unknown") or 0)
     remote_pending = int(blockers.get("remote_pending") or 0) + int(blockers.get("remote_unknown") or 0)
 
@@ -693,6 +696,8 @@ def _bottleneck_text(
             extra.append(f"缺价 {missing} 条")
         if links:
             extra.append(f"客户链接失败 {links} 条")
+        if terminal_failed:
+            extra.append(f"DETAIL/MODEL 终态失败 {terminal_failed} 条需人工核查")
         suffix = "；".join(extra)
         return {
             "code": "manual_review",
@@ -708,6 +713,14 @@ def _bottleneck_text(
             "text": (
                 f"当前积压在 DETAIL：仍有 {detail_pending} 条未完成；"
                 "DETAIL 受中核页面请求频率与登录态影响，是这一阶段的主要慢点。"
+            ),
+        }
+    if terminal_failed > 0:
+        return {
+            "code": "terminal_failure",
+            "text": (
+                f"当前有 {terminal_failed} 条 DETAIL/MODEL 终态失败，需要人工查看失败原因；"
+                "这些不是仍在排队的记录，也不应被当作“还在跑”的慢点。"
             ),
         }
     if model_pending > 0:

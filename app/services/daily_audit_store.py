@@ -585,6 +585,7 @@ class DailyAuditStore:
                     identity_checked_at TEXT,
                     review_status TEXT,
                     pending_since TEXT,
+                    source_row_json TEXT,
                     updated_at TEXT NOT NULL,
                     UNIQUE(run_id, mall_key, source_id, sku_id, exact_url, backend_version)
                 );
@@ -660,6 +661,11 @@ class DailyAuditStore:
                 # PENDING/eligible for remote submission.  Additive + nullable
                 # for old databases; NULL is treated as "already due".
                 ("pending_since", "TEXT"),
+                # Snapshot of the source row that first created this crawl work.
+                # A deferred (not yet submitted) crawl must remain recoverable even
+                # if a later snapshot no longer contains the row; the submit
+                # aggregation pass uses this to include orphaned pending work.
+                ("source_row_json", "TEXT"),
             ):
                 if column_name not in crawl_columns:
                     connection.execute(
@@ -3060,6 +3066,7 @@ class DailyAuditStore:
         *,
         source_id: str = "",
         pending_since: str | None = None,
+        source_row: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         normalized_url = exact_url.strip()
         now = self._utcnow()
@@ -3071,11 +3078,16 @@ class DailyAuditStore:
             if pending_since is not None
             else now
         )
+        encoded_source_row = (
+            self._canonical_json(dict(source_row))
+            if source_row is not None
+            else None
+        )
         with self._transaction(immediate=True) as connection:
             self._validate_lease(connection, token)
             work = connection.execute("SELECT * FROM crawl_work WHERE run_id=? AND mall_key=? AND source_id=? AND sku_id=? AND exact_url=? AND backend_version=?", (token.run_id, mall_key, source_id, sku_id, normalized_url, backend_version)).fetchone()
             if work is None:
-                cursor = connection.execute("INSERT INTO crawl_work(run_id, mall_key, source_id, sku_id, exact_url, backend_version, fingerprint, updated_at, pending_since) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (token.run_id, mall_key, source_id, sku_id, normalized_url, backend_version, fingerprint, now, anchor))
+                cursor = connection.execute("INSERT INTO crawl_work(run_id, mall_key, source_id, sku_id, exact_url, backend_version, fingerprint, updated_at, pending_since, source_row_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (token.run_id, mall_key, source_id, sku_id, normalized_url, backend_version, fingerprint, now, anchor, encoded_source_row))
                 work = connection.execute("SELECT * FROM crawl_work WHERE id=?", (cursor.lastrowid,)).fetchone()
             elif (
                 work["remote_job_id"] is None
@@ -3084,13 +3096,21 @@ class DailyAuditStore:
                 and is_placeholder_code(sku_id)
             ):
                 connection.execute(
-                    "UPDATE crawl_work SET fingerprint=?, state='PENDING', result_json=NULL, error_text=NULL, updated_at=?, pending_since=? WHERE id=?",
-                    (fingerprint, now, anchor, work["id"]),
+                    "UPDATE crawl_work SET fingerprint=?, state='PENDING', result_json=NULL, error_text=NULL, updated_at=?, pending_since=?, source_row_json=COALESCE(?, source_row_json) WHERE id=?",
+                    (fingerprint, now, anchor, encoded_source_row, work["id"]),
                 )
                 work = connection.execute("SELECT * FROM crawl_work WHERE id=?", (work["id"],)).fetchone()
             elif work["fingerprint"] != fingerprint:
                 if work["remote_job_id"] is None and work["state"] in {"PENDING", "RETRYABLE_FAILED"}:
-                    connection.execute("UPDATE crawl_work SET fingerprint=?, state='PENDING', result_json=NULL, error_text=NULL, updated_at=?, pending_since=? WHERE id=?", (fingerprint, now, anchor, work["id"]))
+                    connection.execute("UPDATE crawl_work SET fingerprint=?, state='PENDING', result_json=NULL, error_text=NULL, updated_at=?, pending_since=?, source_row_json=COALESCE(?, source_row_json) WHERE id=?", (fingerprint, now, anchor, encoded_source_row, work["id"]))
+                work = connection.execute("SELECT * FROM crawl_work WHERE id=?", (work["id"],)).fetchone()
+            elif work["source_row_json"] is None and encoded_source_row is not None:
+                # Pre-migration pending rows gain a recoverable row snapshot on
+                # the first pass after deployment without changing state/time.
+                connection.execute(
+                    "UPDATE crawl_work SET source_row_json=? WHERE id=?",
+                    (encoded_source_row, work["id"]),
+                )
                 work = connection.execute("SELECT * FROM crawl_work WHERE id=?", (work["id"],)).fetchone()
             return self._row(work)  # type: ignore[return-value]
 

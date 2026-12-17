@@ -125,6 +125,7 @@ def _config(
     max_wait: float = 600.0,
     cutoff_lead: float = 60.0,
     cutoff: datetime | None = None,
+    low_flow: int = 0,
 ) -> TickConfig:
     return TickConfig(
         business_date=DATE,
@@ -136,6 +137,7 @@ def _config(
         crawl_submit_target_members=target,
         crawl_submit_max_wait_seconds=max_wait,
         crawl_submit_cutoff_lead_seconds=cutoff_lead,
+        crawl_submit_low_flow_threshold_members=low_flow,
     )
 
 
@@ -161,6 +163,11 @@ class Harness:
             headers=["vCommodityId"],
         )
         self.items = self.store.ordered_snapshot_items(int(ingested["snapshot"]["id"]))
+
+    def replace_rows(self, rows: list[dict]) -> None:
+        """Publish a new snapshot whose row set is exactly ``rows``."""
+        self.rows = list(rows)
+        self.add_rows([])
 
     def submit(self, config: TickConfig) -> dict:
         counters: dict[str, int] = _empty_counters()
@@ -281,6 +288,53 @@ def test_aggregation_disabled_keeps_eager_single_row_submission(tmp_path):
     result = h.submit(config)
     assert result["counters"].get("crawl_submitted", 0) == 1
     assert len(_jobs(h.store, h.token)) == 1
+
+
+def test_low_flow_pending_is_submitted_immediately_instead_of_waiting_for_target(tmp_path):
+    """Low traffic cannot fill a useful slice soon -> timely single submit."""
+    h = Harness(tmp_path)
+    config = _config(target=100, max_wait=3600, low_flow=200)
+    h.add_rows([_row("doc-1")])
+    result = h.submit(config)
+    assert result["counters"].get("crawl_submitted", 0) == 1
+    assert not result["counters"].get("crawl_submit_deferred_passes")
+    assert len(_jobs(h.store, h.token)) == 1
+
+
+def test_deferred_pending_crawl_survives_row_changing_in_later_snapshot(tmp_path):
+    """A deferred crawl must not be stranded when its snapshot row disappears."""
+    h = Harness(tmp_path)
+    config = _config(target=100, max_wait=3600, low_flow=0)
+    h.add_rows([_row("doc-1")])
+    first = h.submit(config)
+    assert first["counters"].get("crawl_submitted", 0) == 0
+    first_crawl = _crawls(h.store, h.token)[0]
+    assert first_crawl["state"] == "PENDING"
+    assert first_crawl["remote_job_id"] is None
+    assert first_crawl["source_row_json"]
+
+    # Next snapshot no longer contains doc-1 (removed or link changed); a new
+    # row appears instead.  The deferred pending crawl must remain reachable.
+    h.state.advance(60)
+    h.replace_rows([_row("doc-2")])
+    second = h.submit(config)
+    assert second["counters"].get("crawl_submitted", 0) == 0
+    assert second["counters"].get("crawl_submit_orphan_pending", 0) == 1
+    pending_ids = {
+        int(c["id"])
+        for c in _crawls(h.store, h.token)
+        if c["remote_job_id"] is None and c["state"] == "PENDING"
+    }
+    assert int(first_crawl["id"]) in pending_ids
+
+    h.state.advance(3600)
+    third = h.submit(config)
+    assert third["counters"].get("crawl_submitted", 0) == 1
+    jobs = _jobs(h.store, h.token)
+    assert len(jobs) == 1
+    linked = [c for c in _crawls(h.store, h.token) if c["remote_job_id"] == int(jobs[0]["id"])]
+    assert {int(c["id"]) for c in linked} == pending_ids
+    assert all(c["state"] == "SUBMITTED" for c in linked)
 
 
 def test_ensure_crawl_work_sets_pending_since_once_and_resets_on_new_fingerprint(tmp_path):

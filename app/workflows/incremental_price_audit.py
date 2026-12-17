@@ -135,6 +135,10 @@ class TickConfig:
     crawl_submit_target_members: int = 100
     crawl_submit_max_wait_seconds: float = 3600.0
     crawl_submit_cutoff_lead_seconds: float = 3600.0
+    # Low-flow fast path: when total unbound pending work is at or below this
+    # threshold there is not enough traffic to fill useful slices soon, so
+    # submit immediately instead of making a sparse mall wait the full max-wait.
+    crawl_submit_low_flow_threshold_members: int = 200
     detail_max_attempts: int = 3
     detail_max_elapsed_seconds: float = 300
     # NOTE: every *_max_elapsed_seconds budget below (model, harvest, priority)
@@ -251,6 +255,10 @@ class TickConfig:
             1 <= int(self.crawl_submit_target_members) <= 100
         ):
             raise ValueError("crawl submit target members must be in 1..100")
+        if isinstance(self.crawl_submit_low_flow_threshold_members, bool) or int(
+            self.crawl_submit_low_flow_threshold_members
+        ) < 0:
+            raise ValueError("crawl submit low-flow threshold must be zero or positive")
         if (
             self.crawl_submit_max_wait_seconds < 0
             or self.crawl_submit_cutoff_lead_seconds < 0
@@ -2181,6 +2189,11 @@ def _crawl_submit_flush_reason(
         counts[mall] = counts.get(mall, 0) + 1
     if counts and max(counts.values()) >= int(config.crawl_submit_target_members):
         return "batch_target"
+    if (
+        config.crawl_submit_low_flow_threshold_members > 0
+        and sum(counts.values()) <= int(config.crawl_submit_low_flow_threshold_members)
+    ):
+        return "low_flow"
     for crawl in crawls:
         raw = crawl.get("pending_since")
         if not raw:
@@ -2290,6 +2303,7 @@ def _submit(
             crawl = store.ensure_crawl_work(
                 token, member.mall_key, member.sku_id, member.exact_url, member.backend_version, fingerprint, source_id=member.source_id,
                 pending_since=pending_anchor,
+                source_row=member.row,
             )
             reused_crawl = store.reuse_successful_crawl_work(token, int(crawl["id"]))
             if reused_crawl is not None:
@@ -2305,8 +2319,6 @@ def _submit(
         if not crawls:
             continue
         pending_entries.append((plan, tuple(pending_members), crawls))
-    if not pending_entries:
-        return True
 
     entries_to_dispatch = pending_entries
     if config.crawl_submit_aggregation_enabled:
@@ -2321,6 +2333,54 @@ def _submit(
                 seen_combined.add(crawl_id)
                 combined_members.append(member)
                 combined_crawls.append(crawl)
+        # Recovery invariant: a deferred pending crawl must not become
+        # unreachable when its source row later changes or disappears from the
+        # current snapshot.  Scan every unbound pending crawl for this run and
+        # include it in the same release decision using the durable source-row
+        # snapshot captured by ensure_crawl_work.  This closes the stranding
+        # path that used to leave crawl_work PENDING forever and block closeout.
+        for crawl in store.list_crawl_work(
+            token, states={"PENDING", "RETRYABLE_FAILED"}
+        ):
+            if crawl.get("remote_job_id") is not None:
+                continue
+            crawl_id = int(crawl["id"])
+            if crawl_id in seen_combined:
+                continue
+            raw_source = crawl.get("source_row_json")
+            source_row: Mapping[str, Any] | None = None
+            if raw_source:
+                try:
+                    decoded = json.loads(str(raw_source))
+                except (TypeError, ValueError):
+                    decoded = None
+                if isinstance(decoded, Mapping):
+                    source_row = decoded
+            if source_row is None:
+                # Fail closed and visible: a legacy/malformed pending row must
+                # not silently vanish from the planner.  No new path creates
+                # such a row; this protects pre-upgrade orphans.
+                raise ValueError(
+                    "deferred crawl work has no durable source row snapshot: crawl_id=%d"
+                    % crawl_id
+                )
+            seen_combined.add(crawl_id)
+            combined_crawls.append(crawl)
+            combined_members.append(
+                CrawlMember(
+                    mall_key=str(crawl["mall_key"]),
+                    source_id=str(crawl["source_id"]),
+                    sku_id=str(crawl["sku_id"]),
+                    exact_url=str(crawl["exact_url"]),
+                    backend_version=str(crawl["backend_version"]),
+                    row=source_row,
+                )
+            )
+            counters["crawl_submit_orphan_pending"] = (
+                counters.get("crawl_submit_orphan_pending", 0) + 1
+            )
+        if not combined_crawls:
+            return True
         reason = _crawl_submit_flush_reason(
             combined_crawls, deps.wall_clock().astimezone(UTC), config
         )
@@ -2393,6 +2453,8 @@ def _submit(
             raise ValueError(
                 "crawl submit aggregation planner did not cover every pending crawl member"
             )
+    elif not pending_entries:
+        return True
 
     for plan, pending_members, crawls in entries_to_dispatch:
         if not budget.can_start_heavy():

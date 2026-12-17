@@ -1018,7 +1018,7 @@ def _read_provider_quota_state(
                     "cannot read the shared Provider quota document %s: %s" % (path, exc)
                 ) from exc
             remaining = deadline - time.monotonic()
-            if remaining <= 0 or attempts > MODEL_PROVIDER_QUOTA_IO_RETRY_MAX_ATTEMPTS:
+            if remaining <= 0 or attempts >= MODEL_PROVIDER_QUOTA_IO_RETRY_MAX_ATTEMPTS:
                 _bump_quota_io_stat("read_failures")
                 raise ProviderQuotaStateError(
                     "cannot read the shared Provider quota document %s after %d "
