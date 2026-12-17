@@ -207,3 +207,6 @@ central_control_sub_demo.s_task_info_log 与 s_task_info_log_202612 实查 DDL �
 - 两张表索引：PRIMARY(log_id)、idx_opertype(oper_type,task_id)、idx_crttime(create_time)、idx_starttime_nodeid(node_id,start_time)。
 - 历史表 log_id 已达亿级，单用 task_id 不是 idx_opertype 首列。应使用 oper_type IN ('00','01') AND task_id IN (...精确中控主键...)，验证计划再执行。按 log_id 排序可还原状态变迁，不用不存在的 update_time。
 
+## 8. 参考链接采集结果及商城价格/评论取值补充（2026-12-17）
+
+后续现场实查发现：参考链接 URL 任务的结果可通过爬虫执行日志定位到 `shopping_spider` 分商城商品/价格表，而 `data_source='onecode_data_crawl_demo'` 是任务来源而非价格存储库。详见 [数据落库、价格/评论核对及读库风险](SAAS_CRAWLER_REFERENCE_DATA_STORAGE.md) 与 [94 商城表映射](SAAS_CRAWLER_MALL_STORAGE_20261217.csv)。本补充不更改现有 SQL 执行红线或第一步客户链接预爬流程。
