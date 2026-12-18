@@ -28,6 +28,8 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 from app.services.closeout_timings import (
+    closeout_history_totals,
+    closeout_stored_totals_are_trusted,
     closeout_timings_path,
     load_timings,
     materialization_timings_path,
@@ -862,36 +864,49 @@ def _closeout_section(run_dir: Path) -> dict[str, Any]:
         "wall_budget_seconds": _num(latest_map.get("wall_budget_seconds")) if latest_map else None,
         "materialization_total_ms": _num(latest_map.get("materialization_total_ms")) if latest_map else None,
     }
-    if aggregate_map is not None:
+    history_totals = closeout_history_totals(history)
+    if closeout_stored_totals_are_trusted(aggregate_map, history=history):
+        stored_count = _int(aggregate_map.get("count"))
+        stored_min = _num(aggregate_map.get("elapsed_seconds_min"))
         daily = {
             "scope": "business_day",
             "available": True,
-            "count": _int(aggregate_map.get("count")),
+            "count": stored_count,
             "elapsed_seconds": _num(aggregate_map.get("elapsed_seconds_total")),
             "avg_seconds": _num(aggregate_map.get("elapsed_seconds_avg")),
             "max_seconds": _num(aggregate_map.get("elapsed_seconds_max")),
+            "min_seconds": stored_min if stored_min is not None else history_totals["min"],
             "passes": _int(aggregate_map.get("passes_total")),
             "materialized_count": _int(aggregate_map.get("materialized_count")),
             "first_started_at": aggregate_map.get("first_started_at"),
             "last_ended_at": aggregate_map.get("last_ended_at"),
+            "count_source": "stored_totals",
+            "retained_history_count": history_totals["count"],
+            # Retained runs are capped at 24; any count above that comes from
+            # the stored cumulative aggregate, not from the retained list.
+            "trimmed_history_count": max(0, int(stored_count or 0) - history_totals["count"]),
         }
-    elif history:
-        elapsed_values = [
-            float(value)
-            for item in history
-            if (value := _num(item.get("elapsed_seconds"))) is not None
-        ]
+    elif history_totals["count"]:
+        # Stored aggregate missing/zero/corrupt but runs survived: rebuild the
+        # daily cumulative from every retained command rather than displaying
+        # only the latest one or a zero aggregate.
+        count = history_totals["count"]
+        total = float(history_totals["total"])
         daily = {
             "scope": "business_day",
             "available": True,
-            "count": len(history),
-            "elapsed_seconds": _round(sum(elapsed_values), 3),
-            "avg_seconds": _round(sum(elapsed_values) / len(elapsed_values), 3) if elapsed_values else None,
-            "max_seconds": _round(max(elapsed_values), 3) if elapsed_values else None,
-            "passes": sum(_int(item.get("passes")) or 0 for item in history),
-            "materialized_count": sum(1 for item in history if item.get("materialized")),
-            "first_started_at": history[0].get("started_at"),
-            "last_ended_at": history[-1].get("ended_at"),
+            "count": count,
+            "elapsed_seconds": _round(total, 3),
+            "avg_seconds": _round(total / count, 3) if count else None,
+            "max_seconds": history_totals["max"],
+            "min_seconds": history_totals["min"],
+            "passes": history_totals["passes"],
+            "materialized_count": history_totals["materialized"],
+            "first_started_at": history_totals["first_started"],
+            "last_ended_at": history_totals["last_ended"],
+            "count_source": "retained_history",
+            "retained_history_count": count,
+            "trimmed_history_count": 0,
         }
     else:
         daily = {
@@ -901,10 +916,14 @@ def _closeout_section(run_dir: Path) -> dict[str, Any]:
             "elapsed_seconds": None,
             "avg_seconds": None,
             "max_seconds": None,
+            "min_seconds": None,
             "passes": None,
             "materialized_count": None,
             "first_started_at": None,
             "last_ended_at": None,
+            "count_source": None,
+            "retained_history_count": None,
+            "trimmed_history_count": None,
         }
     return {
         "available": available,
@@ -917,6 +936,8 @@ def _closeout_section(run_dir: Path) -> dict[str, Any]:
         "note": (
             "单次收口=最近一次 closeout 命令的完整墙钟（所有 pass、等待与最终物化）；"
             "当日累计=当日全部已落盘 closeout 命令耗时之和（closeout_timings.json 的持久累计，不是最近一次）。"
+            "daily.count_source 说明累计次数来自持久 totals（可含已被 24 条历史上限截断的更早命令，"
+            "trimmed_history_count）还是由保留历史重建（retained_history）；"
             "文件缺失或损坏=未知（None），不是 0；每个命令只写一次 sidecar，不逐行写库。"
         ),
     }

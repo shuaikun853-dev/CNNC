@@ -22,17 +22,19 @@ from typing import Any
 
 import pytest
 
-from app.services.daily_audit_store import DailyAuditStore
+from app.services.daily_audit_store import DailyAuditStore, ProcessLock
 from app.services.saas_audit_core import crawl_fingerprint
 from app.workflows.incremental_price_audit import (
     CrawlMember,
     CrawlPlan,
+    DiscoveredState,
     TickBudget,
     TickConfig,
     TickDependencies,
     _crawl_submit_flush_reason,
     _empty_counters,
     _submit,
+    run_incremental_tick,
 )
 
 DATE = "2026-08-11"
@@ -823,3 +825,186 @@ def test_source_row_missing_with_current_snapshot_uses_snapshot_row(tmp_path):
     # ensure_crawl_work filled the durable source snapshot on this pass.
     assert crawls[0]["source_row_json"]
     _assert_complete_partition(h, [row])
+
+
+# ---------------------------------------------------------------------------
+# Outer tick budget short-circuit must not look like a real zero delay
+# ---------------------------------------------------------------------------
+def _tick_deps(
+    state: State,
+    clock: Clock,
+    *,
+    discover_advance: float = 0.0,
+    discover_calls: list[float] | None = None,
+    submit_calls: list[int] | None = None,
+) -> TickDependencies:
+    """Minimal fake tick dependencies for outer-tick budget tests."""
+
+    def discover(timeout):
+        if discover_calls is not None:
+            discover_calls.append(timeout)
+        clock.advance(discover_advance)
+        rows = [_row("fresh-1", "mall-fresh", "src-fresh", shop="Fresh")]
+        return DiscoveredState(
+            observed_at=state.now,
+            headers=["vCommodityId"],
+            rows=rows,
+            source_fingerprints=[f"src-{row['vCommodityId']}" for row in rows],
+            customer_fingerprints=[f"cust-{row['vCommodityId']}" for row in rows],
+            complete=True,
+            evidence={"saas_count": len(rows), "customer_count": len(rows)},
+        )
+
+    def plan(items, timeout):
+        raise AssertionError("plan_crawl must not run on a budget-short pass")
+
+    def submit(job, crawls, timeout):
+        if submit_calls is not None:
+            submit_calls.append(int(job["id"]))
+        return {"remote_identity": f"remote-{int(job['id'])}", "state": "SUBMITTED"}
+
+    return TickDependencies(
+        discover=discover,
+        plan_crawl=plan,
+        submit_crawl=submit,
+        monotonic=clock,
+        wall_clock=lambda: state.now,
+    )
+
+
+def _seed_tick_pending(store, row, *, now, old_seconds: int = 300) -> None:
+    token = store.acquire_lease(DATE, "seed-pending", 60)
+    try:
+        store.ensure_crawl_work(
+            token,
+            row["__crawl_mall_key"],
+            row["skuId"],
+            row["extLink"],
+            row["__crawl_backend_version"],
+            _fingerprint(row),
+            source_id=row["vCommodityId"],
+            pending_since=(now - timedelta(seconds=old_seconds)).isoformat(timespec="seconds"),
+            source_row=row,
+        )
+    finally:
+        store.release_lease(token)
+
+
+def _inspect_crawls(store):
+    token = store.acquire_lease(DATE, "inspect-pending", 60)
+    try:
+        return store.list_crawl_work(token), store.list_remote_jobs(token)
+    finally:
+        store.release_lease(token)
+
+
+def test_tick_outer_submit_skip_records_budget_stop_and_keeps_pending(tmp_path):
+    """Reproduce the old silent path: budget is still OK after harvest, then
+    discovery consumes it so ``pre_model_budget.can_start_heavy()`` is false at
+    the submit line.  The outer tick used to skip ``_submit`` (and its budget
+    accounting) entirely; it must now record an explicit budget stop."""
+    db_path = tmp_path / "state.sqlite3"
+    store = DailyAuditStore(db_path)
+    store.ensure_run(DATE)
+    state = State()
+    clock = Clock()
+    pending_row = _row("pending-1", "mall-p", "src-p", shop="P")
+    _seed_tick_pending(store, pending_row, now=state.now, old_seconds=300)
+
+    discover_calls: list[float] = []
+    submit_calls: list[int] = []
+    deps = _tick_deps(
+        state,
+        clock,
+        discover_advance=250.0,
+        discover_calls=discover_calls,
+        submit_calls=submit_calls,
+    )
+    config = _config(runtime_budget_seconds=300, heavy_work_reserve_seconds=120)
+    summary = run_incremental_tick(
+        store,
+        ProcessLock(tmp_path / "tick.lock"),
+        config,
+        deps,
+        skip_opening_harvest=True,
+    )
+
+    assert "submit" in summary.phase_trace
+    assert summary.outcome == "BUDGET_EXHAUSTED"
+    counters = summary.counters
+    assert counters["crawl_submit_defer_reason_budget_insufficient"] == 1
+    assert counters["crawl_submit_deferred_budget_passes"] == 1
+    assert counters["crawl_submit_budget_stop_before_planning"] == 1
+    assert counters["crawl_submit_deferred_budget_members"] == 1
+    assert counters["crawl_submit_oldest_pending_age_seconds"] >= 300
+    # No policy hold occurred; the only delay is the explicit budget stop.
+    assert counters["crawl_submit_deferred_members"] == 0
+    assert counters.get("submit_pass_snapshot_id", 0) == 0
+    assert discover_calls == [180.0]
+    assert submit_calls == []
+
+    crawls, jobs = _inspect_crawls(store)
+    assert len(crawls) == 1
+    assert crawls[0]["state"] == "PENDING"
+    assert crawls[0]["remote_job_id"] is None
+    assert jobs == []
+
+
+def test_tick_zero_budget_records_budget_stop_when_submit_capable(tmp_path):
+    """The runtime_budget_seconds==0 early exit also bypasses _submit."""
+    store = DailyAuditStore(tmp_path / "zero.sqlite3")
+    store.ensure_run(DATE)
+    state = State()
+    clock = Clock()
+    pending_row = _row("pending-2", "mall-p", "src-p", shop="P")
+    _seed_tick_pending(store, pending_row, now=state.now, old_seconds=400)
+
+    discover_calls: list[float] = []
+    deps = _tick_deps(
+        state, clock, discover_calls=discover_calls, submit_calls=[]
+    )
+    config = _config(runtime_budget_seconds=0, heavy_work_reserve_seconds=120)
+    summary = run_incremental_tick(
+        store, ProcessLock(tmp_path / "zero.lock"), config, deps
+    )
+
+    assert summary.outcome == "BUDGET_EXHAUSTED"
+    counters = summary.counters
+    assert counters["crawl_submit_defer_reason_budget_insufficient"] == 1
+    assert counters["crawl_submit_deferred_budget_passes"] == 1
+    assert counters["crawl_submit_budget_stop_before_planning"] == 1
+    assert counters["crawl_submit_deferred_budget_members"] == 1
+    assert counters["crawl_submit_oldest_pending_age_seconds"] >= 400
+    assert discover_calls == []
+
+    crawls, jobs = _inspect_crawls(store)
+    assert len(crawls) == 1
+    assert crawls[0]["state"] == "PENDING" and crawls[0]["remote_job_id"] is None
+    assert jobs == []
+
+
+def test_tick_zero_budget_without_submit_capability_leaves_budget_counters_zero(tmp_path):
+    """No submit capability: the early exit must not invent a crawl delay."""
+    store = DailyAuditStore(tmp_path / "no-cap.sqlite3")
+    store.ensure_run(DATE)
+    state = State()
+    clock = Clock()
+    pending_row = _row("pending-3", "mall-p", "src-p", shop="P")
+    _seed_tick_pending(store, pending_row, now=state.now, old_seconds=400)
+
+    deps = _tick_deps(state, clock)
+    deps.submit_crawl = None
+    deps.plan_crawl = None
+    config = _config(runtime_budget_seconds=0, heavy_work_reserve_seconds=120)
+    summary = run_incremental_tick(
+        store, ProcessLock(tmp_path / "no-cap.lock"), config, deps
+    )
+
+    assert summary.outcome == "BUDGET_EXHAUSTED"
+    counters = summary.counters
+    assert counters["crawl_submit_defer_reason_budget_insufficient"] == 0
+    assert counters["crawl_submit_deferred_budget_passes"] == 0
+    assert counters["crawl_submit_budget_stop_before_planning"] == 0
+    assert counters["crawl_submit_deferred_budget_members"] == 0
+    crawls, _jobs = _inspect_crawls(store)
+    assert len(crawls) == 1 and crawls[0]["state"] == "PENDING"

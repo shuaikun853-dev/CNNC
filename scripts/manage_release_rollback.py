@@ -6,6 +6,8 @@ This tool was added for the 2026-12-18 final-fix release after the previous
 release's ROLLBACK.py was found to require the wrong current HEAD (it checked
 ``current == 2ada5e2`` while production had already moved on to ``066c40d``).
 
+Operator runbook: ``docs/runbooks/RELEASE_ROLLBACK.md``.
+
 Safety contract
 ---------------
 * Rollback is **code-only** (``git reset --hard <rollback_target_sha>``).  It
@@ -21,6 +23,9 @@ Safety contract
   code snapshots and a copy of the database, with a network / writable-SQLite
   guard installed for the old-code reads.
 * Backup output directories must be on E: (project rule: ZCode never writes C:).
+* Secrets are never copied or logged: ``data/model.env``, ``data/*.env``,
+  ``data/*.curl``, auth state/ledger and similar files are SHA-256 fingerprinted
+  only; credential-bearing process command lines are omitted (or fully redacted).
 
 Subcommands::
 
@@ -44,7 +49,6 @@ import sqlite3
 import subprocess
 import sys
 import tarfile
-import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -76,7 +80,7 @@ _LOCK_GLOBS = ("*.lock", "_locks/*.lock")
 
 # Writer entry points whose processes must not overlap a code rollback.
 _WRITER_SCRIPT_RE = re.compile(
-    r"(incremental_price_audit\.py"
+    r"(?<!test_)(?:incremental_price_audit\.py"
     r"|run_incremental_price_audit_scheduled"
     r"|run_customer_prewarm_(?:dispatch|scan|local)_scheduled"
     r"|customer_prewarm_(?:dispatch|scan|local)\.py"
@@ -90,7 +94,11 @@ _WRITER_SCRIPT_RE = re.compile(
     re.IGNORECASE,
 )
 _NON_WRITER_PROCESS_RE = re.compile(
-    r"(dashboard_service_guard\.py|manage_release_rollback\.py|pytest)", re.IGNORECASE
+    # Only precise read-only tool invocations and this audit tool itself.  Do
+    # NOT exclude generic "pytest": a pytest temp path such as "pytest-of-..."
+    # can legitimately belong to a writer-like process and must stay visible.
+    r"(?:dashboard_service_guard\.py\s+(?:serve|watchdog)\b|manage_release_rollback\.py\b)",
+    re.IGNORECASE,
 )
 
 # Scheduled tasks that are read-only (or proxy plumbing) and may keep running
@@ -112,6 +120,7 @@ _CONFIG_COPY_EXACT = (
 )
 _CONFIG_FINGERPRINT_ONLY_EXACT = (
     ".env",
+    "data/model.env",
     "data/auth_state.json",
     "data/cnnc_auth_state.json",
     "data/cnnc_auth_storage_state.json",
@@ -120,6 +129,8 @@ _CONFIG_FINGERPRINT_ONLY_EXACT = (
     "data/ZHAOSHANG_DB.env",
     "data/cnnc_auth_ledger.jsonl",
 )
+_CONFIG_FINGERPRINT_ONLY_GLOBS = ("data/*.curl", "data/*.env")
+_CONFIG_COPY_MAX_BYTES = 5 * 1024 * 1024
 
 # Artifact paths that must be present in a release backup.
 _REQUIRED_ARTIFACT_PATHS = (
@@ -145,12 +156,6 @@ _ALLOWED_EXTRA_ROOT_PATTERNS = (
     re.compile(r"^PRECHECK.*\.json$"),
     re.compile(r"^rehearsal-report\.json$"),
 )
-
-# A rehearsal "old code" run may only execute these read-only entry points.
-_ALLOWED_OLD_STATUS_SCRIPTS = (
-    "scripts/incremental_price_audit.py",
-)
-
 
 class RollbackRefusal(RuntimeError):
     """A precondition failed; the operation must not proceed."""
@@ -230,17 +235,143 @@ def _decode(payload: bytes) -> str:
     return payload.decode("utf-8", "replace")
 
 
+_SECRET_HEADER_KEYWORDS = (
+    "proxy-authorization",
+    "authorization",
+    "set-cookie",
+    "cookie",
+    "x-api-key",
+    "x-auth-token",
+    "x-access-token",
+    "api-key",
+)
+_SECRET_PARAM_KEYWORDS = (
+    "access[_-]?token",
+    "refresh[_-]?token",
+    "id[_-]?token",
+    "api[_-]?key",
+    "apikey",
+    "token",
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+    "signature",
+    "sig",
+    "sessionid",
+    "session",
+    "auth",
+    "authorization",
+    "cookie",
+)
+_SECRET_HEADER_KEY = r"\b(?:" + "|".join(_SECRET_HEADER_KEYWORDS) + r")\b\s*[:=]\s*"
+_SECRET_PARAM_KEY = r"(?:(?:[?&])|\b)(?:" + "|".join(_SECRET_PARAM_KEYWORDS) + r")\s*[=:]\s*"
+_SECRET_HEADER_QUOTED_RE = re.compile(r"(?i)(" + _SECRET_HEADER_KEY + r")([\"'])(.*?)\2")
+_SECRET_HEADER_LINE_RE = re.compile(r"(?i)(" + _SECRET_HEADER_KEY + r")[^\r\n]*")
+_SECRET_PARAM_QUOTED_RE = re.compile(r"(?i)(" + _SECRET_PARAM_KEY + r")([\"'])(.*?)\2")
+_SECRET_PARAM_VALUE_RE = re.compile(r"(?i)(" + _SECRET_PARAM_KEY + r")([^\s&;\"'<>]+)")
+_BEARER_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+(?!<redacted>)[A-Za-z0-9._~+/=-]{3,}")
+_URL_USERINFO_RE = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@")
+_COOKIE_OPTION_RE = re.compile(r"(?i)(--cookie\s+)([\"'])(.*?)\2")
+_COOKIE_OPTION_BARE_RE = re.compile(r"(?i)(--cookie\s+)([^\s\"']+)")
+_USER_OPTION_RE = re.compile(r"(?i)((?:^|\s)(?:-u|--user)\s+)([\"']?)([^\"'\s]+)\2")
+
+
 def _redact(text: str) -> str:
-    """Best-effort secret redaction for command lines / owner metadata."""
+    """Remove credential values, including the whole header/query value.
+
+    ``Authorization: Basic <b64>`` / ``Cookie: a=1; session=...`` must not leave
+    their remainder behind: a header keyword redacts to end-of-line.  Secret
+    query parameters, URL userinfo, Bearer/Basic tokens and ``--cookie`` /
+    ``-u user:pass`` values are redacted as backstops.
+    """
     value = str(text)
-    value = re.sub(
-        r"(?i)((?:token|cookie|password|passwd|secret|api[_-]?key|authorization)"
-        r"\s*[=:]\s*)([^\s\"']+)",
-        r"\1<redacted>",
-        value,
-    )
-    value = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", "Bearer <redacted>", value)
+
+    def _quoted_header(match: re.Match[str]) -> str:
+        return f"{match.group(1)}{match.group(2)}<redacted>{match.group(2)}"
+
+    value = _SECRET_HEADER_QUOTED_RE.sub(_quoted_header, value)
+    # Backstop: header keyword -> entire remainder of the line is removed.
+    value = _SECRET_HEADER_LINE_RE.sub(r"\1<redacted>", value)
+    value = _SECRET_PARAM_QUOTED_RE.sub(_quoted_header, value)
+    value = _SECRET_PARAM_VALUE_RE.sub(r"\1<redacted>", value)
+    value = _BEARER_RE.sub(r"\1 <redacted>", value)
+    value = _URL_USERINFO_RE.sub(r"\1<redacted>@", value)
+    value = _COOKIE_OPTION_RE.sub(_quoted_header, value)
+    value = _COOKIE_OPTION_BARE_RE.sub(r"\1<redacted>", value)
+    value = _USER_OPTION_RE.sub(r"\1<redacted>", value)
     return value
+
+
+def _has_credential_material(text: str) -> bool:
+    """True when a command line may carry a credential value."""
+    value = str(text or "")
+    if not value:
+        return False
+    if _SECRET_HEADER_LINE_RE.search(value):
+        return True
+    if _BEARER_RE.search(value):
+        return True
+    if _SECRET_PARAM_VALUE_RE.search(value):
+        return True
+    if _URL_USERINFO_RE.search(value):
+        return True
+    if re.search(r"(?i)(?:^|\s)(?:-u|--user|--cookie)\s+\S+", value):
+        return True
+    if re.search(r"(?i)-----(?:BEGIN|END) [A-Z ]*PRIVATE KEY-----", value):
+        return True
+    return False
+
+
+def _safe_process_command(command_line: str) -> dict[str, Any]:
+    """Persist either a fully redacted command line, or only a safe marker."""
+    raw = str(command_line or "")
+    result: dict[str, Any] = {
+        "command_line": "",
+        "credential_bearing": False,
+        "command_line_sha256": None,
+    }
+    if not raw:
+        return result
+    result["command_line_sha256"] = _sha256_bytes(raw.encode("utf-8", "replace"))
+    if _has_credential_material(raw):
+        result["credential_bearing"] = True
+        result["command_line"] = "<omitted: credential-bearing command line>"
+    else:
+        result["command_line"] = _redact(raw)[:1000]
+    return result
+
+
+def _row_command_line(row: Mapping[str, Any]) -> str:
+    internal = row.get("_raw_command_line")
+    if isinstance(internal, str):
+        return internal
+    return str(row.get("command_line") or "")
+
+
+def _public_process_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "pid": row.get("pid"),
+        "ppid": row.get("ppid"),
+        "name": row.get("name"),
+        "creation_date": row.get("creation_date"),
+        **_safe_process_command(_row_command_line(row)),
+    }
+
+
+def _is_secret_path(path_value: str) -> bool:
+    """Paths that may hold credentials must never be copied into a backup."""
+    path = Path(path_value)
+    name = path.name.lower()
+    if name == ".env.example":
+        return False
+    if name == ".env" or name.startswith(".env."):
+        return True
+    if path.suffix.lower() in {".env", ".curl", ".har", ".pem", ".key"}:
+        return True
+    if any(token in name for token in ("auth_state", "credential", "ledger", "token", "secret", "cookie")):
+        return True
+    return False
 
 
 def _require_e_drive(path: Path, label: str) -> None:
@@ -592,13 +723,17 @@ def _normalise_process_rows(rows: Any) -> list[dict[str, Any]]:
             ppid = int(ppid) if ppid is not None else None
         except (TypeError, ValueError):
             ppid = None
+        raw_command = str(row.get("CommandLine", row.get("command_line")) or "")
         result.append(
             {
                 "pid": pid,
                 "ppid": ppid,
                 "name": str(row.get("Name", row.get("name")) or ""),
                 "creation_date": str(row.get("CreationDate", row.get("creation_date")) or ""),
-                "command_line": _redact(str(row.get("CommandLine", row.get("command_line")) or "")),
+                # ``_raw_command_line`` is used for matching only and is never
+                # serialized; only the safe fields below are written out.
+                "_raw_command_line": raw_command,
+                **_safe_process_command(raw_command),
             }
         )
     return result
@@ -646,7 +781,7 @@ def writer_process_candidates(
         pid = row.get("pid")
         if isinstance(pid, int) and pid in excluded:
             continue
-        command_line = str(row.get("command_line") or "")
+        command_line = _row_command_line(row)
         if not command_line:
             continue
         if _NON_WRITER_PROCESS_RE.search(command_line):
@@ -660,7 +795,7 @@ def writer_process_candidates(
                 "pid": pid,
                 "ppid": row.get("ppid"),
                 "name": row.get("name"),
-                "command_line": command_line[:1000],
+                **_safe_process_command(command_line),
             }
         )
     return result
@@ -686,16 +821,16 @@ def build_process_snapshot(
 ) -> dict[str, Any]:
     relevant: list[dict[str, Any]] = []
     for row in rows:
-        command_line = str(row.get("command_line") or "")
+        command_line = _row_command_line(row)
         name = str(row.get("name") or "").lower()
         if _process_references_prod(command_line, prod_root, runtime_root):
-            relevant.append(dict(row))
+            relevant.append(_public_process_row(row))
         elif "cnnc" in command_line.lower() and name.startswith("python"):
-            relevant.append(dict(row))
+            relevant.append(_public_process_row(row))
         elif name.startswith("python") and re.search(
             r"incremental_price_audit|customer_prewarm|dashboard_service|staples_prewarm", command_line
         ):
-            relevant.append(dict(row))
+            relevant.append(_public_process_row(row))
     writers = writer_process_candidates(
         rows, prod_root=prod_root, runtime_root=runtime_root, exclude_pids=exclude_pids
     )
@@ -891,29 +1026,29 @@ def _config_candidates(prod_root: Path) -> tuple[list[str], list[str]]:
         if (prod_root / rel).is_file():
             copy_rels.add(rel)
 
-    model_env = prod_root / "data" / "model.env"
-    if model_env.is_file():
-        copy_rels.add("data/model.env")
-
     config_dir = prod_root / "config"
     if config_dir.is_dir():
         for path in sorted(config_dir.rglob("*")):
             if not path.is_file() or "__pycache__" in path.parts:
                 continue
-            if path.stat().st_size > 5 * 1024 * 1024:
+            if path.stat().st_size > _CONFIG_COPY_MAX_BYTES:
+                continue
+            if _is_secret_path(path.relative_to(prod_root).as_posix()):
                 continue
             copy_rels.add(path.relative_to(prod_root).as_posix())
 
     for rel in _CONFIG_FINGERPRINT_ONLY_EXACT:
         if (prod_root / rel).is_file():
             fingerprint_only.add(rel)
-    data_dir = prod_root / "data"
-    if data_dir.is_dir():
-        for path in data_dir.glob("*.curl"):
+    for pattern in _CONFIG_FINGERPRINT_ONLY_GLOBS:
+        for path in prod_root.glob(pattern):
             if path.is_file():
                 fingerprint_only.add(path.relative_to(prod_root).as_posix())
 
     fingerprint_only -= copy_rels
+    # Defense in depth: never copy anything that looks credential-bearing, even
+    # if a new config file name was added to the copy allow-list.
+    copy_rels = {rel for rel in copy_rels if not _is_secret_path(rel)}
     return sorted(copy_rels), sorted(fingerprint_only)
 
 
@@ -1112,10 +1247,24 @@ def create_backup(
     modified_entries = _modified_entries(entries)
     untracked_entries = _untracked_entries(entries)
     untracked = [entry["path"] for entry in untracked_entries]
-    diff_proc = _git(prod, "diff", "--binary", "HEAD")
-    if diff_proc.returncode != 0:
-        raise RollbackError(f"git diff failed: {_decode(diff_proc.stderr)[-500:]}")
-    diff_bytes = diff_proc.stdout
+    # Never persist the diff of a credential-bearing file.  Sensitive modified
+    # paths are fingerprinted (not copied) and excluded from git-diff.patch.
+    sensitive_modified = sorted(
+        entry["path"] for entry in modified_entries if _is_secret_path(entry["path"])
+    )
+    diff_paths = [entry["path"] for entry in modified_entries if not _is_secret_path(entry["path"])]
+    if modified_entries and not diff_paths:
+        diff_bytes = b""
+    elif diff_paths:
+        diff_proc = _git(prod, "diff", "--binary", "HEAD", "--", *diff_paths)
+        if diff_proc.returncode != 0:
+            raise RollbackError(f"git diff failed: {_decode(diff_proc.stderr)[-500:]}")
+        diff_bytes = diff_proc.stdout
+    else:
+        diff_proc = _git(prod, "diff", "--binary", "HEAD")
+        if diff_proc.returncode != 0:
+            raise RollbackError(f"git diff failed: {_decode(diff_proc.stderr)[-500:]}")
+        diff_bytes = diff_proc.stdout
     git_log_text = _decode(_git(prod, "log", "-5", "--oneline", "--decorate").stdout)
 
     backup.mkdir(parents=True, exist_ok=False)
@@ -1141,7 +1290,14 @@ def create_backup(
             record: dict[str, Any] = {"code": code, "exists_at_backup": bool(exists)}
             if entry.get("orig_path"):
                 record["orig_path"] = entry["orig_path"]
-            if exists:
+            if exists and _is_secret_path(rel):
+                # Credential-bearing content is NEVER copied into the backup;
+                # keep only a fingerprint so drift can still be detected.
+                record["sha256"] = sha256_file(source)
+                record["bytes"] = source.stat().st_size
+                record["backed_up"] = False
+                record["excluded_sensitive"] = True
+            elif exists:
                 target_file = modified_root / rel
                 target_file.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source, target_file)
@@ -1246,6 +1402,7 @@ def create_backup(
                 "untracked": untracked,
                 "diff_sha256": _sha256_bytes(diff_bytes),
                 "diff_bytes": len(diff_bytes),
+                "diff_excluded_sensitive": sensitive_modified,
             },
             "config": {
                 "fingerprints": config_fingerprints,

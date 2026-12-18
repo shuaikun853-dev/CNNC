@@ -3445,6 +3445,13 @@ def run_incremental_tick(
         # work, so a crash-window row is resolved on the very next tick.
         _reconcile_terminal_job_crawl_rows_or_record(store, token, counters)
         if config.runtime_budget_seconds == 0:
+            # A zero-budget pass never reaches _submit; record the crawl
+            # budget stop explicitly so the dashboard does not report a real 0
+            # for delayed pending work.  No submit capability remains untouched.
+            if deps.submit_crawl is not None:
+                _record_crawl_budget_stop(
+                    store, token, counters, deps.wall_clock, "before_planning"
+                )
             trace.append("checkpoint")
             backlog = _backlog(store, token)
             store.update_daily_metrics(token, counters)
@@ -3470,6 +3477,13 @@ def run_incremental_tick(
                 checked_job_ids=checked_remote_jobs,
             )
         if not budget.can_start_heavy():
+            # Opening harvest consumed the usable window before discovery/
+            # submit.  Ready/pending crawl work is budget-delayed; record it
+            # explicitly rather than leaving the budget counters at zero.
+            if deps.submit_crawl is not None:
+                _record_crawl_budget_stop(
+                    store, token, counters, deps.wall_clock, "before_planning"
+                )
             trace.append("checkpoint")
             backlog = _backlog(store, token)
             store.update_daily_metrics(token, counters)
@@ -3553,7 +3567,11 @@ def run_incremental_tick(
                 if available < MODEL_PHASE_RESERVE_SECONDS:
                     counters["model_reservation_short"] = 1
         trace.append("submit")
-        if pre_model_budget.can_start_heavy() and _submit(
+        # Always call _submit: it owns the explicit budget-stop accounting when
+        # pre_model_budget cannot start heavy (and is a no-op when no submit
+        # capability is wired).  The old outer ``can_start_heavy() and _submit``
+        # short-circuit made a budget-short skip look like a real zero delay.
+        if _submit(
             store, token, items, config, deps, pre_model_budget, counters
         ):
             counters["submit_pass_snapshot_id"] = snapshot_id or 0

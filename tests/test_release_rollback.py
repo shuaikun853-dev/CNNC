@@ -70,6 +70,18 @@ def _dir_hashes(root: Path) -> dict[str, str]:
     }
 
 
+def _assert_no_secret_anywhere(root: Path, secrets: tuple[str, ...]) -> None:
+    """No file under a backup/rehearsal directory may contain a seeded secret."""
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        payload = path.read_bytes()
+        for secret in secrets:
+            assert secret.encode("utf-8") not in payload, (
+                f"secret {secret!r} leaked into {path.relative_to(root)}"
+            )
+
+
 def _make_state_db(path: Path, *, business_date: str = BUSINESS_DATE) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(str(path))
@@ -292,18 +304,25 @@ def test_backup_writes_full_manifest_and_artifacts(seeded):
     assert (backup / "processes.json").is_file()
     assert manifest["processes"]["writer_candidates"] == []
 
-    # Config: copies fingerprint hash only; secret values never in manifest/logs.
+    # Config: only non-secret config is copied; credential-bearing files are
+    # fingerprint-only and NO secret value may exist anywhere under the backup.
+    secrets = ("super-secret-model-key", "super-secret-auth-token", "super-secret-cookie")
+    _assert_no_secret_anywhere(backup, secrets)
     manifest_text = path.read_text(encoding="utf-8")
-    assert "super-secret-model-key" not in manifest_text
-    assert "super-secret-auth-token" not in manifest_text
-    assert "super-secret-cookie" not in manifest_text
-    assert (backup / "config" / "data" / "model.env").is_file()
-    assert (backup / "config" / "config" / "same_product_match.json").is_file()
-    fingerprints = manifest["config"]["fingerprints"]
-    assert fingerprints["data/model.env"]["backed_up"] is True
-    assert fingerprints["data/model.env"]["sha256"] == _sha(repo / "data" / "model.env")
-    assert fingerprints["data/auth_state.json"]["backed_up"] is False
+    for secret in secrets:
+        assert secret not in manifest_text
+    assert not (backup / "config" / "data" / "model.env").exists()
     assert not (backup / "config" / "data" / "auth_state.json").exists()
+    assert not any(p.suffix in {".env", ".curl"} for p in backup.rglob("*") if p.is_file())
+    assert not any(p.name == "model.env" for p in backup.rglob("*"))
+    assert (backup / "config" / "config" / "same_product_match.json").is_file()
+    assert (backup / "config" / ".env.example").is_file()
+    fingerprints = manifest["config"]["fingerprints"]
+    assert fingerprints["data/model.env"]["backed_up"] is False
+    assert fingerprints["data/model.env"]["sha256"] == _sha(repo / "data" / "model.env")
+    assert "data/model.env" in manifest["config"]["fingerprint_only"]
+    assert "data/model.env" not in manifest["config"]["backed_up"]
+    assert fingerprints["data/auth_state.json"]["backed_up"] is False
     assert fingerprints["data/latest_saas.curl"]["backed_up"] is False
     assert result["verification"]["ok"] is True
 
@@ -653,6 +672,153 @@ def test_untracked_files_warn_and_strict_mode_refuses(seeded):
 
 
 # ---------------------------------------------------------------------------
+# 2b. secret handling / redaction / operator runbook
+# ---------------------------------------------------------------------------
+def test_redaction_removes_whole_authorization_and_cookie_values():
+    raw = (
+        'curl -H "Authorization: Basic dXNlcjpwYXNzLXNlY3JldA==" '
+        '-H "Cookie: a=1; session=COOKIESECRET123; csrf=CSRFSECRET456" '
+        '-H "Proxy-Authorization: Bearer BEARERSECRET789" '
+        '"https://user:URLPASS@example.invalid/api?token=QUERYSECRET1&api_key=APIKEYSECRET2&sig=SIGSECRET3" '
+        '--user "alice:USERSECRET4" --cookie "sid=COOKIESECRET5"'
+    )
+    redacted = mrr._redact(raw)
+    for secret in (
+        "dXNlcjpwYXNzLXNlY3JldA==",
+        "COOKIESECRET123",
+        "CSRFSECRET456",
+        "BEARERSECRET789",
+        "URLPASS",
+        "QUERYSECRET1",
+        "APIKEYSECRET2",
+        "SIGSECRET3",
+        "USERSECRET4",
+        "COOKIESECRET5",
+    ):
+        assert secret not in redacted, (secret, redacted)
+    assert mrr._has_credential_material(raw) is True
+
+    url_only = mrr._redact('curl "https://x.example/api?token=QTOK123&api_key=QKEY456&x=1"')
+    assert "QTOK123" not in url_only
+    assert "QKEY456" not in url_only
+    assert "x=1" in url_only
+    assert "USERSECRET4" not in mrr._redact('curl --user "alice:USERSECRET4" https://x')
+    assert "COOKIESECRET5" not in mrr._redact('curl --cookie "sid=COOKIESECRET5" https://x')
+    assert mrr._has_credential_material(
+        "python scripts/incremental_price_audit.py status --business-date 2026-12-17"
+    ) is False
+
+    assert mrr._is_secret_path("data/model.env")
+    assert mrr._is_secret_path("data/latest_saas.curl")
+    assert mrr._is_secret_path(".env")
+    assert mrr._is_secret_path("data/auth_state.json")
+    assert mrr._is_secret_path("data/cnnc_auth_ledger.jsonl")
+    assert not mrr._is_secret_path(".env.example")
+    assert not mrr._is_secret_path("config/same_product_match.json")
+    assert not mrr._is_secret_path("app/services/price_semantics.py")
+
+
+def test_backup_process_snapshot_omits_credential_bearing_command_lines(tmp_path):
+    repo, base, deployed = _seed_repo(tmp_path)
+    auth_b64 = "dXNlcjpwYXNzLXNlY3JldA=="
+    cookie_secret = "COOKIESECRET123"
+    csrf_secret = "CSRFSECRET456"
+    token_secret = "TOKENVALUE789"
+    rows = [
+        {
+            "pid": 111,
+            "ppid": 1,
+            "name": "python.exe",
+            "creation_date": "",
+            "command_line": (
+                f'python "{repo}\\scripts\\incremental_price_audit.py" tick '
+                f'-H "Authorization: Basic {auth_b64}" '
+                f'-H "Cookie: a=1; session={cookie_secret}; csrf={csrf_secret}"'
+            ),
+        },
+        {
+            "pid": 112,
+            "ppid": 1,
+            "name": "python.exe",
+            "creation_date": "",
+            "command_line": (
+                f'python "{repo}\\scripts\\customer_prewarm_scan.py" '
+                f'--runtime-root "{repo}\\runtime\\incremental_price_audit" --token={token_secret}'
+            ),
+        },
+        {
+            "pid": 113,
+            "ppid": 1,
+            "name": "python.exe",
+            "creation_date": "",
+            "command_line": f'python "{repo}\\scripts\\dashboard_service_guard.py" serve --repo-root "{repo}"',
+        },
+    ]
+    backup, result = _create_backup(
+        tmp_path, repo, base, deployed, process_collector=lambda: rows
+    )
+    secrets = (auth_b64, cookie_secret, csrf_secret, token_secret, "super-secret-model-key")
+    _assert_no_secret_anywhere(backup, secrets)
+    document = json.loads((backup / "processes.json").read_text(encoding="utf-8"))
+    assert len(document["writer_candidates"]) == 2
+    for candidate in document["writer_candidates"]:
+        assert candidate["credential_bearing"] is True
+        assert candidate["command_line"].startswith("<omitted")
+        assert candidate["command_line_sha256"]
+    safe = [row for row in document["processes"] if row["pid"] == 113]
+    assert safe and safe[0]["credential_bearing"] is False
+    assert "dashboard_service_guard.py" in safe[0]["command_line"]
+    manifest_text = (backup / mrr.MANIFEST_NAME).read_text(encoding="utf-8")
+    for secret in secrets:
+        assert secret not in manifest_text
+
+
+def test_modified_tracked_secret_file_is_never_copied_or_diffed(tmp_path):
+    repo, base, deployed = _seed_repo(tmp_path)
+    model = repo / "data" / "model.env"
+    upper_secret = "super-secret-model-key-UPDATED"
+    model.write_text(f"TITLE_MATCH_MODEL_API_KEY={upper_secret}\n", encoding="utf-8")
+    backup, result = _create_backup(tmp_path, repo, base, deployed)
+
+    _assert_no_secret_anywhere(backup, (upper_secret, "super-secret-model-key"))
+    manifest = result["manifest"]
+    record = manifest["git"]["modified_tracked"]["data/model.env"]
+    assert record["backed_up"] is False
+    assert record["excluded_sensitive"] is True
+    assert record["sha256"] == _sha(model)
+    assert manifest["git"]["diff_excluded_sensitive"] == ["data/model.env"]
+    assert (backup / "git-diff.patch").stat().st_size == 0
+    assert not (backup / "modified-working-files" / "data" / "model.env").exists()
+    assert manifest["config"]["fingerprints"]["data/model.env"]["sha256"] == _sha(model)
+    assert _precheck(backup, repo)["ok"] is True
+
+
+def test_release_rollback_runbook_covers_operator_workflow():
+    doc = REPO_ROOT / "docs" / "runbooks" / "RELEASE_ROLLBACK.md"
+    assert doc.is_file()
+    text = doc.read_text(encoding="utf-8")
+    for needle in (
+        "066c40d833ccb13a0ee23465f9f912710d6a5f17",
+        "deployed_sha",
+        "rollback_target_sha",
+        "--execute",
+        "code-only",
+        "永不恢复",
+        "不重放",
+        "--rollback-target",
+        "RELEASE_MANIFEST.json",
+        "rehearsal",
+        "重新生成",
+        "授权",
+        "model.env",
+        "credential_bearing",
+    ):
+        assert needle in text, needle
+    script_text = (REPO_ROOT / "scripts" / "manage_release_rollback.py").read_text(encoding="utf-8")
+    assert "docs/runbooks/RELEASE_ROLLBACK.md" in script_text
+
+
+# ---------------------------------------------------------------------------
 # 3. precheck: live writer lock / process / task awareness
 # ---------------------------------------------------------------------------
 _LOCK_HOLDER = r'''
@@ -756,6 +922,37 @@ def test_precheck_refuses_writer_process_and_passes_when_gone(seeded, monkeypatc
         time.sleep(0.3)
     report = _precheck(backup, repo, process_collector=None)
     assert report["ok"] is True, report["failures"]
+
+
+def test_writer_process_detection_works_under_pytest_named_temp_paths(tmp_path):
+    """A pytest-of-... temp path must not hide a writer-like process."""
+    prod = tmp_path / "pytest-of-auditor" / "pytest-7" / "prod"
+    runtime = prod / "runtime" / "incremental_price_audit"
+    rows = [
+        {
+            "pid": 201,
+            "ppid": 1,
+            "name": "python.exe",
+            "command_line": (
+                f'python -m pytest tests/test_incremental_price_audit.py '
+                f'--basetemp="{prod}"'
+            ),
+        },
+        {
+            "pid": 202,
+            "ppid": 1,
+            "name": "python.exe",
+            "command_line": f'python "{prod}\\scripts\\incremental_price_audit.py" tick',
+        },
+        {
+            "pid": 203,
+            "ppid": 1,
+            "name": "python.exe",
+            "command_line": f'python -c "import time; time.sleep(60)" "{prod}" incremental_price_audit.py',
+        },
+    ]
+    writers = mrr.writer_process_candidates(rows, prod_root=prod, runtime_root=runtime)
+    assert {item["pid"] for item in writers} == {202, 203}
 
 
 def test_precheck_refuses_running_writer_task(seeded):

@@ -28,7 +28,7 @@ import os
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 CLOSEOUT_TIMINGS_FILENAME = "closeout_timings.json"
 MATERIALIZATION_TIMINGS_FILENAME = "materialization_timings.json"
@@ -164,38 +164,146 @@ def _closeout_record(record: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def closeout_history_totals(history: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Totals that can be reconstructed from the *bounded* retained history.
+
+    The sidecar keeps only the most recent 24 runs.  When the stored cumulative
+    aggregate is missing/inconsistent these retained records are the only
+    trustworthy prior evidence, so both count and elapsed seconds are rebuilt
+    from exactly these records (never from a stale partial aggregate).  A
+    malformed record without a numeric elapsed value contributes 0.0, matching
+    the normalization applied to a newly recorded run.
+    """
+    records = [item for item in history if isinstance(item, Mapping)]
+    elapsed_values: list[float] = []
+    passes = 0
+    materialized = 0
+    starts: list[str] = []
+    ends: list[str] = []
+    for item in records:
+        value = _seconds(item.get("elapsed_seconds"))
+        elapsed_values.append(value if value is not None else 0.0)
+        passes += int(_int(item.get("passes")) or 0)
+        if item.get("materialized"):
+            materialized += 1
+        start = _text(item.get("started_at"))
+        if start:
+            starts.append(start)
+        end = _text(item.get("ended_at"))
+        if end:
+            ends.append(end)
+    return {
+        "count": len(records),
+        "total": round(sum(elapsed_values), 3),
+        "max": max(elapsed_values) if elapsed_values else None,
+        "min": min(elapsed_values) if elapsed_values else None,
+        "passes": passes,
+        "materialized": materialized,
+        "first_started": starts[0] if starts else None,
+        "last_ended": ends[-1] if ends else None,
+    }
+
+
+def closeout_stored_totals_are_trusted(
+    previous: Mapping[str, Any] | None,
+    *,
+    history: Sequence[Mapping[str, Any]],
+) -> bool:
+    """Whether stored cumulative totals may be extended in place.
+
+    Trust requires a positive integer ``count`` and a finite non-negative
+    ``elapsed_seconds_total``.  Because ``runs`` is capped at 24 while the
+    aggregate is cumulative for the whole day, a trusted count may legitimately
+    exceed ``len(history)``; that difference is reported as
+    ``trimmed_history_count``.  A stored count smaller than the retained
+    history is internally inconsistent and triggers a history rebuild.
+    """
+    prev = previous if isinstance(previous, Mapping) else {}
+    stored_count = _int(prev.get("count"))
+    stored_total = _number(prev.get("elapsed_seconds_total"))
+    if stored_count is None or stored_count <= 0:
+        return False
+    if stored_total is None or stored_total < 0:
+        return False
+    retained = sum(1 for item in history if isinstance(item, Mapping))
+    return stored_count >= retained
+
+
 def _closeout_aggregate(
     previous: Mapping[str, Any] | None,
     record: Mapping[str, Any],
     *,
     history: list[dict[str, Any]],
 ) -> dict[str, Any]:
+    """Extend the durable aggregate by one closeout command.
+
+    Two explicit sources of prior evidence:
+
+    * ``stored_totals`` — trusted stored cumulative totals (which may include
+      runs already trimmed out of the 24-record retained history);
+    * ``retained_history`` — the stored totals were missing/zero/corrupt, so
+      count/sum/min/max/avg are reconstructed from the retained runs plus the
+      current record (``current_record`` when no prior run is retained).
+
+    The count source and the split between retained and trimmed history are
+    persisted alongside the totals, so a cumulative count larger than the
+    retained list is explainable rather than silently lost.
+    """
     prev = previous if isinstance(previous, Mapping) else {}
-    try:
-        base_count = int(prev.get("count") or 0)
-    except (TypeError, ValueError):
-        base_count = 0
-    if base_count <= 0 and history:
-        # Rebuild from retained records when the aggregate block is missing in
-        # a hand-edited/older document.  (When history is trimmed the persisted
-        # aggregate carries the untrimmed totals.)
-        base_count = 0
+    history_prior = closeout_history_totals(history)
+    trusted = closeout_stored_totals_are_trusted(prev, history=history)
+    if trusted:
+        base_count = int(_int(prev.get("count")) or 0)
+        base_total = float(_number(prev.get("elapsed_seconds_total")) or 0.0)
+        stored_max = _number(prev.get("elapsed_seconds_max"))
+        base_max = stored_max if stored_max is not None else history_prior["max"]
+        stored_min = _number(prev.get("elapsed_seconds_min"))
+        base_min = stored_min if stored_min is not None else history_prior["min"]
+        stored_passes = _int(prev.get("passes_total"))
+        base_passes = stored_passes if stored_passes is not None else history_prior["passes"]
+        stored_materialized = _int(prev.get("materialized_count"))
+        base_materialized = (
+            stored_materialized
+            if stored_materialized is not None
+            else history_prior["materialized"]
+        )
+        first_started = (
+            _text(prev.get("first_started_at"))
+            or history_prior["first_started"]
+            or _text(record.get("started_at"))
+        )
+        last_ended = _text(prev.get("last_ended_at")) or history_prior["last_ended"]
+        count_source = "stored_totals"
+        trimmed_history_count = max(0, base_count - history_prior["count"])
+    else:
+        base_count = history_prior["count"]
+        base_total = float(history_prior["total"])
+        base_max = history_prior["max"]
+        base_min = history_prior["min"]
+        base_passes = int(history_prior["passes"])
+        base_materialized = int(history_prior["materialized"])
+        first_started = history_prior["first_started"] or _text(record.get("started_at"))
+        last_ended = history_prior["last_ended"]
+        count_source = "retained_history" if base_count else "current_record"
+        trimmed_history_count = 0
     elapsed = float(record["elapsed_seconds"])
     count = base_count + 1
-    total = float(_number(prev.get("elapsed_seconds_total")) or 0.0) + elapsed
-    previous_max = float(_number(prev.get("elapsed_seconds_max")) or 0.0)
-    first_started = _text(prev.get("first_started_at")) or _text(record.get("started_at"))
-    last_ended = _text(record.get("ended_at")) or _text(prev.get("last_ended_at"))
+    total = base_total + elapsed
+    new_max = max(base_max, elapsed) if base_max is not None else elapsed
+    new_min = min(base_min, elapsed) if base_min is not None else elapsed
     return {
         "count": count,
         "elapsed_seconds_total": round(total, 3),
         "elapsed_seconds_avg": round(total / count, 3) if count else None,
-        "elapsed_seconds_max": round(max(previous_max, elapsed), 3),
-        "passes_total": int(_int(prev.get("passes_total")) or 0) + int(record["passes"]),
-        "materialized_count": int(_int(prev.get("materialized_count")) or 0)
-        + (1 if record["materialized"] else 0),
+        "elapsed_seconds_max": round(new_max, 3),
+        "elapsed_seconds_min": round(new_min, 3),
+        "passes_total": base_passes + int(record["passes"]),
+        "materialized_count": base_materialized + (1 if record["materialized"] else 0),
         "first_started_at": first_started,
-        "last_ended_at": last_ended,
+        "last_ended_at": _text(record.get("ended_at")) or last_ended,
+        "count_source": count_source,
+        "retained_history_count": history_prior["count"],
+        "trimmed_history_count": trimmed_history_count,
     }
 
 

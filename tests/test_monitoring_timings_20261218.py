@@ -33,6 +33,7 @@ from app.services.incremental_audit_runtime import runtime_paths
 from app.services.performance_monitor import (
     _auth_section,
     _bottleneck_text,
+    _closeout_section,
     _excel_output_section,
     _manual_blockers_section,
     _model_section,
@@ -317,6 +318,176 @@ def test_closeout_accumulate_uses_max_for_peak_gauges_and_sum_for_counters():
     assert counters["crawl_submit_wait_rows"] == 6  # event members still sum
     assert counters["model_batches"] == 5
     assert counters["crawl_running"] == 4  # last gauge
+
+
+def _prior_closeout_run(
+    elapsed: float,
+    *,
+    started_at: str = "2026-12-17T09:00:00+00:00",
+    ended_at: str = "2026-12-17T09:00:10+00:00",
+    passes: int = 1,
+    materialized: bool = False,
+) -> dict:
+    return {
+        "command": "closeout",
+        "started_at": started_at,
+        "ended_at": ended_at,
+        "elapsed_seconds": elapsed,
+        "outcome": "COMPLETED" if materialized else "CLOSEOUT_DEADLINE",
+        "passes": passes,
+        "materialized": materialized,
+        "blocked_type": None,
+        "wall_budget_seconds": 600.0,
+        "materialization_total_ms": None,
+        "recorded_at": ended_at,
+    }
+
+
+@pytest.mark.parametrize(
+    "aggregate_block",
+    [None, {"count": 0, "elapsed_seconds_total": 0.0, "elapsed_seconds_max": 0.0}],
+)
+def test_closeout_aggregate_rebuilds_from_retained_history_when_totals_missing_or_zero(
+    tmp_path, aggregate_block
+):
+    """One prior retained run + the current run must be count=2 / total=20.0.
+
+    This is the regression for the old rebuild path that set base_count=0 and
+    ignored the retained history, yielding count=1 / total=10.0.
+    """
+    prior = _prior_closeout_run(10.0)
+    document = {"schema_version": 1, "kind": "closeout_timings", "runs": [prior], "latest": prior}
+    if aggregate_block is not None:
+        document["aggregate"] = aggregate_block
+    closeout_timings_path(tmp_path).write_text(json.dumps(document), encoding="utf-8")
+
+    current = _prior_closeout_run(
+        10.0,
+        started_at="2026-12-17T09:10:00+00:00",
+        ended_at="2026-12-17T09:10:10+00:00",
+        passes=2,
+        materialized=True,
+    )
+    record_closeout_timing(tmp_path, current, business_date=DATE)
+
+    saved = load_timings(closeout_timings_path(tmp_path))
+    aggregate = saved["aggregate"]
+    assert aggregate["count"] == 2
+    assert aggregate["elapsed_seconds_total"] == 20.0
+    assert aggregate["elapsed_seconds_avg"] == 10.0
+    assert aggregate["elapsed_seconds_max"] == 10.0
+    assert aggregate["elapsed_seconds_min"] == 10.0
+    assert aggregate["passes_total"] == 3
+    assert aggregate["materialized_count"] == 1
+    assert aggregate["first_started_at"] == prior["started_at"]
+    assert aggregate["last_ended_at"] == current["ended_at"]
+    assert aggregate["count_source"] == "retained_history"
+    assert aggregate["retained_history_count"] == 1
+    assert aggregate["trimmed_history_count"] == 0
+    assert len(saved["runs"]) == 2
+
+
+def test_closeout_aggregate_empty_history_starts_at_current_record(tmp_path):
+    current = _prior_closeout_run(
+        4.25,
+        started_at="2026-12-17T09:00:00+00:00",
+        ended_at="2026-12-17T09:00:04+00:00",
+        passes=2,
+        materialized=True,
+    )
+    path = record_closeout_timing(tmp_path, current, business_date=DATE)
+    aggregate = load_timings(path)["aggregate"]
+    assert aggregate["count"] == 1
+    assert aggregate["elapsed_seconds_total"] == 4.25
+    assert aggregate["elapsed_seconds_avg"] == 4.25
+    assert aggregate["elapsed_seconds_max"] == 4.25
+    assert aggregate["elapsed_seconds_min"] == 4.25
+    assert aggregate["passes_total"] == 2
+    assert aggregate["materialized_count"] == 1
+    assert aggregate["count_source"] == "current_record"
+    assert aggregate["retained_history_count"] == 0
+    assert aggregate["trimmed_history_count"] == 0
+
+
+def test_closeout_cumulative_totals_beyond_retained_history_remain_authoritative(tmp_path):
+    """A count=100 aggregate is not replaced by the two retained runs."""
+    retained = [
+        _prior_closeout_run(5.0, passes=1, materialized=True),
+        _prior_closeout_run(7.0, passes=1),
+    ]
+    stored = {
+        "count": 100,
+        "elapsed_seconds_total": 1000.0,
+        "elapsed_seconds_avg": 10.0,
+        "elapsed_seconds_max": 50.0,
+        "elapsed_seconds_min": 1.0,
+        "passes_total": 200,
+        "materialized_count": 3,
+        "first_started_at": "2026-12-01T00:00:00+00:00",
+        "last_ended_at": "2026-12-17T08:00:00+00:00",
+    }
+    document = {
+        "schema_version": 1,
+        "kind": "closeout_timings",
+        "aggregate": stored,
+        "latest": retained[-1],
+        "runs": retained,
+    }
+    closeout_timings_path(tmp_path).write_text(json.dumps(document), encoding="utf-8")
+    current = _prior_closeout_run(
+        3.0,
+        started_at="2026-12-17T09:10:00+00:00",
+        ended_at="2026-12-17T09:10:03+00:00",
+        passes=1,
+    )
+    record_closeout_timing(tmp_path, current, business_date=DATE)
+
+    aggregate = load_timings(closeout_timings_path(tmp_path))["aggregate"]
+    assert aggregate["count"] == 101  # stored 100 + current 1, not len(runs)+1
+    assert aggregate["elapsed_seconds_total"] == 1003.0
+    assert aggregate["elapsed_seconds_avg"] == round(1003.0 / 101, 3)
+    assert aggregate["elapsed_seconds_max"] == 50.0
+    assert aggregate["elapsed_seconds_min"] == 1.0
+    assert aggregate["passes_total"] == 201
+    assert aggregate["materialized_count"] == 3
+    assert aggregate["count_source"] == "stored_totals"
+    assert aggregate["retained_history_count"] == 2
+    assert aggregate["trimmed_history_count"] == 98  # 100 stored - 2 retained
+    assert aggregate["first_started_at"] == "2026-12-01T00:00:00+00:00"
+    assert aggregate["last_ended_at"] == current["ended_at"]
+
+    daily = _closeout_section(tmp_path)["daily"]
+    assert daily["available"] is True
+    assert daily["count"] == 101
+    assert daily["elapsed_seconds"] == 1003.0
+    assert daily["min_seconds"] == 1.0
+    assert daily["count_source"] == "stored_totals"
+    assert daily["retained_history_count"] == 3  # 2 old + current in runs
+    assert daily["trimmed_history_count"] == 98
+
+
+def test_closeout_section_rebuilds_daily_from_history_when_aggregate_is_lost(tmp_path):
+    """Read fallback must not lose retained commands when totals are absent."""
+    retained = [
+        _prior_closeout_run(5.0, passes=1, materialized=True),
+        _prior_closeout_run(10.0, passes=2),
+    ]
+    closeout_timings_path(tmp_path).write_text(
+        json.dumps({"schema_version": 1, "kind": "closeout_timings", "runs": retained, "latest": retained[-1]}),
+        encoding="utf-8",
+    )
+    daily = _closeout_section(tmp_path)["daily"]
+    assert daily["available"] is True
+    assert daily["count"] == 2
+    assert daily["elapsed_seconds"] == 15.0
+    assert daily["avg_seconds"] == 7.5
+    assert daily["max_seconds"] == 10.0
+    assert daily["min_seconds"] == 5.0
+    assert daily["passes"] == 3
+    assert daily["materialized_count"] == 1
+    assert daily["count_source"] == "retained_history"
+    assert daily["retained_history_count"] == 2
+    assert daily["trimmed_history_count"] == 0
 
 
 # ---------------------------------------------------------------------------
