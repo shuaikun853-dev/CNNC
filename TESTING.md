@@ -222,13 +222,13 @@ ID 文件只接受 1 至 500 个不重复纯数字文档 ID；预览不得刷新
 ## 10. 生产就绪只读检查
 `python scripts\production_readiness_check.py --json`（退出码 0=READY、1=NOT READY、2=意外错误）；只读不注册任务/不连库/不刷新认证/不发网络请求，详见 `docs/runbooks/PRODUCTION_READINESS.md`。
 
-## 11. 2026-12-17 并发 / 持久化 / 聚合 / 监控专项
+## 11. 2026-12-17/18 并发 / 持久化 / 聚合 / 监控 / 恢复专项
 统一环境：`$env:PYTHONDONTWRITEBYTECODE='1'; $env:PYTHONUTF8='1'; $env:TEMP=$env:TMP='E:\_zcode_tmp\...'`（全部临时物写 E 盘）。
 
 ```powershell
 python -B -m pytest tests/test_issue55_quota_io_reliability.py tests/test_issue55_quota_authority.py -q -p no:cacheprovider
 python -B -m pytest tests/test_issue55_model_lease_transaction.py tests/test_daily_audit_store.py -q -p no:cacheprovider
-python -B -m pytest tests/test_crawl_submit_aggregation.py tests/test_crawl_model_decoupling.py tests/capacity -q -p no:cacheprovider
+python -B -m pytest tests/test_crawl_submit_aggregation.py tests/test_crawl_same_tick_submit_20261218.py tests/test_crawl_model_decoupling.py tests/capacity -q -p no:cacheprovider
 python -B -m pytest tests/test_performance_monitor.py tests/test_dashboard_projection.py -q -p no:cacheprovider
 node tests\js\run_dashboard_js_tests.js
 python -B -m tools.capacity_lab.incremental_day --rows 10000 --mode both --keep-temp --out <E盘证据目录>
@@ -236,6 +236,6 @@ python -B -m tools.capacity_lab.incremental_day --rows 10000 --mode both --keep-
 
 - QUOTA-RACE-01：真实 Windows 多进程读写/首次初始化/更新与准入竞争/强杀/损坏 JSON/持续权限拒绝用例在 `test_issue55_quota_io_reliability.py`；故障注入只验证有界重试、退避、异常分类与 cleanup 不遮盖原始错误。
 - SQLite：MODEL 每批的 lease renew 合入 claim 同一事务（`claim_stage_work_batch(renew_lease_ttl=...)`）；`renew_lease` 独立调用与 fencing 语义保留。性能对照用 E 盘隔离库，不使用生产库压测。
-- 招商局聚合：`TickConfig.crawl_submit_aggregation_enabled` 仅由生产 runtime / `incremental_day` 启用（`target=100` / `max_wait=3600s` / cutoff lead `3600s`）；`pytest tests/test_crawl_submit_aggregation.py` 验证目标/超时/收口/跨商城隔离/幂等。
-- 监控：`app/services/performance_monitor.py` 只读派生 `model_call_audit.jsonl`、SQLite、auth ledger 与 `sqlite_metrics.json` sidecar；`tests/test_performance_monitor.py` 与 Dashboard JS 均断言未知值显示“暂无数据”而非 0。
+- 招商局聚合：生产默认 `crawl_submit_same_tick_only=True`：每个 submit pass 把当前就绪成员按既有 planner 同 tick 分组≤100 并立即提交，不跨 tick 凑批；`test_crawl_submit_aggregation.py` 固定旧跨 tick 开关做可选能力回归，`test_crawl_same_tick_submit_20261218.py` 覆盖同 tick/历史 pending/孤儿恢复/预算不足原因/100–10000 规模，`test_final_blocker_recovery_20261218.py` 与 `test_monitoring_timings_20261218.py` 覆盖冻结范围阻塞、陈旧远端关闭、计时与未知值。
+- 监控：`performance_monitor.py` 只读派生 `model_call_audit.jsonl`、SQLite、auth ledger、`closeout_timings.json` 与 `materialization_timings.json`；未知显示“暂无数据”，真实 0 保留 0。`test_release_rollback.py` 覆盖严格 HEAD 校验、备份防篡改、拒绝覆盖 DB 与隔离回滚演练。
 - 10K 结果只能是**隔离假边界模拟**，不得写成真实生产容量验收；真实生产仅用自然流量/只读日志核对。

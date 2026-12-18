@@ -1,4 +1,4 @@
-# 第一步：增量调度
+﻿# 第一步：增量调度
 
 > 这是 legacy 全量价格审计之外的有限 tick / finalize 运行手册。仓库提供受控的 Windows
 > Task Scheduler 脚本，但必须显式传 `-Apply` 才会改系统；legacy 对照和 rollback 仍按
@@ -703,20 +703,10 @@ powershell -NoProfile -File scripts\unregister_incremental_price_audit_tasks.ps1
 随后按 `STEP_1_PRICE_AUDIT.md` 运行 legacy 全量流程。未完成的增量远端任务仍保留 durable identity；
 恢复增量前先 `status` / `doctor` 并完成精确对账，不能因回滚而盲目创建新任务。
 
-## 2026-12-17 增量爬虫任务聚合（生产 runtime 默认开启）
+## 2026-12-18 增量爬虫同 tick 提交（生产默认；替代 2026-12-17 跨 tick 聚合）
 
-- 生产 `run_runtime_command` 构造的 `TickConfig` 启用 `crawl_submit_aggregation_enabled=True`；
-  默认目标 `crawl_submit_target_members=100`（仍由 `CnncBatchZhaoshangAdapter.prepare_jobs` 按
-  `(mall_key, mall_source_id, mall_name)` 分组并切片，绝不跨商城合并）、`crawl_submit_max_wait_seconds=3600`、
-  `crawl_submit_cutoff_lead_seconds=3600`。
-- 每个 tick 照常 `ensure_crawl_work`（并保存 `pending_since` 锚点，`claim` 时同一事务续租），但只有满足以下
-  之一才提交：单商城 pending 达目标、最老 pending 达最大等待、进入 cutoff 前 1 小时、pending 无锚点/时钟
-  异常（直接放行）、或**全 run 未绑定 pending 总数 ≤ `crawl_submit_low_flow_threshold_members=200`**
-  （低流量及时提交，不等待凑满目标）；否则计数 `crawl_submit_deferred_*` 并等待下一 tick。放行时会用**当前全部 pending 成员**
-  重新调用现有 planner，再对每个计划调用既有 finalize → 同一商城切片、≤100、身份与 payload 规则不变。
-- 关闭/自定义：直接构造 `TickConfig` 的离线调用保持历史 eager 默认（`enabled=False`）；生产如需回退本轮
-  聚合行为，可回滚本次提交并重启调度，不需要清库。`crawl_work.pending_since` 是加性可空列（旧库启动时
-  ALTER TABLE ADD COLUMN，NULL 视为已到期立即提交）；`crawl_work.source_row_json` 保存首次创建时的源行快照，
-  每 tick 的聚合放行前会扫描**全部**未绑定 `PENDING/RETRYABLE_FAILED` crawl（不只当前快照计划），这样延迟期间
-  商品行消失/改链也不会留下永不提交的孤儿；缺少源快照的旧孤儿行 fail-closed 报错，不会静默丢。这一策略只减少任务碎片，不改变 `SUBMIT_UNKNOWN`、
-  Priority、claim/recovery、DETAIL 频率/锁或招商局只读 ≤3 路并发。
+- 生产 `run_runtime_command` 仍以 `crawl_submit_aggregation_enabled=True` 组合聚合能力；`TickConfig.crawl_submit_same_tick_only=True`（默认）表示**同 tick 提交**：每个 submit pass 立即把**当前全部就绪**（当前快照 + 全 run 未绑定 `PENDING/RETRYABLE_FAILED`）的 crawl 成员交给既有 planner 按 `(mall_key, mall_source_id, mall_name)` 分组、按 ≤100 切片并在**同一 tick 内**提交，不再为了凑满 100、低流量空闲或等待 max_wait 而跨 tick 保留。1000 行低流量与 10000 行高流量走同一规则，不再依赖 `low_flow_threshold=200` 区分。
+- 历史遗留 pending（旧版本 `pending_since` 已过、旧 `max_wait` 尚未到、`pending_since` 为 NULL 或来自旧聚合/budget 中断）在部署后的第一个 submit pass 立即放行，flush reason 记为 `historical_pending` / `age_unknown`；正常同 tick 放行记为 `same_tick`。旧跨 tick 策略仍可由调用方显式 `crawl_submit_same_tick_only=False` 启用（此时 `target/max_wait/cutoff_lead/low_flow` 才生效），仅用于容量实验/对照，不是生产默认。
+- **唯一允许的延迟是 tick 预算不足**：`_submit` 在入口/物化/放行任何阶段发现 `budget.can_start_heavy()` 为假时，把未提交成员留为 durable pending 并显式累计 `crawl_submit_deferred_budget_members` / `_passes` / `_intents`、`crawl_submit_defer_reason_budget_insufficient` 与 `crawl_submit_budget_stop_{before_planning,during_materialize,before_dispatch,during_dispatch}`；下一个预算充足的 tick 立即以 `historical_pending` 放行，不重复建单、不丢行。不存在预算充足时的“策略等待”；`crawl_submit_deferred_members`（旧策略等待计数）在该模式下为 0。
+- 可观测（latest tick 值，随 `update_daily_metrics` 写入 `daily_runs.metrics_json`）：`crawl_submit_flush_reason_<reason>`、`crawl_submit_historical_members`、`crawl_submit_wait_{rows,sum_ms,max_ms}`（`pending_since`→放行判定，覆盖规划/预算延迟）、`crawl_submit_active_aggregation_wait_{rows,sum_ms,max_ms}`（仅旧跨 tick 策略非 0；同 tick 为真实 0）、`crawl_submit_oldest_pending_age_seconds`、`crawl_submit_orphan_pending` / `crawl_submit_orphan_source_row_{missing,synthesized}`。逐行分布可用 `crawl_work.pending_since` → `remote_jobs.created_at` 派生（真实墙钟）。
+- 恢复/边界不变：每个 tick 照常 `ensure_crawl_work`（保存 `pending_since`、`source_row_json`；claim 同事务续租），放行前扫描**全部**未绑定 pending，而不只是当前快照计划；行消失或改链后的旧 pending 用 durable `source_row_json`/当前快照匹配/durable 列（旧 `legacy-v1`/`batch-url-v1`）恢复并立即放行，缺源快照的旧孤儿不再直接抛错阻断 tick，而是计数 `crawl_submit_orphan_source_row_*` 后重建；真正无法恢复的身份仍 fail-closed。同商城仍由既有 planner/adapter 切片 ≤100，绝不跨商城合并；`SUBMIT_UNKNOWN`、Priority、claim/recovery、DETAIL 频率/锁、模型 256、远端只读 ≤3 路等保护均不变。回归：`tests/test_crawl_same_tick_submit_20261218.py` 与 `tests/test_crawl_submit_aggregation.py`（后者固定 `crawl_submit_same_tick_only=False` 覆盖可选跨 tick 能力）。

@@ -24,8 +24,12 @@ from app.services.incremental_audit_runtime import DEFAULT_RUNTIME_ROOT, runtime
 from app.services.legacy_zhaoshang_adapter import EXTERNAL_TOOL_PATH
 from app.services.page_price_semantics import (
     FORCE_CLOSEOUT_MISSING_PRICE_LIMIT,
+    REMOTE_JOB_OUTCOME_ACCEPTED,
     build_final_page_price_projection,
+    classify_finalize_crawl,
+    classify_finalize_remote_jobs,
     crawl_identity,
+    finalize_remote_job_outcome,
     remote_job_is_closed_by_local_fallback,
     valid_page_price_result,
 )
@@ -221,6 +225,17 @@ def _empty_status(
             "appended_failed_customer_link_rows": 0,
             "force_closeout_limit": FORCE_CLOSEOUT_MISSING_PRICE_LIMIT,
             "blocker_summary": _empty_blocker_summary(),
+            "scope": {
+                "basis": "run_level_fallback",
+                "snapshot_id": None,
+                "deduplicated": False,
+                "run_level_basis": "run_level",
+            },
+            "run_level_pending": 0,
+            "run_level_blocker_summary": _empty_blocker_summary(),
+            "readiness": None,
+            "overlap": {"remote_blocking_jobs_overlapping_row_blockers": 0},
+            "direct_reasons": [],
         },
         "lease": {"active": False, "stale": False, "expires_at": None},
         "remote_health": evaluate_remote_stall([]),
@@ -486,6 +501,600 @@ def _customer_price_summary(
     }, model_skipped
 
 
+_SCOPED_READINESS_KEYS = (
+    "detail_pending",
+    "detail_terminal",
+    "model_pending",
+    "model_terminal",
+    "crawl_pending",
+    "crawl_terminal",
+    "crawl_unplanned",
+    "crawl_invalid_price",
+    "crawl_no_result",
+    "crawl_awaiting_remote",
+    "crawl_submit_unknown",
+    "crawl_pending_waiting_submit",
+    "crawl_pending_awaiting_priority",
+    "crawl_pending_blocked",
+    "crawl_planning_pending",
+    "remote_pending",
+    "remote_manual",
+    "remote_invalid",
+    "remote_awaiting_remote",
+    "remote_intent",
+    "remote_submit_unknown",
+    "remote_priority_pending",
+    "remote_incomplete_jobs",
+    "remote_unresolved_tasks",
+    "customer_price_missing",
+    "customer_price_failed",
+    "customer_price_invalid",
+    "customer_price_absent_proven",
+    "customer_price_success_blockers",
+    "page_price_required_rows",
+    "missing_page_price_rows",
+)
+
+# Technical attribution keys of the scoped blocker_summary: their sum is
+# ``final.pending`` exactly.  customer_price_* cross-cut keys below are
+# observability only and deliberately overlap the detail buckets.
+_SCOPED_BLOCKER_SUMMARY_KEYS = (
+    "detail_pending",
+    "detail_terminal",
+    "model_pending",
+    "model_terminal",
+    "crawl_pending",
+    "crawl_unplanned",
+    "crawl_planning_pending",
+    "crawl_unknown",
+    "crawl_manual",
+    "crawl_invalid_price",
+    "remote_intent",
+    "remote_pending",
+    "remote_unknown",
+    "remote_manual",
+    "remote_invalid",
+    "customer_price_success_blockers",
+)
+
+_SCOPED_FINALIZE_READINESS_BLOCKERS = (
+    "detail_pending",
+    "detail_terminal",
+    "model_pending",
+    "model_terminal",
+    "crawl_pending",
+    "crawl_terminal",
+    "crawl_unplanned",
+    "crawl_invalid_price",
+    "remote_pending",
+    "remote_manual",
+    "remote_invalid",
+    "customer_price_missing",
+    "customer_price_failed",
+    "customer_price_invalid",
+)
+
+
+def _decode_stage_result(raw: object) -> dict[str, Any] | None:
+    try:
+        decoded = json.loads(str(raw or ""))
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
+    return decoded if isinstance(decoded, dict) else None
+
+
+def _frozen_final_scope(
+    *,
+    frozen_rows: Iterable[sqlite3.Row],
+    stage_rows: Mapping[tuple[int, str], Mapping[str, Any]],
+    crawl_rows: Iterable[Mapping[str, Any]],
+    remote_jobs: Mapping[int, Mapping[str, Any]],
+    replacement_new_job_ids: Mapping[int, int],
+    planner_had_chance: bool,
+    binary_policy: bool,
+    detail_summary: Mapping[str, int],
+    model_summary: Mapping[str, int],
+) -> dict[str, Any]:
+    """Finalize-scope blockers for exactly the target/frozen snapshot.
+
+    Only required business rows of the target snapshot contribute crawl and
+    remote blockers; customer-prewarm-only jobs/crawls and any other run-level
+    residue are out of scope.  Each blocked row is attributed to one primary
+    bucket and each in-scope remote job is counted once: a job already attached
+    to a blocked row (e.g. guangbo crawl 44 + remote job 4) overlaps that row
+    blocker and is reported through ``overlap`` instead of being counted twice.
+    Crawl/remote decisions and remote job acceptance come from the same shared
+    helpers finalize uses (app.services.page_price_semantics).
+    """
+    crawl_items = [dict(row) for row in crawl_rows]
+    crawls_by_key: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    crawls_by_job: dict[int, list[dict[str, Any]]] = {}
+    for crawl in crawl_items:
+        key = (
+            str(crawl.get("source_id") or "").strip(),
+            str(crawl.get("sku_id") or "").strip(),
+            str(crawl.get("exact_url") or "").strip(),
+        )
+        crawls_by_key.setdefault(key, []).append(crawl)
+        if crawl.get("remote_job_id") is not None:
+            crawls_by_job.setdefault(int(crawl["remote_job_id"]), []).append(crawl)
+    local_closed_job_ids = {
+        job_id
+        for job_id, job_crawls in crawls_by_job.items()
+        if remote_job_is_closed_by_local_fallback(
+            job_crawls,
+            remote_state=str((remote_jobs.get(job_id) or {}).get("state") or ""),
+        )
+    }
+
+    readiness = {key: 0 for key in _SCOPED_READINESS_KEYS}
+    attributed = {key: 0 for key in _SCOPED_BLOCKER_SUMMARY_KEYS}
+    relevant_job_ids: set[int] = set()
+    jobs_attached_to_blocked_rows: set[int] = set()
+    blocked_rows = 0
+    crawl_terminal_by_mall: dict[str, int] = {}
+    crawl_terminal_by_state: dict[str, int] = {}
+
+    for frozen_row in frozen_rows:
+        try:
+            row = json.loads(str(frozen_row["row_json"] or "{}"))
+        except (TypeError, ValueError, json.JSONDecodeError):
+            continue
+        if not isinstance(row, dict):
+            continue
+        item_id = int(frozen_row["audit_item_id"])
+        required = bool(
+            row.get("__crawl_required", bool(str(row.get("extLink") or "").strip()))
+        )
+
+        detail = stage_rows.get((item_id, "DETAIL"))
+        detail_state = str(detail.get("state") or "") if detail else None
+        detail_bucket: str | None = None
+        customer_blocker = False
+        if detail is None or detail_state in {"PENDING", "CLAIMED", "RETRYABLE_FAILED"}:
+            detail_bucket = "detail_pending"
+            price_state = customer_price_business_state(detail_state, None, "")
+        elif detail_state == "TERMINAL_FAILED":
+            detail_bucket = "detail_terminal"
+            price_state = customer_price_business_state(
+                detail_state, None, str(detail.get("error_text") or "")
+            )
+        elif detail_state == "SUCCESS":
+            price_state = customer_price_business_state(
+                detail_state,
+                _decode_stage_result(detail.get("result_json")),
+                str(detail.get("error_text") or ""),
+            )
+            customer_blocker = price_state.key in {
+                "MISSING", "MISSING_PROVEN", "FAILED", "INVALID"
+            }
+        else:
+            detail_bucket = "detail_pending"
+            price_state = customer_price_business_state(detail_state, None, "")
+
+        model = stage_rows.get((item_id, "MODEL"))
+        model_state = str(model.get("state") or "") if model else None
+        model_bucket: str | None = None
+        if (
+            model is None
+            and binary_policy
+            and price_state.key == CUSTOMER_ABSENT_SKIPPED
+        ):
+            pass  # binary policy skips MODEL for a proven customer-absent row
+        elif model is None or model_state in {"PENDING", "CLAIMED", "RETRYABLE_FAILED"}:
+            model_bucket = "model_pending"
+        elif model_state == "TERMINAL_FAILED":
+            model_bucket = "model_terminal"
+        elif model_state == "SUCCESS":
+            pass
+        else:
+            model_bucket = "model_pending"
+
+        if required and price_state.key == CUSTOMER_ABSENT_SKIPPED:
+            required = False
+        candidates = crawls_by_key.get(crawl_identity(row), [])
+        decision = classify_finalize_crawl(
+            candidates,
+            required=required,
+            remote_jobs=remote_jobs,
+            planner_had_chance=planner_had_chance,
+        )
+        for counter in decision.counters:
+            readiness[counter] = readiness.get(counter, 0) + 1
+        candidate_job_ids = {
+            int(crawl["remote_job_id"])
+            for crawl in candidates
+            if crawl.get("remote_job_id") is not None
+            and int(crawl["remote_job_id"]) not in local_closed_job_ids
+        }
+        if required:
+            readiness["page_price_required_rows"] += 1
+            if decision.review_status != "SUCCESS":
+                readiness["missing_page_price_rows"] += 1
+            relevant_job_ids.update(candidate_job_ids)
+
+        bucket: str | None = None
+        if detail_bucket:
+            bucket = detail_bucket
+        elif model_bucket:
+            bucket = model_bucket
+        elif customer_blocker:
+            bucket = "customer_price_success_blockers"
+        elif decision.kind == "INVALID_PRICE":
+            bucket = "crawl_invalid_price"
+        elif decision.kind == "UNPLANNED":
+            bucket = "crawl_unplanned"
+        elif decision.kind == "PLANNING_PENDING":
+            bucket = "crawl_planning_pending"
+        elif decision.kind == "PENDING":
+            bucket = (
+                "crawl_unknown"
+                if "crawl_submit_unknown" in decision.counters
+                else "crawl_pending"
+            )
+        elif decision.kind == "TERMINAL":
+            bucket = "crawl_manual"
+        if bucket:
+            attributed[bucket] = attributed.get(bucket, 0) + 1
+            blocked_rows += 1
+            jobs_attached_to_blocked_rows.update(candidate_job_ids)
+            if bucket == "crawl_manual":
+                selected = decision.selected or {}
+                mall = str(selected.get("mall_key") or "")
+                crawl_terminal_by_mall[mall] = crawl_terminal_by_mall.get(mall, 0) + 1
+                selected_state = str(selected.get("state") or "")
+                crawl_terminal_by_state[selected_state] = (
+                    crawl_terminal_by_state.get(selected_state, 0) + 1
+                )
+
+    remote_counts = classify_finalize_remote_jobs(
+        relevant_job_ids, remote_jobs, replacement_new_job_ids
+    )
+    for key, value in remote_counts.as_counts().items():
+        readiness[key] = int(value)
+    remote_attribution = {
+        "remote_intent": "remote_intent",
+        "remote_submit_unknown": "remote_unknown",
+        "remote_priority_pending": "remote_pending",
+        "remote_awaiting_remote": "remote_pending",
+        "remote_manual": "remote_manual",
+        "remote_invalid": "remote_invalid",
+    }
+    overlap = 0
+    remote_only_jobs = 0
+    for job_id in sorted(relevant_job_ids):
+        job = remote_jobs.get(job_id)
+        new_job_id = replacement_new_job_ids.get(job_id)
+        outcome = finalize_remote_job_outcome(
+            job,
+            replacement_new_job_id=new_job_id,
+            replacement_exists_in_run=(
+                new_job_id is not None and int(new_job_id) in remote_jobs
+            ),
+        )
+        if outcome == REMOTE_JOB_OUTCOME_ACCEPTED:
+            continue
+        if job_id in jobs_attached_to_blocked_rows:
+            overlap += 1
+        else:
+            remote_only_jobs += 1
+            key = remote_attribution[outcome]
+            attributed[key] = attributed.get(key, 0) + 1
+
+    readiness["detail_pending"] = int(detail_summary.get("pending", 0)) + int(
+        detail_summary.get("running", 0)
+    )
+    readiness["detail_terminal"] = int(detail_summary.get("terminal", 0))
+    readiness["model_pending"] = int(model_summary.get("pending", 0)) + int(
+        model_summary.get("running", 0)
+    )
+    readiness["model_terminal"] = int(model_summary.get("terminal", 0))
+    for key in (
+        "customer_price_missing",
+        "customer_price_failed",
+        "customer_price_invalid",
+        "customer_price_absent_proven",
+        "customer_price_success_blockers",
+    ):
+        readiness[key] = int(detail_summary.get(key, 0))
+
+    unique_pending = blocked_rows + remote_only_jobs
+    raw_blockers_zero = not any(
+        int(readiness.get(key, 0)) for key in _SCOPED_FINALIZE_READINESS_BLOCKERS
+    )
+    ready = bool(raw_blockers_zero and unique_pending == 0)
+    blocker_summary = {
+        "detail_pending": attributed["detail_pending"],
+        "detail_terminal": attributed["detail_terminal"],
+        "model_pending": attributed["model_pending"],
+        "model_terminal": attributed["model_terminal"],
+        "crawl_pending": attributed["crawl_pending"],
+        "crawl_unplanned": attributed["crawl_unplanned"],
+        "crawl_planning_pending": attributed["crawl_planning_pending"],
+        "crawl_unknown": attributed["crawl_unknown"],
+        "crawl_manual": attributed["crawl_manual"],
+        "crawl_invalid_price": attributed["crawl_invalid_price"],
+        "remote_intent": attributed["remote_intent"],
+        "remote_pending": attributed["remote_pending"],
+        "remote_unknown": attributed["remote_unknown"],
+        "remote_manual": attributed["remote_manual"],
+        "remote_invalid": attributed["remote_invalid"],
+        "customer_price_success_blockers": attributed[
+            "customer_price_success_blockers"
+        ],
+        # Business cross-cuts over the same detail rows: observability only,
+        # deliberately overlapping the detail buckets above.
+        "customer_price_pending": int(detail_summary.get("customer_price_pending", 0)),
+        "customer_price_missing": int(detail_summary.get("customer_price_missing", 0)),
+        "customer_price_failed": int(detail_summary.get("customer_price_failed", 0)),
+        "customer_price_invalid": int(detail_summary.get("customer_price_invalid", 0)),
+        "customer_price_absent_proven": int(
+            detail_summary.get("customer_price_absent_proven", 0)
+        ),
+        "customer_absent_skipped": int(detail_summary.get("customer_absent_skipped", 0)),
+    }
+    return {
+        "pending": unique_pending,
+        "blocked_rows": blocked_rows,
+        "remote_only_jobs": remote_only_jobs,
+        "overlap": {"remote_blocking_jobs_overlapping_row_blockers": overlap},
+        "blocker_summary": blocker_summary,
+        "readiness": {
+            **readiness,
+            "ready": ready,
+            "blockers_zero": ready,
+            "frozen_missing_page_price_rows": readiness["missing_page_price_rows"],
+        },
+        "crawl_terminal_by_mall": crawl_terminal_by_mall,
+        "crawl_terminal_by_state": crawl_terminal_by_state,
+    }
+
+
+def _legacy_run_level_readiness(
+    *,
+    detail: Mapping[str, int],
+    model: Mapping[str, int],
+    crawl: Mapping[str, int],
+    remote: Mapping[str, int],
+    missing_page_price_rows: int,
+    run_level_pending: int,
+) -> dict[str, Any]:
+    """Stable readiness-shaped block for the no-snapshot legacy fallback."""
+    readiness = {key: 0 for key in _SCOPED_READINESS_KEYS}
+    readiness.update({
+        "detail_pending": int(detail.get("pending", 0)) + int(detail.get("running", 0)),
+        "detail_terminal": int(detail.get("terminal", 0)),
+        "model_pending": int(model.get("pending", 0)) + int(model.get("running", 0)),
+        "model_terminal": int(model.get("terminal", 0)),
+        "crawl_pending": int(crawl.get("pending", 0)) + int(crawl.get("running", 0)),
+        "crawl_terminal": int(crawl.get("manual", 0)),
+        "crawl_unplanned": int(crawl.get("unplanned", 0)),
+        "crawl_planning_pending": int(crawl.get("planning_pending", 0)),
+        "crawl_submit_unknown": int(crawl.get("unknown", 0)),
+        "remote_pending": int(remote.get("pending", 0)) + int(remote.get("running", 0))
+        + int(remote.get("exported", 0)),
+        "remote_manual": int(remote.get("manual", 0)),
+        "remote_intent": int(remote.get("intent", 0)),
+        "remote_submit_unknown": int(remote.get("unknown", 0)),
+        "remote_unresolved_tasks": int(remote.get("intent", 0))
+        + int(remote.get("unknown", 0)) + int(remote.get("manual", 0)),
+        "customer_price_missing": int(detail.get("customer_price_missing", 0)),
+        "customer_price_failed": int(detail.get("customer_price_failed", 0)),
+        "customer_price_invalid": int(detail.get("customer_price_invalid", 0)),
+        "customer_price_absent_proven": int(detail.get("customer_price_absent_proven", 0)),
+        "customer_price_success_blockers": int(
+            detail.get("customer_price_success_blockers", 0)
+        ),
+        "missing_page_price_rows": int(missing_page_price_rows),
+        "frozen_missing_page_price_rows": int(missing_page_price_rows),
+    })
+    readiness["ready"] = bool(run_level_pending == 0)
+    readiness["blockers_zero"] = readiness["ready"]
+    return readiness
+
+
+def _direct_reasons(
+    *,
+    blocker_summary: Mapping[str, int],
+    readiness: Mapping[str, Any],
+    scope_basis: str,
+    missing_page_price_rows: int,
+    frozen_missing_page_price_rows: int,
+    appended_failed_customer_link_rows: int,
+    force_closeout_limit: int,
+    overlap: Mapping[str, int],
+    crawl_terminal_by_mall: Mapping[str, int] | None = None,
+    crawl_terminal_by_state: Mapping[str, int] | None = None,
+) -> list[dict[str, Any]]:
+    """Plain-language direct reasons why the final workbook cannot be produced.
+
+    Counts come from the de-duplicated scoped blocker_summary so the listed
+    readiness reasons sum to ``final.pending``; missing-price and out-of-scope
+    rows are listed separately (they overlap the same frozen identities).
+    """
+    reasons: list[dict[str, Any]] = []
+
+    def _add(code: str, count: int, message: str, *, category: str = "readiness_blocker",
+             scope: str = "frozen_snapshot", details: Mapping[str, Any] | None = None) -> None:
+        if count <= 0:
+            return
+        reason: dict[str, Any] = {
+            "code": code,
+            "count": int(count),
+            "message": message,
+            "blocking": True,
+            "category": category,
+            "scope": scope,
+        }
+        if details:
+            reason["details"] = dict(details)
+        reasons.append(reason)
+
+    crawl_terminal = int(blocker_summary.get("crawl_manual", 0))
+    if crawl_terminal:
+        by_mall = dict(crawl_terminal_by_mall or {})
+        by_state = dict(crawl_terminal_by_state or {})
+        parts: list[str] = []
+        if by_mall:
+            parts.append("、".join(f"{mall or '未知商城'} {count} 条" for mall, count in sorted(by_mall.items())))
+        if by_state:
+            parts.append("、".join(f"{state or '未知状态'} {count} 条" for state, count in sorted(by_state.items())))
+        suffix = f"（{'；'.join(parts)}）" if parts else ""
+        overlap_count = int(overlap.get("remote_blocking_jobs_overlapping_row_blockers", 0))
+        overlap_note = (
+            f"；其中 {overlap_count} 个招商局任务与上述采集行是同一阻塞身份（不重复计数）"
+            if overlap_count
+            else ""
+        )
+        threshold_note = ""
+        if (
+            crawl_terminal > 0
+            and 0 <= missing_page_price_rows <= force_closeout_limit
+        ):
+            threshold_note = (
+                f"；即使缺价 {missing_page_price_rows} 条未超过强制收口上限 "
+                f"{force_closeout_limit} 条，force-closeout 仍会拒绝"
+                "（crawl_terminal 属于不可豁免阻塞 NON_TOLERABLE_BLOCKERS）"
+            )
+        _add(
+            "CRAWL_TERMINAL",
+            crawl_terminal,
+            f"{crawl_terminal} 条必爬行采集终态失败/需人工{suffix}{overlap_note}{threshold_note}",
+            details={"by_mall": by_mall, "by_state": by_state},
+        )
+    _add(
+        "CRAWL_INVALID_PRICE",
+        int(blocker_summary.get("crawl_invalid_price", 0)),
+        f"{int(blocker_summary.get('crawl_invalid_price', 0))} 条必爬行的采集结果没有有效精确价格",
+    )
+    _add(
+        "CRAWL_PENDING",
+        int(blocker_summary.get("crawl_pending", 0)),
+        f"{int(blocker_summary.get('crawl_pending', 0))} 条必爬行仍在采集或等待招商局任务",
+    )
+    _add(
+        "CRAWL_UNKNOWN",
+        int(blocker_summary.get("crawl_unknown", 0)),
+        f"{int(blocker_summary.get('crawl_unknown', 0))} 条采集提交结果待确认",
+    )
+    _add(
+        "CRAWL_UNPLANNED",
+        int(blocker_summary.get("crawl_unplanned", 0)),
+        f"{int(blocker_summary.get('crawl_unplanned', 0))} 条必爬行尚未规划采集",
+    )
+    _add(
+        "CRAWL_PLANNING_PENDING",
+        int(blocker_summary.get("crawl_planning_pending", 0)),
+        f"{int(blocker_summary.get('crawl_planning_pending', 0))} 条必爬行待规划（尚未到最终冻结口径）",
+    )
+    _add(
+        "DETAIL_TERMINAL",
+        int(blocker_summary.get("detail_terminal", 0)),
+        f"{int(blocker_summary.get('detail_terminal', 0))} 条客户价获取重试耗尽",
+    )
+    _add(
+        "DETAIL_PENDING",
+        int(blocker_summary.get("detail_pending", 0)),
+        f"{int(blocker_summary.get('detail_pending', 0))} 条 Detail 客户价未完成",
+    )
+    _add(
+        "MODEL_TERMINAL",
+        int(blocker_summary.get("model_terminal", 0)),
+        f"{int(blocker_summary.get('model_terminal', 0))} 条模型匹配终态失败",
+    )
+    _add(
+        "MODEL_PENDING",
+        int(blocker_summary.get("model_pending", 0)),
+        f"{int(blocker_summary.get('model_pending', 0))} 条模型匹配未完成",
+    )
+    customer_success = int(blocker_summary.get("customer_price_success_blockers", 0))
+    if customer_success:
+        details = {
+            key: int(readiness.get(key, 0))
+            for key in (
+                "customer_price_missing",
+                "customer_price_failed",
+                "customer_price_invalid",
+                "customer_price_absent_proven",
+            )
+            if int(readiness.get(key, 0))
+        }
+        detail_text = "、".join(f"{key}={value}" for key, value in details.items())
+        _add(
+            "CUSTOMER_PRICE_BLOCKER",
+            customer_success,
+            f"{customer_success} 条客户价证据阻塞（{detail_text or '证据无效或缺失'}）",
+            details=details,
+        )
+    _add(
+        "REMOTE_MANUAL",
+        int(blocker_summary.get("remote_manual", 0)),
+        f"{int(blocker_summary.get('remote_manual', 0))} 个冻结范围内的招商局任务需人工",
+    )
+    _add(
+        "REMOTE_PENDING",
+        int(blocker_summary.get("remote_pending", 0)),
+        f"{int(blocker_summary.get('remote_pending', 0))} 个冻结范围内的招商局任务仍在执行或待回收",
+    )
+    _add(
+        "REMOTE_UNKNOWN",
+        int(blocker_summary.get("remote_unknown", 0)),
+        f"{int(blocker_summary.get('remote_unknown', 0))} 个招商局任务提交结果待确认",
+    )
+    _add(
+        "REMOTE_INTENT",
+        int(blocker_summary.get("remote_intent", 0)),
+        f"{int(blocker_summary.get('remote_intent', 0))} 个招商局任务已排队待提交",
+    )
+    _add(
+        "REMOTE_INVALID",
+        int(blocker_summary.get("remote_invalid", 0)),
+        f"{int(blocker_summary.get('remote_invalid', 0))} 个冻结范围内的招商局任务状态证据无效",
+    )
+    if missing_page_price_rows:
+        appended_note = (
+            f"；另 {appended_failed_customer_link_rows} 条为快照外追加的历史失败客户链接"
+            if appended_failed_customer_link_rows
+            else ""
+        )
+        _add(
+            "MISSING_PAGE_PRICE_ROWS",
+            int(missing_page_price_rows),
+            f"最终表仍缺价 {int(missing_page_price_rows)} 条"
+            f"（冻结快照内 {int(frozen_missing_page_price_rows)} 条{appended_note}；"
+            f"强制收口缺价上限 {int(force_closeout_limit)} 条）",
+            category="missing_price",
+            scope="frozen_snapshot" if missing_page_price_rows == frozen_missing_page_price_rows else "snapshot_plus_external",
+        )
+    if appended_failed_customer_link_rows:
+        _add(
+            "APPENDED_FAILED_CUSTOMER_LINK_ROWS",
+            int(appended_failed_customer_link_rows),
+            f"快照外追加 {int(appended_failed_customer_link_rows)} 条历史失败客户链接"
+            "（不属于冻结快照，不计入 final.pending，但计入最终缺价投影）",
+            category="out_of_scope",
+            scope="snapshot_external",
+        )
+    if scope_basis not in {"frozen_snapshot", "latest_snapshot"}:
+        # Legacy run-level fallback exposes customer-price blockers through the
+        # overlapping cross-cut keys instead of customer_price_success_blockers.
+        for key, label in (
+            ("customer_price_invalid", "客户价证据无效"),
+            ("customer_price_absent_proven", "客户价确定性缺失"),
+            ("customer_price_failed", "客户价获取失败"),
+            ("customer_price_missing", "客户价缺失"),
+        ):
+            count = int(blocker_summary.get(key, 0))
+            _add(
+                "CUSTOMER_PRICE_BLOCKER",
+                count,
+                f"{count} 条{label}",
+                category="readiness_blocker",
+                scope="run_level",
+            )
+    return reasons
+
+
 def _next_actions(status: dict[str, Any]) -> list[str]:
     if status["state"] == "FINALIZED":
         final = status.get("final") or {}
@@ -510,7 +1119,9 @@ def _next_actions(status: dict[str, Any]) -> list[str]:
             "remote stall detected; do not create additional remote tasks; "
             "wait for existing-task probe/recovery"
         ]
-    if status["remote"]["unknown"]:
+    final = status.get("final") or {}
+    summary = final.get("blocker_summary") or {}
+    if int(summary.get("remote_unknown", 0)):
         return ["run doctor, then let a later tick reconcile the exact remote identity; do not resubmit"]
     # detail terminal = 客户价重试预算耗尽(MISSING/FAILED/INVALID),与 model terminal
     # 同为"重试已耗尽、需先看失败证据"的人工检查条件;不得建议继续跑 tick 掩盖它。
@@ -518,15 +1129,33 @@ def _next_actions(status: dict[str, Any]) -> list[str]:
     # 这些行是 SUCCESS 态(detail.terminal==0),必须并入同一人工检查分支。
     # 2026-09-11:customer_absent_skipped(权威查询成功且单据缺席)是非阻塞跳过态,
     # 不进入本分支。
-    if status["remote"]["manual"] or status["model"]["terminal"] \
-            or status["crawl"]["manual"] or status["detail"]["terminal"] \
-            or status["detail"].get("customer_price_absent_proven", 0):
+    manual_blockers = any(
+        int(summary.get(key, 0))
+        for key in (
+            "remote_manual",
+            "remote_invalid",
+            "model_terminal",
+            "crawl_manual",
+            "crawl_invalid_price",
+            "detail_terminal",
+            "customer_price_success_blockers",
+            "customer_price_absent_proven",
+            "customer_price_invalid",
+            "customer_price_failed",
+            "customer_price_missing",
+        )
+    )
+    if manual_blockers:
         return ["inspect terminal/manual evidence before rerunning; do not delete durable state"]
-    if status["crawl"]["unplanned"]:
+    if int(summary.get("crawl_unplanned", 0)):
         return ["inspect required snapshot rows without crawl work; do not finalize or submit without explicit authorization"]
     if status["final"]["frozen"]:
         return ["rerun finite finalize to drain frozen-snapshot work and materialize once ready"]
-    if status["crawl"]["pending"] or status["crawl"]["planning_pending"]:
+    if (
+        int(summary.get("crawl_pending", 0))
+        or int(summary.get("crawl_planning_pending", 0))
+        or int(summary.get("crawl_unknown", 0))
+    ):
         return [
             "run the next tick so crawl planning and pending crawl work can advance; "
             "required rows without crawl work are not yet a manual blocker"
@@ -596,6 +1225,8 @@ def collect_runtime_status(
         unique_items = 0
         detail = _empty_stage()
         model = {**_empty_stage(), "skipped": 0}
+        contract = pinned_contract(dict(run)) or {}
+        binary_policy = contract.get("policy_version") == BINARY_POLICY_VERSION
         if latest_id is not None:
             membership = _group_counts(
                 connection.execute(
@@ -612,10 +1243,9 @@ def collect_runtime_status(
                 ).fetchone()[0]
             )
             detail = _stage_status(connection, target_snapshot_id, "DETAIL", unique_items)
-            contract = pinned_contract(dict(run)) or {}
             customer_prices, model_skipped = _customer_price_summary(
                 connection, target_snapshot_id, unique_items,
-                binary_policy=contract.get("policy_version") == BINARY_POLICY_VERSION,
+                binary_policy=binary_policy,
             )
             detail.update(customer_prices)
             model = _stage_status(connection, target_snapshot_id, "MODEL", unique_items)
@@ -623,7 +1253,8 @@ def collect_runtime_status(
             model["skipped"] = model_skipped
 
         crawl_rows = connection.execute(
-            """SELECT id, source_id, sku_id, exact_url, state, result_json, remote_job_id
+            """SELECT id, mall_key, source_id, sku_id, exact_url, state, result_json,
+                      error_text, remote_job_id
                FROM crawl_work WHERE run_id=? ORDER BY id""",
             (run_id,),
         ).fetchall()
@@ -659,13 +1290,17 @@ def collect_runtime_status(
                 crawl_pending_breakdown["unclassified"] += count
         crawl_unplanned = 0
         projected_frozen_rows: list[dict[str, Any]] = []
+        frozen_rows: list[sqlite3.Row] = []
+        stage_rows: dict[tuple[int, str], dict[str, Any]] = {}
+        scoped_final: dict[str, Any] | None = None
         if target_snapshot_id is not None:
             crawl_keys = {
                 (str(row["source_id"]).strip(), str(row["sku_id"]).strip(), str(row["exact_url"]).strip())
                 for row in crawl_rows
             }
             frozen_rows = connection.execute(
-                f"""SELECT {snapshot_row_expression(connection)} AS row_json
+                f"""SELECT i.id AS audit_item_id,
+                           {snapshot_row_expression(connection)} AS row_json
                    FROM snapshot_members m
                    JOIN audit_items i ON i.id=m.audit_item_id
                    WHERE m.snapshot_id=? ORDER BY m.row_ordinal""",
@@ -687,6 +1322,13 @@ def collect_runtime_status(
             projected_frozen_rows = _page_price_rows(
                 frozen_rows, crawl_rows
             )
+            for stage_row in connection.execute(
+                """SELECT w.audit_item_id, w.stage, w.state, w.result_json, w.error_text
+                   FROM stage_work w JOIN audit_items i ON i.id=w.audit_item_id
+                   WHERE i.run_id=? AND w.stage IN ('DETAIL', 'MODEL')""",
+                (run_id,),
+            ).fetchall():
+                stage_rows[(int(stage_row["audit_item_id"]), str(stage_row["stage"]))] = dict(stage_row)
         remote_states = _group_counts(
             connection.execute(
                 "SELECT state, COUNT(*) AS count FROM remote_jobs WHERE run_id=? GROUP BY state",
@@ -694,9 +1336,10 @@ def collect_runtime_status(
             ).fetchall()
         )
         remote_rows = connection.execute(
-            "SELECT id, state FROM remote_jobs WHERE run_id=?",
+            "SELECT * FROM remote_jobs WHERE run_id=?",
             (run_id,),
         ).fetchall()
+        remote_jobs_by_id = {int(row["id"]): dict(row) for row in remote_rows}
         linked_job_ids = {
             int(row["remote_job_id"])
             for row in crawl_rows
@@ -709,8 +1352,23 @@ def collect_runtime_status(
         local_closed_job_ids = {
             job_id
             for job_id, job_crawls in crawls_by_remote_job.items()
-            if remote_job_is_closed_by_local_fallback(job_crawls)
+            if remote_job_is_closed_by_local_fallback(
+                job_crawls,
+                remote_state=str((remote_jobs_by_id.get(job_id) or {}).get("state") or ""),
+            )
         }
+        try:
+            replacement_new_job_ids = {
+                int(row["old_remote_job_id"]): int(row["new_remote_job_id"])
+                for row in connection.execute(
+                    "SELECT old_remote_job_id, new_remote_job_id FROM remote_job_replacements WHERE run_id=?",
+                    (run_id,),
+                ).fetchall()
+            }
+        except sqlite3.Error:
+            # Older state databases may predate the replacement lineage table;
+            # absent lineage is treated exactly like an unproven SUPERSEDED row.
+            replacement_new_job_ids = {}
         remote_blocking_states: dict[str, int] = {}
         for row in remote_rows:
             job_id = int(row["id"])
@@ -749,6 +1407,18 @@ def collect_runtime_status(
         crawl_planning_pending = crawl_unplanned if not planner_had_chance else 0
         if not planner_had_chance:
             crawl_unplanned = 0
+        if target_snapshot_id is not None:
+            scoped_final = _frozen_final_scope(
+                frozen_rows=frozen_rows,
+                stage_rows=stage_rows,
+                crawl_rows=crawl_rows,
+                remote_jobs=remote_jobs_by_id,
+                replacement_new_job_ids=replacement_new_job_ids,
+                planner_had_chance=planner_had_chance,
+                binary_policy=binary_policy,
+                detail_summary=detail,
+                model_summary=model,
+            )
     finally:
         connection.close()
 
@@ -856,9 +1526,92 @@ def collect_runtime_status(
         # are disjoint by stage state.
         + detail.get("customer_price_success_blockers", 0)
     )
+    # Operational, run-level view kept for transparency.  Top-level
+    # crawl/remote counts and this block describe all run-level work (including
+    # customer-prewarm residue); final.pending/blocker_summary below describe
+    # ONLY the frozen-snapshot finalizer blocker scope.
+    run_level_pending = computed_final_pending
+    run_level_blocker_summary = {
+        "detail_pending": detail["pending"] + detail["running"],
+        "detail_terminal": detail["terminal"],
+        "model_pending": model["pending"] + model["running"],
+        "model_terminal": model["terminal"],
+        "crawl_pending": crawl["pending"] + crawl["running"],
+        "crawl_unplanned": crawl["unplanned"],
+        "crawl_planning_pending": crawl["planning_pending"],
+        "crawl_unknown": crawl["unknown"],
+        "crawl_manual": crawl["manual"],
+        "remote_intent": remote["intent"],
+        "remote_pending": remote["pending"] + remote["running"] + remote["exported"],
+        "remote_unknown": remote["unknown"],
+        "remote_manual": remote["manual"],
+        "customer_price_pending": detail.get("customer_price_pending", 0),
+        "customer_price_missing": detail.get("customer_price_missing", 0),
+        "customer_price_failed": detail.get("customer_price_failed", 0),
+        "customer_price_invalid": detail.get("customer_price_invalid", 0),
+        "customer_price_absent_proven": detail.get("customer_price_absent_proven", 0),
+        "customer_absent_skipped": detail.get("customer_absent_skipped", 0),
+    }
+    if scoped_final is not None:
+        scope_basis = (
+            "frozen_snapshot"
+            if run["frozen_snapshot_id"] is not None
+            else "latest_snapshot"
+        )
+        final_pending = int(scoped_final["pending"])
+        blocker_summary = dict(scoped_final["blocker_summary"])
+        readiness = dict(scoped_final["readiness"])
+        readiness["frozen_missing_page_price_rows"] = frozen_missing_page_price_rows
+        readiness["missing_page_price_rows"] = missing_page_price_rows
+        readiness["failed_customer_link_rows"] = failed_customer_link_count
+        readiness["appended_failed_customer_link_rows"] = appended_failed_customer_link_rows
+        readiness["page_price_required_rows"] = page_price_required_rows
+        overlap = dict(scoped_final["overlap"])
+        scope_payload = {
+            "basis": scope_basis,
+            "snapshot_id": target_snapshot_id,
+            "deduplicated": True,
+            "run_level_basis": "run_level",
+        }
+    else:
+        scope_basis = "run_level_fallback"
+        final_pending = computed_final_pending
+        blocker_summary = dict(run_level_blocker_summary)
+        readiness = _legacy_run_level_readiness(
+            detail=detail,
+            model=model,
+            crawl=crawl,
+            remote=remote,
+            missing_page_price_rows=missing_page_price_rows,
+            run_level_pending=computed_final_pending,
+        )
+        overlap = {"remote_blocking_jobs_overlapping_row_blockers": 0}
+        scope_payload = {
+            "basis": "run_level_fallback",
+            "snapshot_id": target_snapshot_id,
+            "deduplicated": False,
+            "run_level_basis": "run_level",
+        }
+    direct_reasons: list[dict[str, Any]] = []
+    if not finalized:
+        direct_reasons = _direct_reasons(
+            blocker_summary=blocker_summary,
+            readiness=readiness,
+            scope_basis=scope_basis,
+            missing_page_price_rows=missing_page_price_rows,
+            frozen_missing_page_price_rows=frozen_missing_page_price_rows,
+            appended_failed_customer_link_rows=appended_failed_customer_link_rows,
+            force_closeout_limit=FORCE_CLOSEOUT_MISSING_PRICE_LIMIT,
+            overlap=overlap,
+            crawl_terminal_by_mall=(
+                scoped_final["crawl_terminal_by_mall"] if scoped_final is not None else {}
+            ),
+            crawl_terminal_by_state=(
+                scoped_final["crawl_terminal_by_state"] if scoped_final is not None else {}
+            ),
+        )
     # This is a live operational value.  A normal tick used to persist zero in
     # metrics, which could hide unfinished work from status until finalize.
-    final_pending = computed_final_pending
     output_path = str(run["final_output_path"] or "") or None
     status = {
         "business_date": business_date,
@@ -890,8 +1643,17 @@ def collect_runtime_status(
         "remote": remote,
         "remote_health": remote_health,
         "final": {
+            # Frozen-snapshot finalizer blocker scope (de-duplicated).  Top-level
+            # crawl/remote counts remain the truthful run-level operational view;
+            # the old run-level sum is kept in run_level_pending for comparison.
             "pending": final_pending,
-            "computed_pending": computed_final_pending,
+            "computed_pending": final_pending,
+            "scope": scope_payload,
+            "run_level_pending": run_level_pending,
+            "run_level_blocker_summary": run_level_blocker_summary,
+            "readiness": readiness,
+            "overlap": overlap,
+            "direct_reasons": direct_reasons,
             "frozen": run["frozen_snapshot_id"] is not None,
             "finalized": finalized,
             # True only when the FINALIZED outcome came from an explicit
@@ -956,31 +1718,12 @@ def collect_runtime_status(
                 if completeness_state is not None
                 else None
             ),
-            # The detail/model/crawl/remote keys decompose computed_pending
-            # one-to-one.  detail_terminal is part of that sum (terminal detail
-            # now blocks); the customer_price_* keys are a business cross-cut
-            # over the same detail rows and deliberately overlap them.
-            "blocker_summary": {
-                "detail_pending": detail["pending"] + detail["running"],
-                "detail_terminal": detail["terminal"],
-                "model_pending": model["pending"] + model["running"],
-                "model_terminal": model["terminal"],
-                "crawl_pending": crawl["pending"] + crawl["running"],
-                "crawl_unplanned": crawl["unplanned"],
-                "crawl_planning_pending": crawl["planning_pending"],
-                "crawl_unknown": crawl["unknown"],
-                "crawl_manual": crawl["manual"],
-                "remote_intent": remote["intent"],
-                "remote_pending": remote["pending"] + remote["running"] + remote["exported"],
-                "remote_unknown": remote["unknown"],
-                "remote_manual": remote["manual"],
-                "customer_price_pending": detail.get("customer_price_pending", 0),
-                "customer_price_missing": detail.get("customer_price_missing", 0),
-                "customer_price_failed": detail.get("customer_price_failed", 0),
-                "customer_price_invalid": detail.get("customer_price_invalid", 0),
-                "customer_price_absent_proven": detail.get("customer_price_absent_proven", 0),
-                "customer_absent_skipped": detail.get("customer_absent_skipped", 0),
-            },
+            # Scoped, de-duplicated attribution: the technical keys (everything
+            # except the customer_price_* / customer_absent_* cross-cuts) sum
+            # to final.pending one-to-one.  A blocking remote job already
+            # attached to a blocked required row (guangbo job 4 + crawl 44) is
+            # NOT counted again; it is reported in final.overlap instead.
+            "blocker_summary": blocker_summary,
         },
         "lease": {
             "active": _lease_active(run["lease_owner"], run["lease_expires_at"]),

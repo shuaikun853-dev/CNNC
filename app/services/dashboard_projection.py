@@ -476,7 +476,9 @@ from app.services.remote_running_recovery import (
 )
 from app.services.remote_diagnostics import sanitize_remote_diagnostic
 from app.services.page_price_semantics import (
-    is_local_fallback_success, remote_job_is_closed_by_local_fallback,
+    is_local_fallback_success,
+    remote_job_is_closed_by_linked_success,
+    remote_job_is_closed_by_local_fallback,
 )
 from app.services.recovery.harvest import is_terminal_nonretryable_priority_manual_family
 # 生产语义权威:finalize 对 RECOVERY_EXHAUSTED durable proof 的接受判定唯一来源
@@ -629,33 +631,58 @@ def project_remote_jobs(state_path: Path, business_date: str) -> list[dict]:
             cn, pill = _STATE_CN.get(str(row["state"]), (str(row["state"]), "warn"))
             job_crawls = crawls_by_job.get(int(row["id"]), [])
             local_resolution = None
+            closure_resolution = None
             script_missing: list[dict] = []
-            if remote_job_is_closed_by_local_fallback(job_crawls):
-                cn, pill = "本地兜底已完成", "ok"
+            if remote_job_is_closed_by_linked_success(
+                job_crawls, remote_state=str(row["state"] or "")
+            ):
+                # Generalized closure: every linked crawl is SUCCESS with a
+                # valid exact price.  Only when at least one of them carries
+                # local-fallback evidence may the projection claim the local
+                # fallback label; pure remote batch_sql success (job 88) is
+                # closed by crawl results and must not be labelled/decorated
+                # as "本地兜底已完成".
                 local_crawls = [crawl for crawl in job_crawls if is_local_fallback_success(crawl)]
-                local_resolution = {
-                    "mall_keys": sorted({str(crawl["mall_key"]) for crawl in local_crawls}),
-                    "remote_state": str(row["state"]),
-                    "remote_error": sanitize_remote_diagnostic(row["error_text"]),
-                }
-                try:
-                    local_rows = con.execute(
-                        """SELECT f.crawler_revision, f.completed_at
-                             FROM local_fallback_work f
-                             JOIN crawl_work c ON c.id=f.crawl_work_id
-                            WHERE c.remote_job_id=? AND f.state='SUCCESS'""",
-                        (int(row["id"]),),
-                    ).fetchall()
-                    local_resolution["crawler_revisions"] = sorted({
-                        str(item["crawler_revision"]) for item in local_rows if item["crawler_revision"]
-                    })
-                    local_resolution["completed_at"] = max(
-                        (str(item["completed_at"]) for item in local_rows if item["completed_at"]),
-                        default=None,
-                    )
-                except sqlite3.Error:
-                    local_resolution["crawler_revisions"] = []
-                    local_resolution["completed_at"] = None
+                if local_crawls:
+                    cn, pill = "本地兜底已完成", "ok"
+                    local_resolution = {
+                        "mall_keys": sorted({str(crawl["mall_key"]) for crawl in local_crawls}),
+                        "remote_state": str(row["state"]),
+                        "remote_error": sanitize_remote_diagnostic(row["error_text"]),
+                    }
+                    try:
+                        local_rows = con.execute(
+                            """SELECT f.crawler_revision, f.completed_at
+                                 FROM local_fallback_work f
+                                 JOIN crawl_work c ON c.id=f.crawl_work_id
+                                WHERE c.remote_job_id=? AND f.state='SUCCESS'""",
+                            (int(row["id"]),),
+                        ).fetchall()
+                        local_resolution["crawler_revisions"] = sorted({
+                            str(item["crawler_revision"]) for item in local_rows if item["crawler_revision"]
+                        })
+                        local_resolution["completed_at"] = max(
+                            (str(item["completed_at"]) for item in local_rows if item["completed_at"]),
+                            default=None,
+                        )
+                    except sqlite3.Error:
+                        local_resolution["crawler_revisions"] = []
+                        local_resolution["completed_at"] = None
+                    closure_resolution = {
+                        "kind": "local_fallback",
+                        "label": cn,
+                        "tooltip": "全部关联采集行已成功取得有效精确价格；其中至少一条由本地兜底脚本完成。",
+                    }
+                else:
+                    cn, pill = "采集结果已齐全", "ok"
+                    closure_resolution = {
+                        "kind": "crawl_results_complete",
+                        "label": cn,
+                        "tooltip": (
+                            "全部关联采集行均为 SUCCESS 且具有有效精确价格（远端采集结果）；"
+                            "未使用本地兜底，原远端任务历史状态保留。"
+                        ),
+                    }
             elif str(row["state"]) in {"MANUAL_REQUIRED", "TERMINAL_FAILED", "COMPLETED"}:
                 unresolved = [crawl for crawl in job_crawls if str(crawl["state"]) != "SUCCESS"]
                 missing: dict[tuple[str, str], int] = {}
@@ -702,6 +729,7 @@ def project_remote_jobs(state_path: Path, business_date: str) -> list[dict]:
                 "state_cn": (cn + " · 自动恢复中") if recovering and local_resolution is None else cn,
                 "pill": "run" if recovering and local_resolution is None else pill, "subtasks": subtasks,
                 "local_resolution": local_resolution,
+                "closure_resolution": closure_resolution,
                 "script_missing": script_missing,
                 "created_at": row["created_at"], "updated_at": row["updated_at"],
                 "harvest_attempts": int(row["harvest_attempts"] or 0), "recovering": recovering,
