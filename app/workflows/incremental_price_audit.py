@@ -125,13 +125,24 @@ class TickConfig:
     lease_ttl_seconds: float = 1440
     cutoff_at: datetime | None = None
     # Crawl submit aggregation (opt-in; production composes it in the runtime
-    # entry, legacy callers/tests keep eager submission).  Pending unbound crawl
-    # work is held briefly and grouped into near-full Zhaoshang slices when one
-    # mall reaches ``target_members``, when the oldest pending anchor is older
-    # than ``max_wait_seconds``, or inside the final ``cutoff_lead_seconds``
-    # before the cutoff.  Different malls are never merged; grouping/slicing is
-    # still done by the existing planner/adapter on exactly the pending rows.
+    # entry, legacy callers/tests keep eager submission).  When enabled, every
+    # ready member is re-planned through the existing planner/adapter so one
+    # mall's work is sliced at <=100 and different malls are never merged.
+    #
+    # Same-tick policy (default): all crawl work that is ready in a submit pass
+    # is released in THAT pass.  Nothing is held across ticks to fill a slice or
+    # for low flow; historical/orphan pending rows are released immediately on
+    # the next pass.  Only an exhausted tick budget may delay ready work, and
+    # that delay is recorded under explicit `crawl_submit_deferred_budget_*` /
+    # `crawl_submit_defer_reason_budget_insufficient` counters.
+    #
+    # Cross-tick fill is still available as an explicit opt-in for capacity
+    # experiments (``crawl_submit_same_tick_only=False``): then pending work is
+    # held until one mall reaches ``target_members``, the oldest anchor exceeds
+    # ``max_wait_seconds``, the final ``cutoff_lead_seconds`` before cutoff, or
+    # total pending is at/below ``low_flow_threshold_members``.
     crawl_submit_aggregation_enabled: bool = False
+    crawl_submit_same_tick_only: bool = True
     crawl_submit_target_members: int = 100
     crawl_submit_max_wait_seconds: float = 3600.0
     crawl_submit_cutoff_lead_seconds: float = 3600.0
@@ -216,6 +227,8 @@ class TickConfig:
             raise ValueError("tick runtime budget and reserve must be valid")
         if self.runtime_budget_seconds and self.heavy_work_reserve_seconds >= self.runtime_budget_seconds:
             raise ValueError("heavy-work reserve must be smaller than tick runtime budget")
+        if not isinstance(self.crawl_submit_same_tick_only, bool):
+            raise ValueError("crawl submit same-tick policy must be a boolean")
         if (
             self.lease_ttl_seconds <= 0
             or self.external_timeout_seconds <= 0
@@ -437,6 +450,31 @@ def _empty_counters() -> dict[str, int]:
         "crawl_backfilled": 0, "crawl_unresolved_manual": 0,
         "terminal_crawl_reconciled": 0, "terminal_crawl_manual": 0,
         "terminal_crawl_conflicts": 0,
+        # Submit-aggregation / timeliness observability (latest pass values).
+        # 0 is a real measured zero; the keys are always present so a pass that
+        # performed no submit work cannot leave a stale previous-pass value.
+        "crawl_submit_flush_events": 0, "crawl_submit_flushed_members": 0,
+        "crawl_submit_deferred_members": 0, "crawl_submit_deferred_passes": 0,
+        "crawl_submit_pending_peak": 0,
+        "crawl_submit_historical_members": 0,
+        "crawl_submit_wait_rows": 0, "crawl_submit_wait_sum_ms": 0,
+        "crawl_submit_wait_max_ms": 0,
+        "crawl_submit_active_aggregation_wait_rows": 0,
+        "crawl_submit_active_aggregation_wait_sum_ms": 0,
+        "crawl_submit_active_aggregation_wait_max_ms": 0,
+        "crawl_submit_deferred_oldest_age_seconds": 0,
+        "crawl_submit_oldest_pending_age_seconds": 0,
+        "crawl_submit_deferred_budget_members": 0,
+        "crawl_submit_deferred_budget_passes": 0,
+        "crawl_submit_deferred_budget_intents": 0,
+        "crawl_submit_defer_reason_budget_insufficient": 0,
+        "crawl_submit_budget_stop_before_planning": 0,
+        "crawl_submit_budget_stop_during_materialize": 0,
+        "crawl_submit_budget_stop_before_dispatch": 0,
+        "crawl_submit_budget_stop_during_dispatch": 0,
+        "crawl_submit_orphan_pending": 0,
+        "crawl_submit_orphan_source_row_missing": 0,
+        "crawl_submit_orphan_source_row_synthesized": 0,
         "customer_count": 0, "saas_count": 0, "source_count_gap": 0,
     }
 
@@ -2165,6 +2203,145 @@ def _stage_model_batches(
     counters["provider_quota_write_failures"] = int(quota_io.get("write_failures", 0))
 
 
+def _crawl_anchor_utc(value: object) -> datetime | None:
+    """Parse a durable ``pending_since`` anchor, or ``None`` if unusable."""
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(UTC)
+
+
+def _crawl_orphan_source_row(
+    crawl: Mapping[str, Any],
+    rows_by_identity: Mapping[tuple[str, str, str, str, str], Mapping[str, Any]],
+) -> tuple[Mapping[str, Any] | None, str]:
+    """Recover a usable source row for an unbound pending crawl.
+
+    Prefers the current authoritative snapshot row (matched on the durable
+    crawl identity) and otherwise the durable crawl columns themselves.  The
+    durable fallback lets pre-migration rows without ``source_row_json`` still
+    be planned/submitted instead of raising and wedging the whole tick.  It
+    deliberately omits ``__crawl_required`` so the production planner resolves
+    the mall through the existing URL->mall mapping and never re-uses a stale
+    persisted mall policy that the durable row does not carry.
+    """
+    raw = crawl.get("source_row_json")
+    if raw:
+        try:
+            decoded = json.loads(str(raw))
+        except (TypeError, ValueError):
+            decoded = None
+        if isinstance(decoded, Mapping) and decoded:
+            return decoded, "snapshot_json"
+    key = (
+        str(crawl.get("mall_key") or ""),
+        str(crawl.get("source_id") or ""),
+        str(crawl.get("sku_id") or ""),
+        str(crawl.get("exact_url") or "").strip(),
+        str(crawl.get("backend_version") or ""),
+    )
+    current = rows_by_identity.get(key)
+    if current is not None:
+        return current, "current_snapshot"
+    backend = str(crawl.get("backend_version") or "")
+    if backend not in {"legacy-v1", "batch-url-v1"}:
+        return None, "unrecoverable"
+    source_id = str(crawl.get("source_id") or "")
+    return (
+        {
+            "vCommodityId": source_id,
+            "documentId": source_id,
+            "skuId": str(crawl.get("sku_id") or ""),
+            "extLink": str(crawl.get("exact_url") or ""),
+            "__crawl_backend_version": backend,
+            "__crawl_mall_key": str(crawl.get("mall_key") or ""),
+        },
+        "durable_columns",
+    )
+
+
+def _eligible_crawl_rows_by_identity(
+    eligible_items: Sequence[Mapping[str, Any]],
+) -> dict[tuple[str, str, str, str, str], Mapping[str, Any]]:
+    """Index current snapshot rows by the durable crawl identity tuple."""
+    rows: dict[tuple[str, str, str, str, str], Mapping[str, Any]] = {}
+    for item in eligible_items:
+        row = item.get("row") if isinstance(item, Mapping) else None
+        if not isinstance(row, Mapping):
+            continue
+        mall = str(row.get("__crawl_mall_key") or "")
+        source = str(row.get("vCommodityId") or row.get("documentId") or "")
+        sku = str(row.get("skuId") or "")
+        url = str(row.get("extLink") or "").strip()
+        backend = str(row.get("__crawl_backend_version") or "")
+        if not (mall and source and sku and url and backend):
+            continue
+        rows.setdefault((mall, source, sku, url, backend), row)
+    return rows
+
+
+def _record_crawl_budget_stop(
+    store: DailyAuditStore,
+    token: LeaseToken,
+    counters: dict[str, int],
+    wall_clock: Callable[[], datetime],
+    stage: str,
+) -> None:
+    """Record an explicit budget-short submit delay (never silent).
+
+    Only called on the exhausted-budget path (rare), so the extra read-only
+    listing is bounded to those passes.  ``members`` counts durable ready crawl
+    rows left unbound or linked to an undispatched SUBMIT_INTENT job.
+    """
+    counters["crawl_submit_defer_reason_budget_insufficient"] = (
+        counters.get("crawl_submit_defer_reason_budget_insufficient", 0) + 1
+    )
+    counters["crawl_submit_deferred_budget_passes"] = (
+        counters.get("crawl_submit_deferred_budget_passes", 0) + 1
+    )
+    counters["crawl_submit_budget_stop_" + stage] = (
+        counters.get("crawl_submit_budget_stop_" + stage, 0) + 1
+    )
+    try:
+        crawls = store.list_crawl_work(token)
+        intents = store.list_remote_jobs(token, states={"SUBMIT_INTENT"})
+    except Exception:  # noqa: BLE001 - observability must never mask the budget stop
+        return
+    intent_ids = {int(job["id"]) for job in intents}
+    deferred = [
+        crawl
+        for crawl in crawls
+        if (
+            crawl.get("remote_job_id") is None
+            and str(crawl.get("state")) in {"PENDING", "RETRYABLE_FAILED"}
+        )
+        or (
+            crawl.get("remote_job_id") is not None
+            and int(crawl["remote_job_id"]) in intent_ids
+        )
+    ]
+    counters["crawl_submit_deferred_budget_members"] = len(deferred)
+    counters["crawl_submit_deferred_budget_intents"] = len(intents)
+    now = wall_clock().astimezone(UTC)
+    ages = [
+        max(0.0, (now - anchor).total_seconds())
+        for anchor in (
+            _crawl_anchor_utc(crawl.get("pending_since")) for crawl in deferred
+        )
+        if anchor is not None and anchor <= now
+    ]
+    if ages:
+        counters["crawl_submit_oldest_pending_age_seconds"] = max(
+            counters.get("crawl_submit_oldest_pending_age_seconds", 0),
+            int(round(max(ages))),
+        )
+
+
 def _crawl_submit_flush_reason(
     crawls: Sequence[Mapping[str, Any]],
     now: datetime,
@@ -2175,9 +2352,18 @@ def _crawl_submit_flush_reason(
     Pure policy seam: only the release decision lives here.  Grouping and
     slicing remain with the existing planner/adapter so different malls or
     source identities can never be merged by this logic.
+
+    Same-tick mode (the production default) never returns ``None``: every ready
+    member is released in the pass that sees it.  Cross-tick holding exists
+    only when a caller explicitly opts in with
+    ``crawl_submit_same_tick_only=False``.
     """
     if not config.crawl_submit_aggregation_enabled:
         return "disabled"
+    if config.crawl_submit_same_tick_only:
+        # The caller may relabel this to historical_pending/age_unknown when
+        # the combined set contains rows that predate this pass.
+        return "same_tick"
     cutoff = config.cutoff_utc
     if cutoff is not None and now >= cutoff - timedelta(
         seconds=config.crawl_submit_cutoff_lead_seconds
@@ -2231,7 +2417,12 @@ def _submit(
     ``submit_pass_snapshot_id`` metric so status can tell a still-pending
     planning window from a proven unplannable row.
     """
-    if deps.submit_crawl is None or not budget.can_start_heavy():
+    if deps.submit_crawl is None:
+        return False
+    if not budget.can_start_heavy():
+        _record_crawl_budget_stop(
+            store, token, counters, deps.wall_clock, "before_planning"
+        )
         return False
     # The gate must run before any claim: a claimed submission that is then
     # abandoned would durably burn post_attempted evidence as SUBMIT_UNKNOWN.
@@ -2240,12 +2431,13 @@ def _submit(
         counters["submit_paused"] = counters.get("submit_paused", 0) + 1
         return False
 
-    def dispatch(job: Mapping[str, Any], crawls: Sequence[Mapping[str, Any]]) -> None:
+    def dispatch(job: Mapping[str, Any], crawls: Sequence[Mapping[str, Any]]) -> bool:
+        """Dispatch one durable intent; ``False`` means budget ran out first."""
         if not budget.can_start_heavy():
-            return
+            return False
         claim = store.claim_remote_submission(token, int(job["id"]))
         if claim is None:
-            return
+            return True
         store.renew_lease(token, max(1, budget.remaining() + budget.reserve_seconds))
         try:
             result = deps.submit_crawl(claim, crawls, budget.callback_timeout(config.external_timeout_seconds))
@@ -2254,35 +2446,48 @@ def _submit(
             # could have started; the next tick reclaims the same intent.
             store.release_remote_submission_claim(token, int(job["id"]), _safe_error(exc))
             counters["submit_not_attempted"] += 1
-            return
+            return True
         except Exception as exc:
             store.mark_submit_unknown(token, int(job["id"]), _safe_error(exc))
             counters["submit_unknown"] += 1
-            return
+            return True
         remote_identity = str(result.get("remote_identity") or result.get("task_id") or "")
         if not remote_identity:
             store.mark_submit_unknown(token, int(job["id"]), "submit response had no remote identity")
             counters["submit_unknown"] += 1
-            return
+            return True
         state = str(result.get("state", "SUBMITTED"))
         store.reconcile_remote_job(token, int(job["id"]), remote_identity=remote_identity, state=state, result=result)
         if state != "PRIORITY_PENDING":
             store.advance_crawl_work_for_job(token, int(job["id"]), state)
         counters["crawl_submitted"] += 1
+        return True
 
     # An interrupted tick may have committed its immutable intent and all
     # crawl bindings before it claimed POST dispatch. Resume that exact intent;
     # never rebuild a template or send a second logical job.
     for pending_intent in store.list_remote_jobs(token, states={"SUBMIT_INTENT"}):
         if not budget.can_start_heavy():
+            _record_crawl_budget_stop(
+                store, token, counters, deps.wall_clock, "before_dispatch"
+            )
             return False
         bound = store.crawl_work_for_job(int(pending_intent["id"]))
-        if bound:
-            dispatch(pending_intent, bound)
-    if deps.plan_crawl is None or not budget.can_start_heavy():
+        if bound and not dispatch(pending_intent, bound):
+            _record_crawl_budget_stop(
+                store, token, counters, deps.wall_clock, "during_dispatch"
+            )
+            return False
+    if deps.plan_crawl is None:
         return True
+    if not budget.can_start_heavy():
+        _record_crawl_budget_stop(
+            store, token, counters, deps.wall_clock, "before_planning"
+        )
+        return False
     store.renew_lease(token, max(1, budget.remaining() + budget.reserve_seconds))
     pending_anchor = deps.wall_clock().astimezone(UTC).isoformat(timespec="seconds")
+    pass_anchor = _crawl_anchor_utc(pending_anchor) or deps.wall_clock().astimezone(UTC)
     plans = deps.plan_crawl(eligible_items, budget.callback_timeout(config.external_timeout_seconds))
     # Phase 1: materialise the durable crawl intent for every proposal member.
     # This happens every pass (also while aggregation defers), so pending work
@@ -2292,12 +2497,18 @@ def _submit(
     ] = []
     for plan in plans:
         if not budget.can_start_heavy():
+            _record_crawl_budget_stop(
+                store, token, counters, deps.wall_clock, "during_materialize"
+            )
             return False
         crawls: list[Mapping[str, Any]] = []
         pending_members: list[CrawlMember] = []
         seen_crawl_ids: set[int] = set()
         for member in plan.members:
             if not budget.can_start_heavy():
+                _record_crawl_budget_stop(
+                    store, token, counters, deps.wall_clock, "during_materialize"
+                )
                 return False
             fingerprint = crawl_fingerprint(member.row, member.mall_key, config.business_date, member.backend_version)
             crawl = store.ensure_crawl_work(
@@ -2339,6 +2550,10 @@ def _submit(
         # include it in the same release decision using the durable source-row
         # snapshot captured by ensure_crawl_work.  This closes the stranding
         # path that used to leave crawl_work PENDING forever and block closeout.
+        # Historical rows from older versions may lack source_row_json; they
+        # are recovered from the current snapshot row or the durable crawl
+        # columns rather than raising and wedging the whole tick.
+        rows_by_identity = _eligible_crawl_rows_by_identity(eligible_items)
         for crawl in store.list_crawl_work(
             token, states={"PENDING", "RETRYABLE_FAILED"}
         ):
@@ -2347,22 +2562,26 @@ def _submit(
             crawl_id = int(crawl["id"])
             if crawl_id in seen_combined:
                 continue
-            raw_source = crawl.get("source_row_json")
-            source_row: Mapping[str, Any] | None = None
-            if raw_source:
-                try:
-                    decoded = json.loads(str(raw_source))
-                except (TypeError, ValueError):
-                    decoded = None
-                if isinstance(decoded, Mapping):
-                    source_row = decoded
+            source_row, source_origin = _crawl_orphan_source_row(
+                crawl, rows_by_identity
+            )
             if source_row is None:
-                # Fail closed and visible: a legacy/malformed pending row must
-                # not silently vanish from the planner.  No new path creates
-                # such a row; this protects pre-upgrade orphans.
+                # Unrecoverable legacy/malformed pending row: fail closed and
+                # visible.  Nothing silently vanishes from the planner.
                 raise ValueError(
-                    "deferred crawl work has no durable source row snapshot: crawl_id=%d"
+                    "deferred crawl work has no recoverable source row: crawl_id=%d"
                     % crawl_id
+                )
+            if source_origin == "current_snapshot":
+                counters["crawl_submit_orphan_source_row_missing"] = (
+                    counters.get("crawl_submit_orphan_source_row_missing", 0) + 1
+                )
+            elif source_origin == "durable_columns":
+                counters["crawl_submit_orphan_source_row_missing"] = (
+                    counters.get("crawl_submit_orphan_source_row_missing", 0) + 1
+                )
+                counters["crawl_submit_orphan_source_row_synthesized"] = (
+                    counters.get("crawl_submit_orphan_source_row_synthesized", 0) + 1
                 )
             seen_combined.add(crawl_id)
             combined_crawls.append(crawl)
@@ -2381,9 +2600,30 @@ def _submit(
             )
         if not combined_crawls:
             return True
+        historical_members = sum(
+            1
+            for crawl in combined_crawls
+            if (
+                (anchor := _crawl_anchor_utc(crawl.get("pending_since"))) is None
+                or anchor < pass_anchor
+            )
+        )
+        counters["crawl_submit_historical_members"] = historical_members
         reason = _crawl_submit_flush_reason(
             combined_crawls, deps.wall_clock().astimezone(UTC), config
         )
+        if reason == "same_tick":
+            # Same-tick is still the release decision; the label distinguishes
+            # rows that were already pending before this pass (older deploy /
+            # budget-short earlier tick) so monitoring can separate backlog
+            # drain from fresh same-pass work.  Both flush immediately.
+            if any(
+                _crawl_anchor_utc(crawl.get("pending_since")) is None
+                for crawl in combined_crawls
+            ):
+                reason = "age_unknown"
+            elif historical_members:
+                reason = "historical_pending"
         if reason is None:
             counters["crawl_submit_deferred_members"] = (
                 counters.get("crawl_submit_deferred_members", 0) + len(combined_crawls)
@@ -2394,7 +2634,52 @@ def _submit(
             counters["crawl_submit_pending_peak"] = max(
                 counters.get("crawl_submit_pending_peak", 0), len(combined_crawls)
             )
+            deferred_now = deps.wall_clock().astimezone(UTC)
+            deferred_ages = [
+                max(0.0, (deferred_now - anchor).total_seconds())
+                for anchor in (
+                    _crawl_anchor_utc(crawl.get("pending_since"))
+                    for crawl in combined_crawls
+                )
+                if anchor is not None and anchor <= deferred_now
+            ]
+            if deferred_ages:
+                counters["crawl_submit_deferred_oldest_age_seconds"] = max(
+                    counters.get("crawl_submit_deferred_oldest_age_seconds", 0),
+                    int(round(max(deferred_ages))),
+                )
+                counters["crawl_submit_oldest_pending_age_seconds"] = max(
+                    counters.get("crawl_submit_oldest_pending_age_seconds", 0),
+                    int(round(max(deferred_ages))),
+                )
             return True
+        flush_now = deps.wall_clock().astimezone(UTC)
+        waits_ms = [
+            int(round(max(0.0, (flush_now - anchor).total_seconds()) * 1000))
+            for anchor in (
+                _crawl_anchor_utc(crawl.get("pending_since"))
+                for crawl in combined_crawls
+            )
+            if anchor is not None and anchor <= flush_now
+        ]
+        counters["crawl_submit_wait_rows"] = len(waits_ms)
+        counters["crawl_submit_wait_sum_ms"] = sum(waits_ms)
+        counters["crawl_submit_wait_max_ms"] = max(waits_ms) if waits_ms else 0
+        # "Active aggregation wait" is the wait attributable to the cross-tick
+        # fill policy.  In same-tick mode (including historical/budget drains)
+        # the policy never holds work, so this is a real measured zero.  It is
+        # non-zero only for the explicit legacy opt-in mode.
+        policy_held = reason not in {"same_tick", "historical_pending", "age_unknown"}
+        counters["crawl_submit_active_aggregation_wait_rows"] = (
+            len(waits_ms) if policy_held else 0
+        )
+        counters["crawl_submit_active_aggregation_wait_sum_ms"] = (
+            sum(waits_ms) if policy_held else 0
+        )
+        counters["crawl_submit_active_aggregation_wait_max_ms"] = (
+            (max(waits_ms) if waits_ms else 0) if policy_held else 0
+        )
+        counters["crawl_submit_oldest_pending_age_seconds"] = 0
         counters["crawl_submit_flush_events"] = (
             counters.get("crawl_submit_flush_events", 0) + 1
         )
@@ -2458,6 +2743,9 @@ def _submit(
 
     for plan, pending_members, crawls in entries_to_dispatch:
         if not budget.can_start_heavy():
+            _record_crawl_budget_stop(
+                store, token, counters, deps.wall_clock, "before_dispatch"
+            )
             return False
         if deps.finalize_crawl_plan is None:
             # A full proposal is safe only when it already equals the durable
@@ -2475,13 +2763,20 @@ def _submit(
             # turn that local work into a durable remote intent once the tick
             # has crossed its heavy-work reserve; the next tick can reuse it.
             if not budget.can_start_heavy():
+                _record_crawl_budget_stop(
+                    store, token, counters, deps.wall_clock, "during_materialize"
+                )
                 return False
         job = store.prepare_remote_intent(
             token, plan.logical_key, plan.task_name, plan.payload_hash, mall_key=plan.mall_key,
             input_path=plan.input_path, result_path=plan.result_path, payload_json=plan.payload_json,
         )
         crawls = store.link_crawl_work_batch_to_remote_job(token, [int(crawl["id"]) for crawl in crawls], int(job["id"]))
-        dispatch(job, crawls)
+        if not dispatch(job, crawls):
+            _record_crawl_budget_stop(
+                store, token, counters, deps.wall_clock, "during_dispatch"
+            )
+            return False
     return True
 
 
@@ -3150,6 +3445,13 @@ def run_incremental_tick(
         # work, so a crash-window row is resolved on the very next tick.
         _reconcile_terminal_job_crawl_rows_or_record(store, token, counters)
         if config.runtime_budget_seconds == 0:
+            # A zero-budget pass never reaches _submit; record the crawl
+            # budget stop explicitly so the dashboard does not report a real 0
+            # for delayed pending work.  No submit capability remains untouched.
+            if deps.submit_crawl is not None:
+                _record_crawl_budget_stop(
+                    store, token, counters, deps.wall_clock, "before_planning"
+                )
             trace.append("checkpoint")
             backlog = _backlog(store, token)
             store.update_daily_metrics(token, counters)
@@ -3175,6 +3477,13 @@ def run_incremental_tick(
                 checked_job_ids=checked_remote_jobs,
             )
         if not budget.can_start_heavy():
+            # Opening harvest consumed the usable window before discovery/
+            # submit.  Ready/pending crawl work is budget-delayed; record it
+            # explicitly rather than leaving the budget counters at zero.
+            if deps.submit_crawl is not None:
+                _record_crawl_budget_stop(
+                    store, token, counters, deps.wall_clock, "before_planning"
+                )
             trace.append("checkpoint")
             backlog = _backlog(store, token)
             store.update_daily_metrics(token, counters)
@@ -3258,7 +3567,11 @@ def run_incremental_tick(
                 if available < MODEL_PHASE_RESERVE_SECONDS:
                     counters["model_reservation_short"] = 1
         trace.append("submit")
-        if pre_model_budget.can_start_heavy() and _submit(
+        # Always call _submit: it owns the explicit budget-stop accounting when
+        # pre_model_budget cannot start heavy (and is a no-op when no submit
+        # capability is wired).  The old outer ``can_start_heavy() and _submit``
+        # short-circuit made a budget-short skip look like a real zero delay.
+        if _submit(
             store, token, items, config, deps, pre_model_budget, counters
         ):
             counters["submit_pass_snapshot_id"] = snapshot_id or 0
