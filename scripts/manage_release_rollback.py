@@ -10,9 +10,13 @@ Operator runbook: ``docs/runbooks/RELEASE_ROLLBACK.md``.
 
 Safety contract
 ---------------
-* Rollback is **code-only** (``git reset --hard <rollback_target_sha>``).  It
-  NEVER restores / overwrites a SQLite database and NEVER replays remote
-  writes.  The database snapshot taken here is evidence only.
+* Rollback is **code-only** (``git reset --keep <rollback_target_sha>``).  Git
+  itself keeps uncommitted tracked changes on paths unchanged by the rollback
+  (including production's tracked ``.pyc`` files); if a local changed path
+  overlaps the rollback scope the command refuses before moving HEAD.  Before
+  and after SHA-256 fingerprints prove preservation.  It NEVER restores /
+  overwrites a SQLite database and NEVER replays remote writes.  The database
+  snapshot taken here is evidence only.
 * The strict HEAD guard is mandatory: precheck and execute refuse unless the
   current production HEAD equals the ``deployed_sha`` recorded in the release
   manifest (which is the final merge commit).  There is no bypass flag.
@@ -1391,7 +1395,7 @@ def create_backup(
                 "database_restore": "never",
                 "remote_writes": "never",
                 "head_guard": "strict_current_equals_deployed_sha",
-                "reset_command": "git reset --hard <rollback_target_sha>",
+                "reset_command": "git reset --keep <rollback_target_sha>",
                 "deletes_untracked": False,
             },
             "git": {
@@ -2386,6 +2390,9 @@ def execute_rollback(
 
     The database is never touched: the pre-execution sha256 of the live state DB
     is compared with the post-execution sha256 to prove nothing was overwritten.
+    ``git reset --keep`` preserves tracked local modifications on paths not
+    changed by the rollback; overlapping local changes are refused before any
+    mutation, and before/after SHA-256 fingerprints verify preservation.
     """
     precheck = run_precheck(
         backup_dir=backup_dir,
@@ -2456,12 +2463,105 @@ def execute_rollback(
             "live_state_db_sha256_before": live_before,
         }
     )
-    proc = _git(prod, "reset", "--hard", target, timeout=180)
+
+    # Use git reset --keep, not --hard: git itself updates only paths that
+    # changed between deployed and target and leaves uncommitted tracked
+    # modifications (production currently has modified tracked .pyc files)
+    # untouched.  If a local modification touches a path that differs between
+    # deployed and target, --keep aborts instead of overwriting it.  We also
+    # fingerprint the live modified set before/after so a concurrent change or
+    # unsuccessful rollback can never be reported as preserved.
+    def _local_tracked_fingerprints() -> dict[str, dict[str, Any]]:
+        items: dict[str, dict[str, Any]] = {}
+        for entry in _modified_entries(_status_entries(prod)):
+            rel = str(entry["path"])
+            source = prod / rel
+            if not _is_within(source, prod):
+                raise RollbackError("modified tracked path escapes production root")
+            if source.is_symlink():
+                raise RollbackError("modified tracked symlink is not supported for live preservation")
+            if source.is_file():
+                items[rel] = {
+                    "code": str(entry["code"]),
+                    "exists": True,
+                    "bytes": source.stat().st_size,
+                    "sha256": sha256_file(source),
+                }
+            elif source.exists():
+                raise RollbackError("modified tracked path is not a regular file")
+            else:
+                items[rel] = {
+                    "code": str(entry["code"]),
+                    "exists": False,
+                    "bytes": None,
+                    "sha256": None,
+                }
+        return items
+
+    local_before: dict[str, dict[str, Any]] = {}
+    try:
+        local_before = _local_tracked_fingerprints()
+        overlap: list[str] = []
+        for rel in sorted(local_before):
+            probe = _git(prod, "diff", "--quiet", current, target, "--", rel)
+            if probe.returncode == 1:
+                overlap.append(rel)
+            elif probe.returncode not in {0}:
+                raise RollbackError("failed to compare local modification with rollback scope")
+        if overlap:
+            record.update(
+                {
+                    "ok": False,
+                    "verdict": "REFUSED",
+                    "executed": False,
+                    "error_code": "LOCAL_MODIFICATION_IN_ROLLBACK_SCOPE",
+                    "overlapping_local_paths": overlap,
+                    "human_summary": [
+                        "REFUSED: local tracked changes overlap paths changed by this rollback; "
+                        "not overwriting operator changes"
+                    ],
+                }
+            )
+            return record
+    except (OSError, RollbackError) as exc:
+        record.update(
+            {
+                "ok": False,
+                "verdict": "REFUSED",
+                "executed": False,
+                "error_code": "LOCAL_MODIFICATION_FINGERPRINT_FAILED",
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        )
+        return record
+
+    proc = _git(prod, "reset", "--keep", target, timeout=180)
     record["git_returncode"] = proc.returncode
     record["git_stdout_tail"] = _decode(proc.stdout)[-2000:]
     record["git_stderr_tail"] = _decode(proc.stderr)[-2000:]
+    record["reset_mode"] = "keep"
     head_after = _resolve_commit(prod, "HEAD") or ""
     record["head_after"] = head_after
+    try:
+        local_after = _local_tracked_fingerprints()
+        local_preserved = local_after == local_before
+        local_error = None
+    except (OSError, RollbackError) as exc:
+        local_after = {}
+        local_preserved = False
+        local_error = f"{type(exc).__name__}: {exc}"
+    record["preserved_local_modifications"] = [
+        {
+            "path": rel,
+            "existed": bool(item["exists"]),
+            "sha256": item["sha256"],
+            "bytes": item["bytes"],
+        }
+        for rel, item in sorted(local_before.items())
+    ]
+    record["local_modifications_preserved"] = bool(local_preserved)
+    if local_error:
+        record["local_modification_check_error"] = local_error
     record["branch_after"] = _git_text(prod, "branch", "--show-current") if head_after else ""
     record["status_after"] = _decode(_git(prod, "status", "--short").stdout)
     live_after = _sha256_opt(live_db) if live_db else None
@@ -2484,12 +2584,18 @@ def execute_rollback(
         proc.returncode == 0
         and record["head_after_matches_target"]
         and record["database_untouched"]
+        and record["local_modifications_preserved"]
         and (not restart_dashboard_task or record["dashboard_restart"].get("restarted") is True)
         and (not health_url or record["dashboard_restart"].get("health_ok") is not False)
     )
     record["ok"] = bool(ok)
-    record["verdict"] = "ROLLED_BACK" if ok else "ROLLBACK_INCOMPLETE"
-    record["executed"] = True
+    record["executed"] = bool(proc.returncode == 0 and head_after == target)
+    if ok:
+        record["verdict"] = "ROLLED_BACK"
+    elif not record["executed"] and head_after == current:
+        record["verdict"] = "REFUSED"
+    else:
+        record["verdict"] = "ROLLBACK_INCOMPLETE"
     record["finished_at"] = _fmt_local(_now_local())
     record["finished_at_utc"] = _fmt_utc(_now_local())
     record.setdefault("human_summary", [])
@@ -2499,6 +2605,8 @@ def execute_rollback(
         f"  to:   {target} (head_after={head_after})",
         f"  database: untouched={record['database_untouched']} (sha256 before={live_before} after={live_after}); restore NEVER",
         f"  remote writes: NEVER",
+        f"  tracked local modifications preserved: {record['local_modifications_preserved']} "
+        f"({len(record['preserved_local_modifications'])} files fingerprinted; reset --keep)",
     ]
     # Evidence written after the manifest; precheck tolerates this filename.
     try:
@@ -3313,7 +3421,7 @@ def _build_parser() -> argparse.ArgumentParser:
     rollback.add_argument("--branch", default=None)
     rollback.add_argument("--runtime-root", default=None)
     rollback.add_argument("--strict-untracked", action="store_true")
-    rollback.add_argument("--execute", action="store_true", help="actually run git reset --hard <target>")
+    rollback.add_argument("--execute", action="store_true", help="actually run git reset --keep <target>")
     rollback.add_argument("--restart-dashboard-task", default=None)
     rollback.add_argument("--health-url", default=None)
     rollback.add_argument("--health-timeout", type=float, default=90.0)

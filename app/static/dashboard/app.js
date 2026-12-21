@@ -2053,10 +2053,10 @@
     add("模型：当日请求 / 成功 / 失败", modelAvail ? `${perfVal(m.requests)} / ${perfVal(m.success)} / ${perfVal(m.failed)}` : "暂无数据");
     add("模型：配置并发上限（产品硬上限，非实际在途）", perfVal(conc.configured_cap !== undefined ? conc.configured_cap : cfg.effective_concurrency));
     add("模型：本 tick 本地已派发未结算峰值（非服务商并发）", modelAvail ? perfVal(tick.model_max_inflight !== undefined ? tick.model_max_inflight : conc.local_dispatched_unsettled_peak_latest_tick) : "暂无数据");
-    add("模型：客户端观测 HTTP 区间重叠峰值（非服务商并发）", modelAvail ? perfVal(m.peak_inflight) : "暂无数据");
-    add("模型：客户端观测平均在途（活跃时段 / 全时段）", modelAvail ? `${perfVal(m.avg_concurrency)} / ${perfVal(m.avg_concurrency_window)}` : "暂无数据");
+    add("模型：客户端日志估算 HTTP 区间重叠峰值（非服务商并发）", modelAvail ? perfVal(m.peak_inflight) : "暂无数据");
+    add("模型：客户端日志估算平均在途（活跃时段 / 全时段）", modelAvail ? `${perfVal(m.avg_concurrency)} / ${perfVal(m.avg_concurrency_window)}` : "暂无数据");
     add("模型：完成吞吐 QPS（活跃时段 / 全时段）", modelAvail ? `${perfVal(m.qps)} / ${perfVal(m.qps_window)} 次/秒` : "暂无数据");
-    add("模型并发口径", "配置上限=产品/策略硬上限；本 tick 本地派发峰值=已派发未结算批次（含 gate 等待）；客户端区间重叠峰值=HTTP 在途；服务商侧真实并发=未知（不可本地观测）");
+    add("模型并发口径", "配置上限=产品/策略硬上限；本 tick 本地派发峰值=已派发未结算批次（含 gate 等待）；客户端日志估算峰值=以完成日志 ts 减 duration_ms 回推区间重叠（非起止计时实测）；服务商侧真实并发=未知（不可本地观测）");
     add("模型：响应耗时 P50 / P95 / P99", modelAvail ? perfLatency(m.latency_ms, ["p50_ms", "p95_ms", "p99_ms"]) : "暂无数据");
     add("模型：槽位等待 P95 / 最大（客户端 gate）", perfLatency(wait, ["p95_ms", "max_ms"]));
     add("模型：429 / 重试 / 超时", modelAvail ? `${perfVal(m.rate_limited)} / ${perfVal(m.retried_calls)} / ${perfVal(m.timeouts)}` : "暂无数据");

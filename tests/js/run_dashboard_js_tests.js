@@ -157,8 +157,8 @@ function test_performance_view_seams() {
   check("perf: configured cap / local dispatched peak / client overlap peak are distinct",
     byLabel["模型：配置并发上限（产品硬上限，非实际在途）"] === "256" &&
     byLabel["模型：本 tick 本地已派发未结算峰值（非服务商并发）"] === "7" &&
-    byLabel["模型：客户端观测 HTTP 区间重叠峰值（非服务商并发）"] === "2");
-  check("perf: client avg in-flight active/whole window", byLabel["模型：客户端观测平均在途（活跃时段 / 全时段）"] === "1.5 / 0.75");
+    byLabel["模型：客户端日志估算 HTTP 区间重叠峰值（非服务商并发）"] === "2");
+  check("perf: client avg in-flight active/whole window", byLabel["模型：客户端日志估算平均在途（活跃时段 / 全时段）"] === "1.5 / 0.75");
   check("perf: active and whole-window QPS both explicit", byLabel["模型：完成吞吐 QPS（活跃时段 / 全时段）"] === "3 / 1.5 次/秒");
   check("perf: concurrency caveat is rendered", (byLabel["模型并发口径"] || "").includes("服务商侧真实并发=未知"));
   check("perf: zero is 0", byLabel["模型：429 / 重试 / 超时"] === "1 / 1 / 0");

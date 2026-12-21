@@ -294,9 +294,15 @@ def _model_section(
         "client_observed_http_overlap_peak_business_day": peak_inflight,
         "client_observed_http_overlap_definition": (
             "当日 model_call_audit.jsonl 每条 model_call 的 [ts-duration_ms, ts] 区间重叠最大值；"
-            "客户端观测到的 HTTP 调用在途峰值（不含 gate 槽位等待，也不含未完成/跨目录调用），"
+            "这是从客户端审计日志回推的近似 HTTP 区间重叠峰值：ts 在释放槽位后写入且通常只有秒精度，"
+            "并非独立起止计时器实测（不含 gate 槽位等待，也不含未完成/跨目录调用），"
             "可能低于本地派发峰值，也可能因多进程/探针记录高于单个 tick。"
         ),
+        "client_observed_http_overlap_estimation": {
+            "method": "interval_sweep_of_completed_log_ts_minus_duration_ms",
+            "true_request_start_end_timer": False,
+            "log_timestamp_resolution_note": "秒精度，位于释放槽位之后",
+        },
         "client_observed_avg_inflight_active_window": avg_concurrency,
         "client_observed_avg_inflight_whole_window": avg_concurrency_window,
         "active_window_qps": qps,
@@ -306,7 +312,7 @@ def _model_section(
         "provider_side_note": "服务商真实并发/授权配额无法由本地计数证明，保持未知（None），不得展示为并发事实。",
         "note": (
             "三个不同口径：配置上限（策略/产品上限）≠ 本 tick 本地已派发未结算峰值 ≠ "
-            "客户端 HTTP 区间重叠峰值；服务商侧并发不可观测。"
+            "客户端日志估算的 HTTP 区间重叠峰值（非严格起止计时实测）；服务商侧并发不可观测。"
         ),
     }
 
@@ -375,7 +381,7 @@ def _model_section(
             "requests/latency/concurrency/QPS 来自当日 model_call_audit.jsonl；"
             "latest_tick 是最近一次 tick/closeout 的本地计数，不能当日累计使用；"
             "configured 是产品/策略上限，不是服务商授权配额，也不是实际在途；"
-            "peak_inflight/平均在途是客户端观测的 HTTP 调用区间重叠，"
+            "peak_inflight/平均在途是客户端日志回推的 HTTP 区间重叠估算（ts 后置且秒精度，非独立起止计时实测），"
             "local_dispatched_unsettled_peak 是本地已派发未结算批次峰值（含 gate 等待），"
             "服务商真实并发不可观测（None）。"
         ),
@@ -1915,7 +1921,7 @@ def _bottleneck_text(
                 f"当前积压在 MODEL：仍有 {model_pending} 条未完成；"
                 f"配置并发上限 {configured if configured is not None else '暂无数据'}（产品/策略硬上限，不是服务商配额或实际在途）；"
                 f"最近一次 tick 本地已派发未结算峰值 {local_peak if local_peak is not None else '暂无数据'} 个（本地调度计数）；"
-                f"客户端观测 HTTP 区间重叠峰值 {overlap_peak if overlap_peak is not None else '暂无数据'}、"
+                f"客户端日志估算 HTTP 区间重叠峰值 {overlap_peak if overlap_peak is not None else '暂无数据'}、"
                 f"活跃时段平均在途 {avg if avg is not None else '暂无数据'}、"
                 f"完成吞吐 {qps if qps is not None else '暂无数据'} 次/秒。"
                 "若客户端在途低于配置上限，瓶颈通常在请求耗时、gate 槽位等待或上游限流；本地计数不能证明服务商实际并发。"

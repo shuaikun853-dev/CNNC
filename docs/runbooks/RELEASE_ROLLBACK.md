@@ -9,8 +9,11 @@
 
 - 本文是**操作员（lead）执行手册**：备份、`precheck`、`rollback --execute`、重启只读 Dashboard 任务
   都属于生产动作，必须由 lead 在获得本次发布授权后执行；其他 agent 只读/离线演练。
-- 严禁提交、推送、强推、amend 或清理生产工作区未跟踪文件。`rollback --execute` 只执行
-  `git reset --hard <rollback_target_sha>`，不执行 `git clean`，不触碰 `runtime/` 数据。
+- 严禁提交、推送、强推、amend 或清理生产工作区未跟踪文件。`rollback --execute` 使用
+  `git reset --keep <rollback_target_sha>`：git 仅更新部署版本到目标版本之间有差异的路径，
+  对未提交的 tracked 修改（生产现有 5 个 `.pyc`）原样保留；若本地修改正好重叠回滚会改的路径，
+  则在移动 HEAD 前拒绝并记录 `LOCAL_MODIFICATION_IN_ROLLBACK_SCOPE`。执行前后逐文件 SHA-256
+  指纹必须一致；不执行 `git clean`，不触碰 `runtime/` 数据。拒绝/校验失败绝不宣称为成功。
 - 任何 HEAD 变化（最终 merge 更新、文档提交、重新发布）后，必须重新生成备份/清单并重跑
   `precheck`；旧清单只对生成时记录的 `deployed_sha`/tree 有效，**不得**用旧清单对新 HEAD 回滚。
 - 输出目录必须在 E:；不得预创建备份目录；不得把 stdout 重定向进即将生成的备份目录
@@ -118,6 +121,8 @@ merge 前演练（当前候选工作区有未提交改动时）：加 `--candida
 1. `ROLLBACK_EXECUTED.json`：`ok=true`、`head_after==066c40d...`、`head_after_matches_target=true`、
    `database_untouched=true`、`database_restore="NEVER"`、`remote_writes="NEVER"`。
 2. `git -C $prod rev-parse HEAD` 等于 `$target`；`git status --short` 符合预期（无未跟踪文件被清理）。
+   `ROLLBACK_EXECUTED.json` 的 `local_modifications_preserved=true`，
+   `preserved_local_modifications[]` 列出每个保留文件及 SHA-256，须与回滚前逐字节一致。
 3. 对比执行记录中的 `live_state_db_sha256_before/after`：必须相同；抽查回滚后写入的业务数据仍在库中
    （数据库未被备份覆盖）。备份内 `sqlite/state.sqlite3` 仅作证据。
 4. 若重启了只读 Dashboard：`dashboard_restart.restarted=true` 且 `health_ok=true`；否则运行中的 Dashboard

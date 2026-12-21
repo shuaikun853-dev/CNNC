@@ -1087,6 +1087,75 @@ def test_rollback_execute_refuses_tampered_backup(seeded):
     assert not (backup / "ROLLBACK_EXECUTED.json").exists()
 
 
+def test_rollback_execute_restores_tracked_local_modifications_byte_for_byte(tmp_path):
+    """A code rollback must not destroy the operator's tracked working changes."""
+    repo, base, deployed = _seed_repo(tmp_path)
+    unchanged = repo / "tests" / "test_smoke.py"
+    local_unchanged = (
+        "def test_smoke():\n    assert True\n\n"
+        "# operator local modification on a path unchanged by rollback\n"
+    )
+    unchanged.write_text(local_unchanged, encoding="utf-8")
+    pyc = repo / "app" / "__pycache__" / "fixture.cpython-314.pyc"
+    pyc.write_bytes(b"LOCAL-PYC-BEFORE-BACKUP")
+    backup, _result = _create_backup(tmp_path, repo, base, deployed)
+
+    # Volatile .pyc drift after backup is allowed by precheck; rollback must
+    # preserve the current live bytes, not the older backup copy nor target.
+    live_pyc = b"LOCAL-PYC-AFTER-BACKUP"
+    pyc.write_bytes(live_pyc)
+    unchanged_sha = _sha(unchanged)
+    pyc_sha = _sha(pyc)
+
+    record = mrr.execute_rollback(
+        backup_dir=backup,
+        prod_root=repo,
+        task_collector=_fake_states,
+        process_collector=lambda: [],
+    )
+
+    assert record["ok"] is True, record.get("precheck", {}).get("failures")
+    assert record["executed"] is True
+    assert record["head_after"] == base
+    assert unchanged.read_text(encoding="utf-8") == local_unchanged
+    assert _sha(unchanged) == unchanged_sha
+    assert pyc.read_bytes() == live_pyc
+    assert _sha(pyc) == pyc_sha
+    assert record["local_modifications_preserved"] is True
+    preserved = {item["path"]: item["sha256"] for item in record["preserved_local_modifications"]}
+    assert preserved["tests/test_smoke.py"] == unchanged_sha
+    assert preserved["app/__pycache__/fixture.cpython-314.pyc"] == pyc_sha
+    assert record["reset_mode"] == "keep"
+    assert "tests/test_smoke.py" in record["status_after"]
+    assert "app/__pycache__/fixture.cpython-314.pyc" in record["status_after"]
+    executed = json.loads((backup / "ROLLBACK_EXECUTED.json").read_text(encoding="utf-8"))
+    assert executed["local_modifications_preserved"] is True
+
+
+def test_rollback_execute_refuses_local_change_overlapping_changed_path(tmp_path):
+    """reset --keep must refuse instead of overwriting a local source change."""
+    repo, base, deployed = _seed_repo(tmp_path)
+    service = repo / "app" / "service.py"
+    local_text = "VALUE = 42  # local change overlaps path changed by rollback\n"
+    service.write_text(local_text, encoding="utf-8")
+    backup, _result = _create_backup(tmp_path, repo, base, deployed)
+
+    record = mrr.execute_rollback(
+        backup_dir=backup,
+        prod_root=repo,
+        task_collector=_fake_states,
+        process_collector=lambda: [],
+    )
+
+    assert record["ok"] is False
+    assert record["executed"] is False
+    assert record["verdict"] == "REFUSED"
+    assert record["error_code"] == "LOCAL_MODIFICATION_IN_ROLLBACK_SCOPE"
+    assert record["overlapping_local_paths"] == ["app/service.py"]
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == deployed
+    assert service.read_text(encoding="utf-8") == local_text
+
+
 def test_rollback_execute_refuses_active_writer_lock(seeded):
     repo = seeded["repo"]
     backup = seeded["backup"]
