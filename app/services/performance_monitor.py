@@ -27,6 +27,13 @@ from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
+from app.services.closeout_timings import (
+    closeout_history_totals,
+    closeout_stored_totals_are_trusted,
+    closeout_timings_path,
+    load_timings,
+    materialization_timings_path,
+)
 from app.services.incremental_audit_runtime import runtime_paths
 
 PERFORMANCE_SCHEMA_VERSION = 1
@@ -37,6 +44,11 @@ _TERMINAL_REMOTE_STATES = frozenset({"COMPLETED", "MANUAL_REQUIRED", "SUPERSEDED
 _REMOTE_ERROR_STATES = frozenset(
     {"SUBMIT_UNKNOWN", "MANUAL_REQUIRED", "RECOVERY_EXHAUSTED", "RECOVERY_MANUAL"}
 )
+# Provenance already written by the existing auth ledger
+# (scripts/cnnc_auth_core.py: refresh() -> exchange browser/http;
+#  publish_manual_token() -> exchange manual-portal/browser-import).
+_AUTO_AUTH_EXCHANGES = frozenset({"browser", "http"})
+_MANUAL_AUTH_EXCHANGES = frozenset({"manual-portal", "browser-import"})
 
 
 # ---------------------------------------------------------------------------
@@ -265,9 +277,44 @@ def _model_section(
 
     latest_peak = _int(status_metrics.get("model_max_inflight"))
     configured = _int(config.get("effective_concurrency")) if config else None
+    configured_cap = configured
+    if configured_cap is None:
+        configured_cap = _int(config.get("hard_ceiling")) if config else None
     provider_quota = config.get("provider_quota") if isinstance(config, Mapping) else None
     if "provider_quota" not in config:
         provider_quota = None
+    concurrency = {
+        "configured_cap": configured_cap,
+        "configured_cap_source": "model_effective_config.effective_concurrency（产品/策略硬上限，不是服务商实际配额，也不是实际在途）",
+        "local_dispatched_unsettled_peak_latest_tick": latest_peak,
+        "local_dispatched_unsettled_definition": (
+            "最近一次 tick 内已派发到 worker、尚未结算的批次最大数量（len(inflight) 峰值）；"
+            "包含等待 gate 槽位/worker 调度的批次，是本地调度计数，不是服务商服务端并发。"
+        ),
+        "client_observed_http_overlap_peak_business_day": peak_inflight,
+        "client_observed_http_overlap_definition": (
+            "当日 model_call_audit.jsonl 每条 model_call 的 [ts-duration_ms, ts] 区间重叠最大值；"
+            "这是从客户端审计日志回推的近似 HTTP 区间重叠峰值：ts 在释放槽位后写入且通常只有秒精度，"
+            "并非独立起止计时器实测（不含 gate 槽位等待，也不含未完成/跨目录调用），"
+            "可能低于本地派发峰值，也可能因多进程/探针记录高于单个 tick。"
+        ),
+        "client_observed_http_overlap_estimation": {
+            "method": "interval_sweep_of_completed_log_ts_minus_duration_ms",
+            "true_request_start_end_timer": False,
+            "log_timestamp_resolution_note": "秒精度，位于释放槽位之后",
+        },
+        "client_observed_avg_inflight_active_window": avg_concurrency,
+        "client_observed_avg_inflight_whole_window": avg_concurrency_window,
+        "active_window_qps": qps,
+        "whole_window_qps": qps_window,
+        "provider_side_concurrency": None,
+        "provider_side_status": "unobservable_from_client",
+        "provider_side_note": "服务商真实并发/授权配额无法由本地计数证明，保持未知（None），不得展示为并发事实。",
+        "note": (
+            "三个不同口径：配置上限（策略/产品上限）≠ 本 tick 本地已派发未结算峰值 ≠ "
+            "客户端日志估算的 HTTP 区间重叠峰值（非严格起止计时实测）；服务商侧并发不可观测。"
+        ),
+    }
 
     return {
         "available": available,
@@ -287,6 +334,11 @@ def _model_section(
         "avg_concurrency": avg_concurrency,
         "avg_concurrency_window": avg_concurrency_window,
         "peak_inflight": peak_inflight,
+        "client_observed_http_overlap_peak": peak_inflight,
+        "client_observed_avg_inflight_active_window": avg_concurrency,
+        "client_observed_avg_inflight_whole_window": avg_concurrency_window,
+        "active_window_qps": qps,
+        "whole_window_qps": qps_window,
         "qps": qps,
         "qps_window": qps_window,
         "active_seconds": _round(active_seconds),
@@ -306,7 +358,9 @@ def _model_section(
             "model_persist_batches": _int(status_metrics.get("model_persist_batches")),
             "model_claim_ms": _int(status_metrics.get("model_claim_ms")),
             "model_complete_ms": _int(status_metrics.get("model_complete_ms")),
+            "local_dispatched_unsettled_peak": latest_peak,
         },
+        "concurrency": concurrency,
         "configured": {
             "scope": "configured",
             "effective_concurrency": configured,
@@ -325,8 +379,11 @@ def _model_section(
         },
         "note": (
             "requests/latency/concurrency/QPS 来自当日 model_call_audit.jsonl；"
-            "latest_tick 是最近一次 tick/closeout 的计数，不能当日累计使用；"
-            "configured 是产品/策略上限，不是服务商授权配额，也不是实际在途。"
+            "latest_tick 是最近一次 tick/closeout 的本地计数，不能当日累计使用；"
+            "configured 是产品/策略上限，不是服务商授权配额，也不是实际在途；"
+            "peak_inflight/平均在途是客户端日志回推的 HTTP 区间重叠估算（ts 后置且秒精度，非独立起止计时实测），"
+            "local_dispatched_unsettled_peak 是本地已派发未结算批次峰值（含 gate 等待），"
+            "服务商真实并发不可观测（None）。"
         ),
     }
 
@@ -389,6 +446,10 @@ def _auth_section(
     state_path: Path,
 ) -> dict[str, Any]:
     events: Counter[str] = Counter()
+    exchange_counts: Counter[str] = Counter()
+    auto_recovery = 0
+    manual_recovery = 0
+    unknown_recovery = 0
     ledger_available = ledger_path.is_file()
     malformed = 0
     if ledger_available:
@@ -408,7 +469,23 @@ def _auth_section(
                     moment = _parse_ts(record.get("ts"))
                     if moment is None or moment.astimezone(_SHANGHAI).date().isoformat() != business_date:
                         continue
-                    events[str(record.get("event") or "UNKNOWN")] += 1
+                    event_name = str(record.get("event") or "UNKNOWN")
+                    events[event_name] += 1
+                    if event_name == "CNNC_AUTH_REFRESHED":
+                        # Provenance is written by the existing auth ledger:
+                        # auto refresh   -> exchange in {"browser", "http"}
+                        # manual relogin -> exchange in {"manual-portal", "browser-import"}
+                        # historic rows without exchange stay unknown; never guessed.
+                        raw_exchange = record.get("exchange")
+                        exchange = str(raw_exchange).strip().lower() if raw_exchange else ""
+                        if exchange:
+                            exchange_counts[exchange] += 1
+                        if exchange in _AUTO_AUTH_EXCHANGES:
+                            auto_recovery += 1
+                        elif exchange in _MANUAL_AUTH_EXCHANGES:
+                            manual_recovery += 1
+                        else:
+                            unknown_recovery += 1
         except OSError:
             ledger_available = False
     state: dict[str, Any] = {}
@@ -420,6 +497,7 @@ def _auth_section(
                     key: raw_state.get(key)
                     for key in (
                         "last_status",
+                        "source",
                         "obtained_at",
                         "last_refresh_at",
                         "last_failure_at",
@@ -434,16 +512,40 @@ def _auth_section(
     refreshed = events.get("CNNC_AUTH_REFRESHED", 0)
     manual_required = events.get("SSO_LOGIN_REQUIRED", 0)
     abnormal = sum(count for name, count in events.items() if name != "CNNC_AUTH_REFRESHED")
+    recovery_counts = {
+        "auto": auto_recovery if ledger_available else None,
+        "manual": manual_recovery if ledger_available else None,
+        "unknown": unknown_recovery if ledger_available else None,
+        "total": refreshed if ledger_available else None,
+        "scope": "business_day",
+        "classification_basis": "ledger CNNC_AUTH_REFRESHED.exchange",
+    }
     return {
         "available": ledger_available or bool(state),
         "scope": "business_day",
         "ledger_events": dict(events),
         "malformed_lines": malformed,
-        "auto_refresh_success": refreshed if ledger_available else None,
+        # Legacy field name kept for consumers; after provenance
+        # classification it counts only auto-refresh publications.
+        "auto_refresh_success": auto_recovery if ledger_available else None,
+        "refresh_success_total": refreshed if ledger_available else None,
+        "recovery_counts": recovery_counts,
+        "recovery_by_exchange": dict(exchange_counts) if ledger_available else None,
+        "recovery_source_map": {
+            "auto": sorted(_AUTO_AUTH_EXCHANGES),
+            "manual": sorted(_MANUAL_AUTH_EXCHANGES),
+            "unknown": "历史事件缺少 exchange 或 exchange 不在已知集合（不猜测来源）",
+        },
         "manual_login_required_events": manual_required if ledger_available else None,
         "auth_exception_events": abnormal if ledger_available else None,
         "current": state or None,
-        "note": "认证事件按上海业务日从脱敏 ledger 统计（CNNC_AUTH_REFRESHED 含自动刷新与人工登录后的发布，ledger 不能单独区分）；状态来自 cnnc_auth_state.json（不含 token）。",
+        "note": (
+            "认证事件按上海业务日从脱敏 ledger 统计。恢复按 CNNC_AUTH_REFRESHED.exchange 分类："
+            "browser/http=自动刷新恢复，manual-portal/browser-import=人工登录/人工导入后恢复；"
+            "缺少 exchange 的历史事件计入‘来源未知’，绝不猜测；"
+            "SSO_LOGIN_REQUIRED 只是需要人工登录的事件，不等于已恢复。"
+            "状态来自 cnnc_auth_state.json（不含 token）。"
+        ),
     }
 
 
@@ -456,16 +558,24 @@ def _zhaoshang_section(
     connection: sqlite3.Connection | None,
     run_id: int | None,
     status_metrics: Mapping[str, Any],
+    *,
+    jobs: Sequence[sqlite3.Row] | None = None,
+    crawls: Sequence[sqlite3.Row] | None = None,
 ) -> dict[str, Any]:
-    jobs: list[sqlite3.Row] = []
-    crawls: list[sqlite3.Row] = []
-    if connection is not None and run_id is not None:
-        jobs = connection.execute(
-            "SELECT * FROM remote_jobs WHERE run_id=?", (run_id,)
-        ).fetchall()
-        crawls = connection.execute(
-            "SELECT * FROM crawl_work WHERE run_id=?", (run_id,)
-        ).fetchall()
+    if jobs is None or crawls is None:
+        loaded_jobs: list[sqlite3.Row] = []
+        loaded_crawls: list[sqlite3.Row] = []
+        if connection is not None and run_id is not None:
+            loaded_jobs = connection.execute(
+                "SELECT * FROM remote_jobs WHERE run_id=?", (run_id,)
+            ).fetchall()
+            loaded_crawls = connection.execute(
+                "SELECT * FROM crawl_work WHERE run_id=?", (run_id,)
+            ).fetchall()
+        jobs = loaded_jobs if jobs is None else jobs
+        crawls = loaded_crawls if crawls is None else crawls
+    jobs = list(jobs)
+    crawls = list(crawls)
     states = Counter(str(job["state"]) for job in jobs)
     linked = [row for row in crawls if row["remote_job_id"] is not None]
     linked_by_job: dict[int, int] = defaultdict(int)
@@ -482,16 +592,41 @@ def _zhaoshang_section(
         if str(job["state"]) in _REMOTE_ERROR_STATES
         or (job["error_text"] and str(job["state"]) != "COMPLETED")
     )
+    jobs_by_id = {int(job["id"]): job for job in jobs}
     waits: list[float] = []
+    unknown_submit_wait_rows = 0
     for row in linked:
-        pending = _parse_ts(row["pending_since"] if "pending_since" in row.keys() else None)
-        job = next((j for j in jobs if int(j["id"]) == int(row["remote_job_id"])), None)
-        if pending is None or job is None:
-            continue
-        created = _parse_ts(job["created_at"])
-        if created is None or created < pending:
+        raw_pending = row["pending_since"] if "pending_since" in row.keys() else None
+        pending = _parse_ts(raw_pending)
+        job = jobs_by_id.get(int(row["remote_job_id"]))
+        created = _parse_ts(job["created_at"]) if job is not None else None
+        if pending is None or created is None or created < pending:
+            # Historical rows without the pending_since anchor, or a clock
+            # inversion, are unknown -- never treated as a zero-second wait.
+            unknown_submit_wait_rows += 1
             continue
         waits.append((created - pending).total_seconds())
+    now = datetime.now(UTC)
+    pending_crawl_rows = [
+        row
+        for row in crawls
+        if str(row["state"]) in {"PENDING", "RETRYABLE_FAILED"}
+    ]
+    pending_ages: list[float] = []
+    pending_anchor_missing = 0
+    for row in pending_crawl_rows:
+        raw_pending = row["pending_since"] if "pending_since" in row.keys() else None
+        pending = _parse_ts(raw_pending)
+        if pending is None or pending > now:
+            pending_anchor_missing += 1
+            continue
+        pending_ages.append((now - pending).total_seconds())
+    if pending_ages:
+        oldest_pending_wait = _round(max(pending_ages))
+    elif not pending_crawl_rows:
+        oldest_pending_wait = 0.0
+    else:
+        oldest_pending_wait = None
     harvest_elapsed = [
         float(job["harvest_elapsed_seconds"])
         for job in jobs
@@ -526,6 +661,31 @@ def _zhaoshang_section(
             "p95": _round(_percentile(waits, 0.95)) if waits else None,
             "max": _round(max(waits)) if waits else None,
         },
+        "eligible_to_submit_wait_seconds": {
+            "scope": "business_day",
+            "available": bool(waits),
+            "count": len(waits),
+            "avg": _round(sum(waits) / len(waits)) if waits else None,
+            "p95": _round(_percentile(waits, 0.95)) if waits else None,
+            "max": _round(max(waits)) if waits else None,
+            # Submitted rows whose pending_since anchor or task created_at is
+            # missing/unparseable (historical pending_since migration).
+            "unknown_anchor_rows": unknown_submit_wait_rows,
+            "note": "已提交 crawl 行：pending_since（最早可提交）→ remote_jobs.created_at（任务落盘）；含规划与显式预算延迟，旧行缺锚点时不计入且单列 unknown_anchor_rows。",
+        },
+        "pending_wait": {
+            "scope": "live_read",
+            "available": connection is not None,
+            "as_of": now.isoformat(timespec="seconds"),
+            "pending_rows": len(pending_crawl_rows),
+            "rows_with_anchor": len(pending_ages),
+            "rows_missing_anchor": pending_anchor_missing,
+            "oldest_pending_wait_seconds": oldest_pending_wait,
+            "note": (
+                "实时只读：当前 state 为 PENDING/RETRYABLE_FAILED 的 crawl_work 行距 pending_since 的最长等待；"
+                "没有 pending 行=0（真实零）；有 pending 行但全部缺锚点=None（未知）。"
+            ),
+        },
         "latest_tick": {
             "scope": "latest_tick",
             "peak_read_inflight": _int(status_metrics.get("harvest_read_peak_inflight")),
@@ -536,7 +696,7 @@ def _zhaoshang_section(
             "harvest_swept": _int(status_metrics.get("harvest_swept")),
             "harvest_batches": _int(status_metrics.get("harvest_batches")),
         },
-        "note": "任务数/任务大小/状态来自当日 SQLite；排队等待=最早可提交时间到任务落盘；并发和回收耗时为最近一次 tick 的计数器。",
+        "note": "任务数/任务大小/状态来自当日 SQLite；排队等待=最早可提交时间到任务落盘；并发和回收耗时为最近一次 tick 的计数器；缺 pending_since 的历史行按未知处理。",
     }
 
 
@@ -633,6 +793,9 @@ def _business_section(
     counts = status.get("counts") or {}
     final = status.get("final") or {}
     blockers = final.get("blocker_summary") or {}
+    run_level_blockers = final.get("run_level_blocker_summary") or {}
+    readiness = final.get("readiness") if isinstance(final.get("readiness"), Mapping) else {}
+    scope = final.get("scope") if isinstance(final.get("scope"), Mapping) else {}
     run_span = None
     if run is not None:
         created = _parse_ts(run["created_at"])
@@ -646,6 +809,21 @@ def _business_section(
         "detail_completed": _int((status.get("detail") or {}).get("completed")),
         "model_completed": _int((status.get("model") or {}).get("completed")),
         "backlog": _int(final.get("computed_pending")),
+        "backlog_scope": dict(scope) if scope else {
+            "basis": "run_level_fallback",
+            "deduplicated": False,
+        },
+        "run_level_backlog": _int(final.get("run_level_pending")),
+        "run_level_blockers": {
+            key: value
+            for key, value in run_level_blockers.items()
+            if isinstance(value, (int, float)) and value
+        }
+        if run_level_blockers
+        else None,
+        "readiness_ready": (
+            bool(readiness.get("ready")) if "ready" in readiness else None
+        ),
         "blockers": {key: value for key, value in blockers.items() if isinstance(value, (int, float)) and value},
         "failed_customer_link_rows": _int(final.get("failed_customer_link_rows")),
         "missing_page_price_rows": _int(final.get("missing_page_price_rows")),
@@ -658,10 +836,983 @@ def _business_section(
             "model": _stage_span_seconds(connection, int(run["id"]) if run is not None else None, "MODEL"),
         },
         "unavailable": [
-            "收口耗时",
-            "Excel生成耗时",
             "完整处理耗时（run_span_seconds 含空闲等待，仅作跨度参考）",
         ],
+    }
+
+
+# ---------------------------------------------------------------------------
+# closeout / Excel / manifest timings (durable sidecars)
+# ---------------------------------------------------------------------------
+
+
+def _closeout_section(run_dir: Path) -> dict[str, Any]:
+    path = closeout_timings_path(run_dir)
+    document = load_timings(path)
+    available = isinstance(document, Mapping)
+    aggregate = document.get("aggregate") if available else None
+    latest = document.get("latest") if available else None
+    runs = document.get("runs") if available else None
+    latest_map = latest if isinstance(latest, Mapping) else None
+    aggregate_map = aggregate if isinstance(aggregate, Mapping) else None
+    history = [dict(item) for item in runs if isinstance(item, Mapping)] if isinstance(runs, list) else []
+
+    single = {
+        "scope": "latest_closeout_command",
+        "available": latest_map is not None,
+        "started_at": latest_map.get("started_at") if latest_map else None,
+        "ended_at": latest_map.get("ended_at") if latest_map else None,
+        "elapsed_seconds": _num(latest_map.get("elapsed_seconds")) if latest_map else None,
+        "outcome": latest_map.get("outcome") if latest_map else None,
+        "passes": _int(latest_map.get("passes")) if latest_map else None,
+        "materialized": bool(latest_map.get("materialized")) if latest_map else None,
+        "blocked_type": latest_map.get("blocked_type") if latest_map else None,
+        "wall_budget_seconds": _num(latest_map.get("wall_budget_seconds")) if latest_map else None,
+        "materialization_total_ms": _num(latest_map.get("materialization_total_ms")) if latest_map else None,
+    }
+    history_totals = closeout_history_totals(history)
+    if closeout_stored_totals_are_trusted(aggregate_map, history=history):
+        stored_count = _int(aggregate_map.get("count"))
+        stored_min = _num(aggregate_map.get("elapsed_seconds_min"))
+        daily = {
+            "scope": "business_day",
+            "available": True,
+            "count": stored_count,
+            "elapsed_seconds": _num(aggregate_map.get("elapsed_seconds_total")),
+            "avg_seconds": _num(aggregate_map.get("elapsed_seconds_avg")),
+            "max_seconds": _num(aggregate_map.get("elapsed_seconds_max")),
+            "min_seconds": stored_min if stored_min is not None else history_totals["min"],
+            "passes": _int(aggregate_map.get("passes_total")),
+            "materialized_count": _int(aggregate_map.get("materialized_count")),
+            "first_started_at": aggregate_map.get("first_started_at"),
+            "last_ended_at": aggregate_map.get("last_ended_at"),
+            "count_source": "stored_totals",
+            "retained_history_count": history_totals["count"],
+            # Retained runs are capped at 24; any count above that comes from
+            # the stored cumulative aggregate, not from the retained list.
+            "trimmed_history_count": max(0, int(stored_count or 0) - history_totals["count"]),
+        }
+    elif history_totals["count"]:
+        # Stored aggregate missing/zero/corrupt but runs survived: rebuild the
+        # daily cumulative from every retained command rather than displaying
+        # only the latest one or a zero aggregate.
+        count = history_totals["count"]
+        total = float(history_totals["total"])
+        daily = {
+            "scope": "business_day",
+            "available": True,
+            "count": count,
+            "elapsed_seconds": _round(total, 3),
+            "avg_seconds": _round(total / count, 3) if count else None,
+            "max_seconds": history_totals["max"],
+            "min_seconds": history_totals["min"],
+            "passes": history_totals["passes"],
+            "materialized_count": history_totals["materialized"],
+            "first_started_at": history_totals["first_started"],
+            "last_ended_at": history_totals["last_ended"],
+            "count_source": "retained_history",
+            "retained_history_count": count,
+            "trimmed_history_count": 0,
+        }
+    else:
+        daily = {
+            "scope": "business_day",
+            "available": False,
+            "count": None,
+            "elapsed_seconds": None,
+            "avg_seconds": None,
+            "max_seconds": None,
+            "min_seconds": None,
+            "passes": None,
+            "materialized_count": None,
+            "first_started_at": None,
+            "last_ended_at": None,
+            "count_source": None,
+            "retained_history_count": None,
+            "trimmed_history_count": None,
+        }
+    return {
+        "available": available,
+        "present": path.is_file(),
+        "scope": "latest_closeout_command + business_day",
+        "source": str(path),
+        "single": single,
+        "daily": daily,
+        "history": history[-5:],
+        "note": (
+            "单次收口=最近一次 closeout 命令的完整墙钟（所有 pass、等待与最终物化）；"
+            "当日累计=当日全部已落盘 closeout 命令耗时之和（closeout_timings.json 的持久累计，不是最近一次）。"
+            "daily.count_source 说明累计次数来自持久 totals（可含已被 24 条历史上限截断的更早命令，"
+            "trimmed_history_count）还是由保留历史重建（retained_history）；"
+            "文件缺失或损坏=未知（None），不是 0；每个命令只写一次 sidecar，不逐行写库。"
+        ),
+    }
+
+
+def _materialization_latest_view(record: Mapping[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(record, Mapping):
+        return {
+            "scope": "latest_materialization_attempt",
+            "available": False,
+            "outcome": None,
+            "reused": None,
+            "started_at": None,
+            "ended_at": None,
+            "total_ms": None,
+            "input_prepare_ms": None,
+            "excel_generate_ms": None,
+            "excel_save_publish_ms": None,
+            "manifest_generate_validate_ms": None,
+            "unaccounted_ms": None,
+            "breakdown": {},
+            "row_count": None,
+            "output_name": None,
+            "error_type": None,
+        }
+    breakdown = record.get("breakdown")
+    return {
+        "scope": "latest_materialization_attempt",
+        "available": True,
+        "outcome": record.get("outcome"),
+        "reused": bool(record.get("reused")) if "reused" in record else None,
+        "recovered_sidecar": bool(record.get("recovered_sidecar")),
+        "started_at": record.get("started_at"),
+        "ended_at": record.get("ended_at"),
+        "total_ms": _num(record.get("total_ms")),
+        "input_prepare_ms": _num(record.get("input_prepare_ms")),
+        "excel_generate_ms": _num(record.get("excel_generate_ms")),
+        "excel_save_publish_ms": _num(record.get("excel_save_publish_ms")),
+        "manifest_generate_validate_ms": _num(record.get("manifest_generate_validate_ms")),
+        "unaccounted_ms": _num(record.get("unaccounted_ms")),
+        "breakdown": {
+            str(key): value
+            for key, value in (breakdown.items() if isinstance(breakdown, Mapping) else [])
+            if _num(value) is not None
+        },
+        "row_count": _int(record.get("row_count")),
+        "output_name": record.get("output_name"),
+        "error_type": record.get("error_type"),
+    }
+
+
+def _materialization_section(run_dir: Path) -> dict[str, Any]:
+    path = materialization_timings_path(run_dir)
+    document = load_timings(path)
+    available = isinstance(document, Mapping)
+    latest = document.get("latest") if available else None
+    aggregate = document.get("aggregate") if available else None
+    aggregate_map = aggregate if isinstance(aggregate, Mapping) else None
+    stage_names = (
+        ("total_ms", "total_ms"),
+        ("input_prepare_ms", "input_prepare_ms"),
+        ("excel_generate_ms", "excel_generate_ms"),
+        ("excel_save_publish_ms", "excel_save_publish_ms"),
+        ("manifest_generate_validate_ms", "manifest_generate_validate_ms"),
+    )
+    stages: dict[str, dict[str, Any]] = {}
+    raw_stages = aggregate_map.get("stages") if aggregate_map else None
+    for key, _label in stage_names:
+        item = raw_stages.get(key) if isinstance(raw_stages, Mapping) else None
+        item = item if isinstance(item, Mapping) else {}
+        stages[key] = {
+            "count": _int(item.get("count")),
+            "sum_ms": _num(item.get("sum_ms")),
+            "avg_ms": _num(item.get("avg_ms")),
+            "max_ms": _num(item.get("max_ms")),
+        }
+    day = {
+        "scope": "business_day",
+        "available": aggregate_map is not None,
+        "count": _int(aggregate_map.get("count")) if aggregate_map else None,
+        "published_count": _int(aggregate_map.get("published_count")) if aggregate_map else None,
+        "reused_count": _int(aggregate_map.get("reused_count")) if aggregate_map else None,
+        "failed_count": _int(aggregate_map.get("failed_count")) if aggregate_map else None,
+        "stages": stages,
+        "first_started_at": aggregate_map.get("first_started_at") if aggregate_map else None,
+        "last_ended_at": aggregate_map.get("last_ended_at") if aggregate_map else None,
+    }
+    return {
+        "available": available,
+        "present": path.is_file(),
+        "scope": "latest_materialization_attempt + business_day",
+        "source": str(path),
+        "latest": _materialization_latest_view(latest if isinstance(latest, Mapping) else None),
+        "day": day,
+        "note": (
+            "Excel 生成=writer 生成并写入临时工作簿；Excel 保存/发布=嵌入 input manifest 哈希 + 原子替换到最终路径 + 工作簿 SHA-256；"
+            "清单生成+校验=回读工作簿校验 + 生成清单 payload + 原子写 manifest。"
+            "复用时不会重新生成/保存 Excel，对应阶段为 None（未知/未执行），不是 0；最近一次失败也会计入当日尝试，但只有发布成功才有 Excel。"
+            "一个物化尝试只写一次 materialization_timings.json，不增加逐行写库。"
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# submit / aggregation waits (P1 durable tick counters + read-only DB fallback)
+# ---------------------------------------------------------------------------
+
+
+def _tick_metric_int(metrics: Mapping[str, Any], key: str) -> int | None:
+    if key not in metrics:
+        return None
+    value = metrics.get(key)
+    if isinstance(value, bool):
+        return None
+    return _int(value)
+
+
+def _tick_metric_num(metrics: Mapping[str, Any], key: str) -> float | None:
+    if key not in metrics:
+        return None
+    value = metrics.get(key)
+    if isinstance(value, bool):
+        return None
+    return _num(value)
+
+
+def _wait_metric(
+    metrics: Mapping[str, Any], rows_key: str, sum_key: str, max_key: str
+) -> dict[str, Any]:
+    keys_present = any(key in metrics for key in (rows_key, sum_key, max_key))
+    if not keys_present:
+        return {
+            "available": False,
+            "rows": None,
+            "sum_ms": None,
+            "avg_ms": None,
+            "max_ms": None,
+            "scope": "latest_tick",
+        }
+    rows = _tick_metric_int(metrics, rows_key)
+    total = _tick_metric_num(metrics, sum_key)
+    maximum = _tick_metric_num(metrics, max_key)
+    return {
+        "available": True,
+        "rows": rows,
+        "sum_ms": _round(total, 3) if total is not None else None,
+        "avg_ms": _round(total / rows, 3) if total is not None and rows else None,
+        "max_ms": _round(maximum, 3) if maximum is not None else None,
+        "scope": "latest_tick",
+    }
+
+
+_SUBMIT_FLUSH_REASON_LABELS = {
+    "same_tick": "同 tick 立即提交（新策略）",
+    "historical_pending": "历史 pending 首次冲刷",
+    "age_unknown": "缺 pending_since 锚点，立即提交",
+    "batch_target": "旧聚合策略：达到批量目标",
+    "low_flow": "旧聚合策略：低流量立即提交",
+    "near_cutoff": "旧聚合策略：临近截止",
+    "max_wait": "旧聚合策略：达到最大等待",
+    "disabled": "未启用聚合（立即提交）",
+}
+
+
+def _delayed_submit_view(metrics: Mapping[str, Any]) -> dict[str, Any]:
+    keys = (
+        "crawl_submit_deferred_members",
+        "crawl_submit_deferred_passes",
+        "crawl_submit_deferred_budget_members",
+        "crawl_submit_deferred_budget_passes",
+        "crawl_submit_deferred_budget_intents",
+        "crawl_submit_flush_events",
+        "crawl_submit_flush_reason_same_tick",
+    )
+    if not any(key in metrics for key in keys):
+        return {
+            "available": False,
+            "scope": "latest_tick",
+            "code": None,
+            "reasons": [],
+            "text": "暂无数据：旧数据没有提交延迟/聚合等待计数（不能把缺失当作 0）。",
+        }
+    deferred_members = _tick_metric_int(metrics, "crawl_submit_deferred_members")
+    deferred_passes = _tick_metric_int(metrics, "crawl_submit_deferred_passes")
+    pending_peak = _tick_metric_int(metrics, "crawl_submit_pending_peak")
+    deferred_oldest = _tick_metric_num(metrics, "crawl_submit_deferred_oldest_age_seconds")
+    budget_members = _tick_metric_int(metrics, "crawl_submit_deferred_budget_members")
+    budget_passes = _tick_metric_int(metrics, "crawl_submit_deferred_budget_passes")
+    budget_intents = _tick_metric_int(metrics, "crawl_submit_deferred_budget_intents")
+    budget_events = _tick_metric_int(metrics, "crawl_submit_defer_reason_budget_insufficient")
+    wait_rows = _tick_metric_int(metrics, "crawl_submit_wait_rows")
+    reasons: list[dict[str, Any]] = []
+    if budget_members and budget_members > 0:
+        reasons.append(
+            {
+                "code": "budget_insufficient",
+                "count": budget_members,
+                "text": f"运行预算不足：{budget_members} 条待提交未派发"
+                + (f"（{budget_passes} 次预算停止，{budget_intents} 个 SUBMIT_INTENT 残留）" if budget_passes else ""),
+            }
+        )
+    elif (budget_passes or 0) > 0 or (budget_intents or 0) > 0 or (budget_events or 0) > 0:
+        reasons.append(
+            {
+                "code": "budget_insufficient",
+                "count": budget_members if budget_members is not None else 0,
+                "text": f"运行预算不足停止提交（{budget_passes or 0} 次；{budget_intents or 0} 个 SUBMIT_INTENT 残留）",
+            }
+        )
+    if deferred_members and deferred_members > 0:
+        detail = f"{deferred_members} 条待提交因聚合策略跨 tick 保持（{deferred_passes or 0} 轮"
+        if pending_peak is not None:
+            detail += f"，峰值 {pending_peak} 条"
+        if deferred_oldest is not None:
+            detail += f"，最老 {deferred_oldest} 秒"
+        detail += "）"
+        reasons.append({"code": "aggregation_policy_hold", "count": deferred_members, "text": detail})
+    if reasons:
+        return {
+            "available": True,
+            "scope": "latest_tick",
+            "code": reasons[0]["code"],
+            "reasons": reasons,
+            "text": "最近一次 tick 延迟提交原因：" + "；".join(item["text"] for item in reasons) + "。",
+        }
+    flush_events = _tick_metric_int(metrics, "crawl_submit_flush_events")
+    if wait_rows and wait_rows > 0:
+        return {
+            "available": True,
+            "scope": "latest_tick",
+            "code": "none",
+            "reasons": [],
+            "text": (
+                f"最近一次 tick 未因聚合策略或预算不足延迟提交；{wait_rows} 条已提交项仍等待来自规划/正常调度的耗时"
+                "（见资格→提交等待），不是跨 tick 聚合保持。"
+            ),
+        }
+    if (deferred_members is not None and deferred_members == 0) or (flush_events or 0) > 0:
+        return {
+            "available": True,
+            "scope": "latest_tick",
+            "code": "none",
+            "reasons": [],
+            "text": "最近一次 tick 的计数显示未因聚合策略或预算不足延迟提交（延迟成员=0，为真实零）。",
+        }
+    return {
+        "available": True,
+        "scope": "latest_tick",
+        "code": "none_or_idle",
+        "reasons": [],
+        "text": "最近一次 tick 的提交计数为 0（可能该 tick 未进入提交阶段）；没有观察到延迟提交。",
+    }
+
+
+def _wait_section(
+    status_metrics: Mapping[str, Any],
+    zhaoshang: Mapping[str, Any],
+) -> dict[str, Any]:
+    active_aggregation = _wait_metric(
+        status_metrics,
+        "crawl_submit_active_aggregation_wait_rows",
+        "crawl_submit_active_aggregation_wait_sum_ms",
+        "crawl_submit_active_aggregation_wait_max_ms",
+    )
+    eligible_to_submit = _wait_metric(
+        status_metrics,
+        "crawl_submit_wait_rows",
+        "crawl_submit_wait_sum_ms",
+        "crawl_submit_wait_max_ms",
+    )
+    oldest_tick = _tick_metric_num(status_metrics, "crawl_submit_oldest_pending_age_seconds")
+    deferred_oldest = _tick_metric_num(status_metrics, "crawl_submit_deferred_oldest_age_seconds")
+    deferred = {
+        "members": _tick_metric_int(status_metrics, "crawl_submit_deferred_members"),
+        "passes": _tick_metric_int(status_metrics, "crawl_submit_deferred_passes"),
+        "pending_peak": _tick_metric_int(status_metrics, "crawl_submit_pending_peak"),
+        "oldest_age_seconds": deferred_oldest,
+        "budget_members": _tick_metric_int(status_metrics, "crawl_submit_deferred_budget_members"),
+        "budget_passes": _tick_metric_int(status_metrics, "crawl_submit_deferred_budget_passes"),
+        "budget_intents": _tick_metric_int(status_metrics, "crawl_submit_deferred_budget_intents"),
+        "budget_events": _tick_metric_int(
+            status_metrics, "crawl_submit_defer_reason_budget_insufficient"
+        ),
+    }
+    flush_reasons = {
+        key[len("crawl_submit_flush_reason_"):]: value
+        for key, value in status_metrics.items()
+        if key.startswith("crawl_submit_flush_reason_")
+        and isinstance(value, (int, float))
+        and not isinstance(value, bool)
+    }
+    flush_reasons = {key: int(value) for key, value in flush_reasons.items() if value}
+    budget_stop_stages = {
+        key[len("crawl_submit_budget_stop_"):]: int(value)
+        for key, value in status_metrics.items()
+        if key.startswith("crawl_submit_budget_stop_")
+        and isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and value
+    }
+    tick_available = any(
+        value is not None
+        for value in (
+            active_aggregation["rows"],
+            eligible_to_submit["rows"],
+            oldest_tick,
+            deferred["members"],
+            deferred["pending_peak"],
+            _tick_metric_int(status_metrics, "crawl_submit_flush_events"),
+        )
+    )
+    delayed = _delayed_submit_view(status_metrics)
+    day_wait = dict(zhaoshang.get("eligible_to_submit_wait_seconds") or {})
+    pending_wait = dict(zhaoshang.get("pending_wait") or {})
+    flush_reason_detail = [
+        {
+            "code": code,
+            "count": count,
+            "label": _SUBMIT_FLUSH_REASON_LABELS.get(code, code),
+        }
+        for code, count in sorted(flush_reasons.items(), key=lambda item: (-item[1], item[0]))
+    ]
+    return {
+        "available": tick_available or bool(day_wait.get("available")) or bool(pending_wait.get("pending_rows")),
+        "scope": "latest_tick + business_day + live_read",
+        "source": "status.metrics 的 crawl_submit_* 计数（最近一次 tick）与只读 SQLite 的 pending_since/create_at",
+        "latest_tick": {
+            "scope": "latest_tick",
+            "available": tick_available,
+            "active_aggregation_wait": {
+                **active_aggregation,
+                "note": "活跃聚合等待=由跨 tick 聚合保持策略额外造成的等待；生产同 tick 策略真实为 0（计数存在时）；旧数据缺字段=未知（None）。",
+            },
+            "eligible_to_submit_wait": {
+                **eligible_to_submit,
+                "note": "最近一次 tick 实际提交项的 pending_since→flush 决策等待（毫秒）；含规划与显式预算延迟，不是跨 tick 聚合等待。",
+            },
+            "oldest_pending_age_seconds": oldest_tick,
+            "deferred": deferred,
+            "flush_events": _tick_metric_int(status_metrics, "crawl_submit_flush_events"),
+            "flushed_members": _tick_metric_int(status_metrics, "crawl_submit_flushed_members"),
+            "historical_members": _tick_metric_int(status_metrics, "crawl_submit_historical_members"),
+            "orphan_pending": _tick_metric_int(status_metrics, "crawl_submit_orphan_pending"),
+            "flush_reasons": flush_reasons if flush_reasons else None,
+            "flush_reason_detail": flush_reason_detail or None,
+            "budget_stop_stages": budget_stop_stages or None,
+        },
+        "delayed_submit": delayed,
+        "day_from_db": {
+            "scope": "business_day_submitted + live_pending",
+            "eligible_to_submit_wait_seconds": day_wait or {
+                "available": False,
+                "count": None,
+                "avg": None,
+                "p95": None,
+                "max": None,
+                "unknown_anchor_rows": None,
+            },
+            "oldest_pending_wait_seconds": pending_wait.get("oldest_pending_wait_seconds"),
+            "pending_rows": pending_wait.get("pending_rows"),
+            "pending_rows_with_anchor": pending_wait.get("rows_with_anchor"),
+            "pending_rows_missing_anchor": pending_wait.get("rows_missing_anchor"),
+            "pending_scope": "live_read",
+            "pending_note": pending_wait.get("note"),
+        },
+        "note": (
+            "等待口径分离：活跃聚合等待（跨 tick 策略保持，同 tick 策略为 0）≠ 资格→提交等待（pending_since→flush，含规划/预算）"
+            "≠ 最老 pending 等待（最近 tick 结束值或实时库）。最近 tick 字段来自 status.metrics 且每次 tick 覆盖，不是当日累计；"
+            "旧记录缺少这些键=未知（None），新记录初始化为 0 才是真实零。"
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# manual blockers grouped by type/reason + direct no-Excel cause
+# ---------------------------------------------------------------------------
+
+
+def _clean_text(value: object) -> str:
+    return " ".join(str(value or "").split())
+
+
+def _classify_crawl_blocker_reason(row: Mapping[str, Any]) -> tuple[str, str]:
+    state = str(row.get("state") or "")
+    text = _clean_text(row.get("error_text")).lower()
+    if "crawler task failed before an exact sql result was found" in text:
+        return "REMOTE_TASK_NO_SQL_RESULT", "远端任务已结束但未找到精确 SQL 结果（无价格行）"
+    if "页面缺少商品编号节点" in text or (
+        "local fallback" in text and "unknown" in text
+    ):
+        return "LOCAL_FALLBACK_UNKNOWN", "本地兜底 UNKNOWN（页面缺商品编号节点，无法确认状态/缺价）"
+    if "page price" in text or "price" in text and "missing" in text:
+        return "PAGE_PRICE_MISSING", "采集已完成但页面价格缺失/无效"
+    if not text:
+        if state == "TERMINAL_FAILED":
+            return "CRAWL_TERMINAL_NO_ERROR", "采集终态失败（无错误文本）"
+        return "CRAWL_MANUAL_NO_ERROR", "采集需人工（无错误文本）"
+    return "CRAWL_MANUAL_OTHER", "其他采集终态失败/需人工（详见任务诊断）"
+
+
+def _classify_remote_manual_reason(row: Mapping[str, Any]) -> tuple[str, str]:
+    text = _clean_text(row.get("error_text")).lower()
+    if "not highest priority" in text:
+        return "REMOTE_PRIORITY_NOT_HIGHEST", "远端任务曾标记非最高优先级"
+    if not text:
+        return "REMOTE_MANUAL_NO_ERROR", "远端任务需人工（无错误文本）"
+    return "REMOTE_MANUAL_OTHER", "其他远端任务需人工（详见任务诊断）"
+
+
+_MANUAL_SCOPE_LABELS = {
+    "frozen_snapshot": "冻结快照内（计入权威收口阻塞）",
+    "deduplicated_overlap": "与采集阻塞重叠（同一任务只计一次）",
+    "excluded_stale_closed": "已按全成功采集关闭（新口径不再阻断，不计入收口）",
+    "excluded_out_of_scope": "仅运行级/预爬残留（不在冻结快照范围，不计入收口）",
+    "run_level_only": "仅运行级（旧状态无快照范围）",
+    "run_level_unattributed": "仅运行级（无法逐项归属权威计数）",
+}
+
+
+def _manual_blockers_section(
+    status: Mapping[str, Any],
+    *,
+    jobs: Sequence[Mapping[str, Any]],
+    crawls: Sequence[Mapping[str, Any]],
+    db_available: bool,
+) -> dict[str, Any]:
+    from app.services.page_price_semantics import remote_job_is_closed_by_local_fallback
+
+    final = status.get("final") if isinstance(status.get("final"), Mapping) else {}
+    blocker_summary = final.get("blocker_summary") if isinstance(final.get("blocker_summary"), Mapping) else {}
+    run_level_summary = (
+        final.get("run_level_blocker_summary")
+        if isinstance(final.get("run_level_blocker_summary"), Mapping)
+        else {}
+    )
+    readiness = final.get("readiness") if isinstance(final.get("readiness"), Mapping) else {}
+    scope = final.get("scope") if isinstance(final.get("scope"), Mapping) else {}
+    direct_reasons = [
+        item for item in (final.get("direct_reasons") or []) if isinstance(item, Mapping)
+    ]
+    overlap = final.get("overlap") if isinstance(final.get("overlap"), Mapping) else {}
+    scope_basis = str(scope.get("basis") or "")
+    scoped_known = bool(scope) and scope_basis != "run_level_fallback"
+    # sqlite3.Row is index-only; the shared classification helpers use mapping
+    # access.  Convert once (already-loaded rows, no extra query).
+    job_items: list[dict[str, Any]] = [dict(row) for row in jobs]
+    crawl_items: list[dict[str, Any]] = [dict(row) for row in crawls]
+
+    scoped_crawl: int | None = None
+    scoped_remote: int | None = None
+    # blocker_summary is the de-duplicated attribution that sums to
+    # final.pending (overlap remote job is attributed once, under crawl).
+    # readiness is the raw component view (it still counts the overlapping
+    # remote job), so use it only as a fallback and expose it separately.
+    if scoped_known and "crawl_manual" in blocker_summary:
+        scoped_crawl = _int(blocker_summary.get("crawl_manual"))
+    elif "crawl_terminal" in readiness:
+        scoped_crawl = _int(readiness.get("crawl_terminal"))
+    if scoped_known and "remote_manual" in blocker_summary:
+        scoped_remote = _int(blocker_summary.get("remote_manual"))
+    elif "remote_manual" in readiness:
+        scoped_remote = _int(readiness.get("remote_manual"))
+    readiness_remote_manual = _int(readiness.get("remote_manual"))
+    readiness_crawl_terminal = _int(readiness.get("crawl_terminal"))
+    scoped_manual_total: int | None = None
+    if scoped_crawl is not None or scoped_remote is not None:
+        scoped_manual_total = int(scoped_crawl or 0) + int(scoped_remote or 0)
+
+    run_crawl: int | None = None
+    run_remote: int | None = None
+    if run_level_summary:
+        run_crawl = _int(run_level_summary.get("crawl_manual"))
+        run_remote = _int(run_level_summary.get("remote_manual"))
+    elif not scoped_known and blocker_summary:
+        run_crawl = _int(blocker_summary.get("crawl_manual"))
+        run_remote = _int(blocker_summary.get("remote_manual"))
+    run_level_manual_total: int | None = None
+    if run_crawl is not None or run_remote is not None:
+        run_level_manual_total = int(run_crawl or 0) + int(run_remote or 0)
+
+    groups: list[dict[str, Any]] = []
+    crawl_blockers = [
+        row
+        for row in crawl_items
+        if str(row.get("state") or "") in {"TERMINAL_FAILED", "MANUAL_REQUIRED"}
+    ]
+    if db_available and crawl_blockers:
+        if scoped_crawl is not None and len(crawl_blockers) == scoped_crawl:
+            crawl_scope = "frozen_snapshot"
+        elif scoped_crawl == 0:
+            crawl_scope = "excluded_out_of_scope"
+        elif scoped_crawl is not None:
+            crawl_scope = "run_level_unattributed"
+        else:
+            crawl_scope = "run_level_only"
+        by_key: dict[tuple[str, str], dict[str, Any]] = {}
+        for row in crawl_blockers:
+            reason_code, label = _classify_crawl_blocker_reason(row)
+            state = str(row.get("state") or "UNKNOWN")
+            key = (state, reason_code)
+            group = by_key.setdefault(
+                key,
+                {
+                    "type": "crawl",
+                    "state": state,
+                    "reason_code": reason_code,
+                    "label": label,
+                    "count": 0,
+                    "malls": Counter(),
+                    "scope": crawl_scope,
+                    "scope_label": _MANUAL_SCOPE_LABELS.get(crawl_scope, crawl_scope),
+                    "counted_in_scoped_total": crawl_scope == "frozen_snapshot",
+                    "source": "sqlite:crawl_work",
+                },
+            )
+            group["count"] += 1
+            group["malls"][str(row.get("mall_key") or "未知")] += 1
+        for group in by_key.values():
+            group["malls"] = dict(group["malls"])
+            groups.append(group)
+
+    remote_manual_jobs = [
+        job for job in job_items if str(job.get("state") or "") == "MANUAL_REQUIRED"
+    ]
+    if db_available and remote_manual_jobs:
+        crawls_by_job: dict[int, list[Mapping[str, Any]]] = defaultdict(list)
+        for row in crawl_items:
+            if row.get("remote_job_id") is not None:
+                crawls_by_job[int(row["remote_job_id"])].append(row)
+        overlap_scope_job_ids: set[int] = set()
+        stale_closed_job_ids: set[int] = set()
+        candidates: list[Mapping[str, Any]] = []
+        for job in remote_manual_jobs:
+            job_id = int(job["id"])
+            linked = crawls_by_job.get(job_id, [])
+            if linked and any(
+                str(row.get("state") or "") in {"TERMINAL_FAILED", "MANUAL_REQUIRED"}
+                for row in linked
+            ):
+                overlap_scope_job_ids.add(job_id)
+            elif linked and remote_job_is_closed_by_local_fallback(
+                linked, remote_state=str(job.get("state") or "")
+            ):
+                stale_closed_job_ids.add(job_id)
+            else:
+                candidates.append(job)
+        if scoped_remote is not None and len(candidates) == scoped_remote:
+            candidate_scope = "frozen_snapshot"
+        elif scoped_remote == 0:
+            candidate_scope = "excluded_out_of_scope"
+        elif scoped_remote is not None:
+            candidate_scope = "run_level_unattributed"
+        else:
+            candidate_scope = "run_level_only"
+        by_remote_key: dict[tuple[str, str], dict[str, Any]] = {}
+        for job in remote_manual_jobs:
+            job_id = int(job["id"])
+            if job_id in overlap_scope_job_ids:
+                scope_name = "deduplicated_overlap"
+            elif job_id in stale_closed_job_ids:
+                scope_name = "excluded_stale_closed"
+            else:
+                scope_name = candidate_scope
+            reason_code, label = _classify_remote_manual_reason(job)
+            key = (reason_code, scope_name)
+            group = by_remote_key.setdefault(
+                key,
+                {
+                    "type": "remote",
+                    "state": "MANUAL_REQUIRED",
+                    "reason_code": reason_code,
+                    "label": label,
+                    "count": 0,
+                    "malls": Counter(),
+                    "scope": scope_name,
+                    "scope_label": _MANUAL_SCOPE_LABELS.get(scope_name, scope_name),
+                    "counted_in_scoped_total": scope_name == "frozen_snapshot",
+                    "deduplicated_into": "crawl" if scope_name == "deduplicated_overlap" else None,
+                    "source": "sqlite:remote_jobs",
+                },
+            )
+            group["count"] += 1
+            group["malls"][str(job.get("mall_key") or "未知")] += 1
+        for group in by_remote_key.values():
+            group["malls"] = dict(group["malls"])
+            groups.append(group)
+
+    if not groups and direct_reasons:
+        # DB unreadable: fall back to status' authoritative grouped reasons for
+        # the manual-like codes.  This preserves scoped labels without inventing
+        # per-row evidence we cannot read.
+        for reason in direct_reasons:
+            code = str(reason.get("code") or "")
+            if not code.startswith(("CRAWL_", "REMOTE_", "DETAIL_", "MODEL_")):
+                continue
+            category = str(reason.get("category") or "")
+            if category == "out_of_scope":
+                continue
+            count = _int(reason.get("count")) or 0
+            if count <= 0:
+                continue
+            scope_name = (
+                "frozen_snapshot"
+                if str(reason.get("scope") or "frozen_snapshot") == "frozen_snapshot"
+                else "run_level_only"
+            )
+            groups.append(
+                {
+                    "type": code.split("_", 1)[0].lower(),
+                    "state": "AUTHORITATIVE_REASON",
+                    "reason_code": code,
+                    "label": str(reason.get("message") or code),
+                    "count": count,
+                    "malls": {},
+                    "scope": scope_name,
+                    "scope_label": _MANUAL_SCOPE_LABELS.get(scope_name, scope_name),
+                    "counted_in_scoped_total": scope_name == "frozen_snapshot",
+                    "source": "status.final.direct_reasons",
+                }
+            )
+
+    order = {
+        "frozen_snapshot": 0,
+        "deduplicated_overlap": 1,
+        "run_level_only": 2,
+        "run_level_unattributed": 3,
+        "excluded_stale_closed": 4,
+        "excluded_out_of_scope": 5,
+    }
+    groups.sort(key=lambda item: (order.get(str(item.get("scope")), 9), -int(item.get("count") or 0), str(item.get("reason_code"))))
+    excluded = {
+        "stale_closed": sum(
+            int(group["count"]) for group in groups if group["scope"] == "excluded_stale_closed"
+        ),
+        "out_of_scope": sum(
+            int(group["count"]) for group in groups if group["scope"] == "excluded_out_of_scope"
+        ),
+        "overlap_deduplicated": sum(
+            int(group["count"]) for group in groups if group["scope"] == "deduplicated_overlap"
+        ),
+        "run_level_unattributed": sum(
+            int(group["count"]) for group in groups if group["scope"] == "run_level_unattributed"
+        ),
+    }
+    excluded_any = any(count for count in excluded.values())
+    if scoped_manual_total is None and groups and not scoped_known:
+        scoped_manual_total = None
+    if scoped_manual_total is not None:
+        summary = (
+            f"冻结快照内人工阻塞 {scoped_manual_total} 条（采集终态/需人工 {scoped_crawl or 0}，"
+            f"仅远端需人工 {scoped_remote or 0}）；权威口径已去重并限定冻结快照。"
+        )
+    elif run_level_manual_total is not None:
+        summary = f"旧状态仅提供运行级人工阻塞 {run_level_manual_total} 条（未区分冻结快照范围）。"
+    else:
+        summary = "暂无数据：状态未提供人工阻塞计数。"
+    if excluded_any:
+        extra_parts = []
+        if excluded["overlap_deduplicated"]:
+            extra_parts.append(f"与采集行重叠 {excluded['overlap_deduplicated']} 个（只计一次）")
+        if excluded["stale_closed"]:
+            extra_parts.append(f"已按全成功采集关闭 {excluded['stale_closed']} 个")
+        if excluded["out_of_scope"]:
+            extra_parts.append(f"范围外/预爬残留 {excluded['out_of_scope']} 个")
+        if excluded["run_level_unattributed"]:
+            extra_parts.append(f"仅运行级未能归属 {excluded['run_level_unattributed']} 个")
+        if extra_parts:
+            summary += " 运行级另有：" + "、".join(extra_parts) + "；均不计入权威收口阻塞。"
+    return {
+        "available": db_available or bool(groups) or bool(blocker_summary) or bool(readiness),
+        "scope": dict(scope) if scope else {"basis": "run_level_fallback", "deduplicated": False},
+        "scoped_manual_total": scoped_manual_total,
+        "run_level_manual_total": run_level_manual_total,
+        "scoped_crawl_manual": scoped_crawl,
+        "scoped_remote_manual": scoped_remote,
+        "readiness_raw": {
+            "crawl_terminal": readiness_crawl_terminal,
+            "remote_manual": readiness_remote_manual,
+            "note": "readiness 为未去重的分量视图；remote_manual 仍包含与采集阻塞行重叠的远端任务，权威去重计数以 blocker_summary/scoped_* 为准。",
+        },
+        "overlap": dict(overlap),
+        "excluded": excluded,
+        "groups": groups,
+        "summary": summary,
+        "note": (
+            "分组来自只读 SQLite 的 crawl_work/remote_jobs 实际状态与错误文本；scope 标签由 status.final 的权威冻结范围计数校准。"
+            "'已按全成功采集关闭' 使用共享收口判据（所有关联 crawl SUCCESS 且有有效精确价格）；"
+            "'重叠' 指同一远端任务已挂在采集阻塞行上，权威口径只计一次；"
+            "运行级/预爬残留不计入冻结快照收口。"
+        ),
+    }
+
+
+_DIRECT_REASON_LABELS = {
+    "CRAWL_TERMINAL": "采集终态失败/需人工",
+    "CRAWL_INVALID_PRICE": "采集结果无有效精确价格",
+    "CRAWL_PENDING": "采集/远端任务未结束",
+    "CRAWL_UNKNOWN": "采集提交待确认",
+    "CRAWL_UNPLANNED": "必爬行未规划采集",
+    "CRAWL_PLANNING_PENDING": "必爬行待规划",
+    "DETAIL_TERMINAL": "DETAIL 终态失败",
+    "DETAIL_PENDING": "DETAIL 未完成",
+    "MODEL_TERMINAL": "MODEL 终态失败",
+    "MODEL_PENDING": "MODEL 未完成",
+    "CUSTOMER_PRICE_BLOCKER": "客户价证据阻塞",
+    "REMOTE_MANUAL": "远端任务需人工",
+    "REMOTE_PENDING": "远端任务未结束",
+    "REMOTE_UNKNOWN": "远端提交待确认",
+    "REMOTE_INTENT": "远端任务待提交",
+    "REMOTE_INVALID": "远端任务证据无效",
+    "MISSING_PAGE_PRICE_ROWS": "最终表仍缺价",
+    "APPENDED_FAILED_CUSTOMER_LINK_ROWS": "快照外追加历史失败客户链接",
+}
+
+
+def _excel_output_section(status: Mapping[str, Any]) -> dict[str, Any]:
+    final = status.get("final") if isinstance(status.get("final"), Mapping) else None
+    if not isinstance(final, Mapping):
+        return {
+            "available": False,
+            "has_excel": None,
+            "finalized": None,
+            "ready": None,
+            "pending": None,
+            "code": None,
+            "summary_text": "暂无数据：状态未提供收口信息。",
+            "direct_reasons": [],
+            "blocking_reasons": [],
+            "context_reasons": [],
+            "source": None,
+            "note": "无状态，不推断。",
+        }
+    finalized = bool(final.get("finalized"))
+    output_exists = bool(final.get("output_exists"))
+    readiness = final.get("readiness") if isinstance(final.get("readiness"), Mapping) else {}
+    raw_reasons = final.get("direct_reasons")
+    source = "status.final.direct_reasons"
+    reasons: list[dict[str, Any]] = []
+    if isinstance(raw_reasons, list):
+        for item in raw_reasons:
+            if not isinstance(item, Mapping):
+                continue
+            code = str(item.get("code") or "UNKNOWN")
+            count = _int(item.get("count")) or 0
+            if count <= 0:
+                continue
+            category = str(item.get("category") or "readiness_blocker")
+            reasons.append(
+                {
+                    "code": code,
+                    "label": _DIRECT_REASON_LABELS.get(code, code),
+                    "count": count,
+                    "message": str(item.get("message") or "").strip(),
+                    "blocking": bool(item.get("blocking", True)),
+                    "category": category,
+                    "scope": str(item.get("scope") or "frozen_snapshot"),
+                    "details": dict(item.get("details") or {})
+                    if isinstance(item.get("details"), Mapping)
+                    else {},
+                }
+            )
+    if not reasons and not finalized:
+        # Historical/legacy status (no direct_reasons): derive a truthful
+        # run-level explanation from blocker_summary without claiming scope.
+        source = "derived_from_blocker_summary"
+        blockers = (
+            final.get("blocker_summary")
+            if isinstance(final.get("blocker_summary"), Mapping)
+            else {}
+        )
+        for key, code, label in (
+            ("crawl_manual", "CRAWL_TERMINAL", "采集终态失败/需人工"),
+            ("remote_manual", "REMOTE_MANUAL", "远端任务需人工"),
+            ("detail_terminal", "DETAIL_TERMINAL", "DETAIL 终态失败"),
+            ("detail_pending", "DETAIL_PENDING", "DETAIL 未完成"),
+            ("model_terminal", "MODEL_TERMINAL", "MODEL 终态失败"),
+            ("model_pending", "MODEL_PENDING", "MODEL 未完成"),
+            ("crawl_pending", "CRAWL_PENDING", "采集/远端任务未结束"),
+            ("crawl_unplanned", "CRAWL_UNPLANNED", "必爬行未规划采集"),
+            ("crawl_unknown", "CRAWL_UNKNOWN", "采集提交待确认"),
+            ("remote_pending", "REMOTE_PENDING", "远端任务未结束"),
+            ("remote_unknown", "REMOTE_UNKNOWN", "远端提交待确认"),
+            ("remote_intent", "REMOTE_INTENT", "远端任务待提交"),
+        ):
+            count = _int(blockers.get(key)) or 0
+            if count > 0:
+                reasons.append(
+                    {
+                        "code": code,
+                        "label": label,
+                        "count": count,
+                        "message": f"{label} {count} 条（旧状态仅运行级摘要，未分冻结范围）",
+                        "blocking": True,
+                        "category": "readiness_blocker",
+                        "scope": "run_level_fallback",
+                        "details": {},
+                    }
+                )
+        missing = _int(final.get("missing_page_price_rows")) or 0
+        if missing > 0:
+            reasons.append(
+                {
+                    "code": "MISSING_PAGE_PRICE_ROWS",
+                    "label": "最终表仍缺价",
+                    "count": missing,
+                    "message": f"最终表仍缺价 {missing} 条（旧状态摘要）",
+                    "blocking": True,
+                    "category": "missing_price",
+                    "scope": "run_level_fallback",
+                    "details": {},
+                }
+            )
+
+    blocking_reasons = [
+        reason
+        for reason in reasons
+        if reason["blocking"] and reason["category"] != "out_of_scope"
+    ]
+    context_reasons = [reason for reason in reasons if reason["category"] == "out_of_scope"]
+    if finalized and output_exists and not blocking_reasons:
+        code = "excel_ready"
+        summary_text = "已生成并发布最终 Excel，权威口径无收口阻塞。"
+        blocks_excel = False
+    elif blocking_reasons:
+        code = blocking_reasons[0]["code"]
+        summary_text = "；".join(
+            reason["message"] for reason in blocking_reasons if reason["message"]
+        )
+        blocks_excel = True
+    elif finalized and not output_exists:
+        code = "OUTPUT_MISSING"
+        summary_text = "运行标记为已收口，但未找到最终 Excel 文件；不能视为已生成，请核查产物与清单。"
+        blocks_excel = True
+    elif reasons and context_reasons:
+        code = "CONTEXT_ONLY"
+        summary_text = "；".join(
+            reason["message"] for reason in context_reasons if reason["message"]
+        )
+        blocks_excel = False
+    else:
+        code = "AWAITING_CLOSEOUT"
+        summary_text = "未发现权威收口阻塞，但尚未生成最终 Excel；等待收口命令执行/落盘。"
+        blocks_excel = False
+    pending = _int(final.get("pending"))
+    if pending is None:
+        pending = _int(final.get("computed_pending"))
+    ready = bool(readiness.get("ready")) if "ready" in readiness else (
+        pending == 0 if pending is not None else None
+    )
+    return {
+        "available": True,
+        "has_excel": output_exists,
+        "finalized": finalized,
+        "ready": ready,
+        "pending": pending,
+        "code": code,
+        "blocks_excel": blocks_excel,
+        "summary_text": summary_text,
+        "direct_reasons": reasons,
+        "blocking_reasons": blocking_reasons,
+        "context_reasons": context_reasons,
+        "scope": dict(final.get("scope") or {}) if isinstance(final.get("scope"), Mapping) else None,
+        "force_closeout_limit": _int(final.get("force_closeout_limit")),
+        "source": source,
+        "note": (
+            "优先使用 status.final.direct_reasons 的权威中文直接原因（已按冻结快照范围/去重口径生成）；"
+            "旧状态无该字段时回退到 blocker_summary 的运行级摘要并明确标注；"
+            "仅 readiness_blocker + missing_price 被视为阻塞 Excel，out_of_scope 单独展示为背景。"
+        ),
     }
 
 
@@ -687,6 +1838,40 @@ def _bottleneck_text(
     )
     crawl_pending = int(blockers.get("crawl_pending") or 0) + int(blockers.get("crawl_unknown") or 0)
     remote_pending = int(blockers.get("remote_pending") or 0) + int(blockers.get("remote_unknown") or 0)
+    finalized = bool(final.get("finalized"))
+    output_exists = bool(final.get("output_exists"))
+
+    # P0 authoritative direct reasons: prefer their ready-to-render Chinese
+    # messages and do not re-derive counts from overlapping run-level buckets.
+    direct_messages: list[str] = []
+    raw_reasons = final.get("direct_reasons")
+    if isinstance(raw_reasons, list):
+        for reason in raw_reasons:
+            if not isinstance(reason, Mapping):
+                continue
+            if not bool(reason.get("blocking", True)):
+                continue
+            if str(reason.get("category") or "") == "out_of_scope":
+                continue
+            message = _clean_text(reason.get("message"))
+            if message:
+                direct_messages.append(message)
+    if finalized and output_exists:
+        p95 = (model.get("latency_ms") or {}).get("p95_ms")
+        extra = f"；当日模型耗时 P95 约 {p95} 毫秒" if p95 is not None else ""
+        return {
+            "code": "finalized",
+            "text": f"今日已完成收口并生成最终 Excel，当前没有正在等待的处理阶段{extra}。",
+        }
+    if direct_messages:
+        return {
+            "code": "manual_review" if manual > 0 else "blocked",
+            "text": (
+                "当前不能生成最终 Excel："
+                + "；".join(direct_messages)
+                + "。这是收口阻塞，不是模型/并发变慢；处理前系统不会生成或假装完成 Excel。"
+            ),
+        }
 
     if manual > 0:
         extra = []
@@ -727,13 +1912,19 @@ def _bottleneck_text(
         configured = (model.get("configured") or {}).get("effective_concurrency")
         avg = model.get("avg_concurrency")
         qps = model.get("qps")
+        latest_tick = model.get("latest_tick") or {}
+        local_peak = latest_tick.get("model_max_inflight")
+        overlap_peak = model.get("peak_inflight")
         return {
             "code": "model",
             "text": (
                 f"当前积压在 MODEL：仍有 {model_pending} 条未完成；"
-                f"实际平均并发 {avg if avg is not None else '暂无数据'}（配置上限 {configured if configured is not None else '暂无数据'}），"
-                f"已完成请求吞吐 {qps if qps is not None else '暂无数据'} 次/秒。"
-                "并发上限不等于服务商实际配额；若实际在途远低于配置上限，瓶颈常在请求耗时或上游限流。"
+                f"配置并发上限 {configured if configured is not None else '暂无数据'}（产品/策略硬上限，不是服务商配额或实际在途）；"
+                f"最近一次 tick 本地已派发未结算峰值 {local_peak if local_peak is not None else '暂无数据'} 个（本地调度计数）；"
+                f"客户端日志估算 HTTP 区间重叠峰值 {overlap_peak if overlap_peak is not None else '暂无数据'}、"
+                f"活跃时段平均在途 {avg if avg is not None else '暂无数据'}、"
+                f"完成吞吐 {qps if qps is not None else '暂无数据'} 次/秒。"
+                "若客户端在途低于配置上限，瓶颈通常在请求耗时、gate 槽位等待或上游限流；本地计数不能证明服务商实际并发。"
             ),
         }
     if crawl_pending > 0 or remote_pending > 0:
@@ -744,14 +1935,12 @@ def _bottleneck_text(
                 f"未完成远端任务 {remote_pending} 个。系统会按既有回收频率继续查询，不会重复建任务。"
             ),
         }
-    if final.get("finalized") and final.get("output_exists"):
-        p95 = (model.get("latency_ms") or {}).get("p95_ms")
-        extra = f"；当日模型耗时 P95 约 {p95} 毫秒" if p95 is not None else ""
+    if finalized and not output_exists:
         return {
-            "code": "finalized",
-            "text": f"今日已完成收口并生成 Excel，当前没有正在等待的处理阶段{extra}。",
+            "code": "output_missing",
+            "text": "运行已标记收口，但未找到最终 Excel 文件；不能视为已生成，请核查产物与清单。",
         }
-    if not final.get("finalized") and not any(
+    if not finalized and not any(
         value for value in blockers.values() if isinstance(value, (int, float)) and value
     ):
         return {
@@ -799,6 +1988,9 @@ def build_performance_snapshot(
     connection: sqlite3.Connection | None = None
     run_id: int | None = None
     run: sqlite3.Row | None = None
+    job_rows: list[sqlite3.Row] = []
+    crawl_rows: list[sqlite3.Row] = []
+    db_available = False
     try:
         state_path = Path(paths.state_path)
         if state_path.is_file():
@@ -809,11 +2001,28 @@ def build_performance_snapshot(
             ).fetchone()
             run = found
             run_id = int(found["id"]) if found is not None else None
+        if connection is not None and run_id is not None:
+            # Read once and reuse for zhaoshang, wait and manual-blocker
+            # grouping.  No additional per-row query or write is introduced.
+            job_rows = connection.execute(
+                "SELECT * FROM remote_jobs WHERE run_id=?", (run_id,)
+            ).fetchall()
+            crawl_rows = connection.execute(
+                "SELECT * FROM crawl_work WHERE run_id=?", (run_id,)
+            ).fetchall()
+            db_available = True
         detail = _detail_section(connection, run_id)
-        zhaoshang = _zhaoshang_section(connection, run_id, status_metrics)
+        zhaoshang = _zhaoshang_section(
+            connection,
+            run_id,
+            status_metrics,
+            jobs=job_rows,
+            crawls=crawl_rows,
+        )
         sqlite_snapshot = _sqlite_section(connection, run_id, run_dir, status_metrics)
         business = _business_section(connection, run, status)
     except sqlite3.DatabaseError:
+        db_available = False
         detail = {"available": False, "note": "暂无数据：状态库无法读取或结构不兼容"}
         zhaoshang = {"available": False, "note": "暂无数据：状态库无法读取或结构不兼容"}
         sqlite_snapshot = {"available": False, "note": "暂无数据：状态库无法读取或结构不兼容"}
@@ -822,6 +2031,18 @@ def build_performance_snapshot(
         if connection is not None:
             connection.close()
 
+    # Read-only derived sections.  Each builder is tolerant of missing sidecars
+    # and legacy status shapes: absence is reported as unknown (None), never 0.
+    closeout_section = _closeout_section(run_dir)
+    excel_section = _materialization_section(run_dir)
+    waits_section = _wait_section(status_metrics, zhaoshang if isinstance(zhaoshang, Mapping) else {})
+    manual_blockers = _manual_blockers_section(
+        status,
+        jobs=job_rows,
+        crawls=crawl_rows,
+        db_available=db_available,
+    )
+    excel_output = _excel_output_section(status)
     bottleneck = _bottleneck_text(status, model, detail, zhaoshang, business)
     return {
         "schema_version": PERFORMANCE_SCHEMA_VERSION,
@@ -830,13 +2051,23 @@ def build_performance_snapshot(
             "day": "当日累计：来自当日持久化审计/状态库（非模拟）",
             "latest_tick": "最近一次 tick/closeout 的计数器（不是当天累计）",
             "configured": "产品/策略配置上限，不代表实际在途或服务商授权",
+            "latest_closeout": "最近一次 closeout 命令的完整墙钟（closeout_timings.json）",
+            "business_day_closeout": "当日全部 closeout 命令耗时累计（持久 sidecar 聚合，不是最近一次）",
+            "latest_materialization": "最近一次 Excel 物化尝试的实测阶段耗时（materialization_timings.json）",
+            "live_read": "Dashboard 读取时对只读 SQLite 的实时观测（pending 等待）",
+            "provider_side": "服务商服务端真实并发/配额不可从本地观测，保持未知（None）",
             "simulation": "离线容量实验数字不进入本区块",
         },
         "bottleneck": bottleneck,
+        "excel_output": excel_output,
         "model": model,
         "detail": detail,
         "auth": auth,
         "zhaoshang": zhaoshang,
+        "waits": waits_section,
+        "manual_blockers": manual_blockers,
+        "closeout": closeout_section,
+        "excel": excel_section,
         "sqlite": sqlite_snapshot,
         "business": business,
     }

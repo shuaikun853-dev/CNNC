@@ -2008,37 +2008,118 @@
     if (values.every((v) => v === "暂无数据")) return "暂无数据";
     return values.join(" / ") + " 毫秒";
   }
+  function perfScopeShort(scope) {
+    const labels = {
+      frozen_snapshot: "计入权威收口",
+      deduplicated_overlap: "与采集重叠，只计一次",
+      excluded_stale_closed: "已关闭，不计入",
+      excluded_out_of_scope: "范围外，不计入",
+      run_level_only: "仅运行级",
+      run_level_unattributed: "仅运行级未归属",
+    };
+    return labels[scope] || scope || "未标注范围";
+  }
+  function perfStageSum(stage) {
+    if (!stage || !stage.count || stage.sum_ms === null || stage.sum_ms === undefined) return "暂无数据";
+    return `${perfVal(stage.sum_ms)} 毫秒（${perfVal(stage.count)} 次）`;
+  }
   function performanceView(perf) {
     if (!perf || perf.available === false) {
       return { bottleneck: (perf && (perf.bottleneck || perf.message)) || "暂无数据", rows: [] };
     }
     const m = perf.model || {}, d = perf.detail || {}, z = perf.zhaoshang || {};
     const s = perf.sqlite || {}, b = perf.business || {}, a = perf.auth || {};
+    const c = perf.closeout || {}, ex = perf.excel || {}, w = perf.waits || {};
+    const mb = perf.manual_blockers || {}, eo = perf.excel_output || {};
     const modelAvail = m.available !== false;
     const detailAvail = d.available !== false;
     const zsAvail = z.available !== false;
     const sql = s.latest_command || null;
     const wait = m.slot_wait_ms || {};
     const cfg = m.configured || {};
-    const rows = [
-      ["模型：当日请求 / 成功 / 失败", modelAvail ? `${perfVal(m.requests)} / ${perfVal(m.success)} / ${perfVal(m.failed)}` : "暂无数据"],
-      ["模型：实际平均并发 / 峰值在途", modelAvail ? `${perfVal(m.avg_concurrency)} / ${perfVal(m.peak_inflight)}` : "暂无数据"],
-      ["模型：配置并发上限（非实际）", perfVal(cfg.effective_concurrency)],
-      ["模型：实际完成吞吐 QPS（活跃时段）", modelAvail ? `${perfVal(m.qps)} 次/秒` : "暂无数据"],
-      ["模型：响应耗时 P50 / P95 / P99", modelAvail ? perfLatency(m.latency_ms, ["p50_ms", "p95_ms", "p99_ms"]) : "暂无数据"],
-      ["模型：槽位等待 P95", perfLatency(wait, ["p95_ms"])],
-      ["模型：429 / 重试 / 超时", modelAvail ? `${perfVal(m.rate_limited)} / ${perfVal(m.retried_calls)} / ${perfVal(m.timeouts)}` : "暂无数据"],
-      ["模型：配额读取失败 / 重试（最近运行）", `${perfVal((m.quota_io || {}).read_failures)} / ${perfVal((m.quota_io || {}).read_retries)}`],
-      ["DETAIL：已处理 / 成功率", detailAvail ? `${perfVal(d.processed)} / ${perfVal(d.success_rate)}` : "暂无数据"],
-      ["DETAIL：响应耗时 P95", detailAvail ? perfLatency(d.response_ms, ["p95_ms"]) : "暂无数据"],
-      ["认证：今日刷新成功 / 人工登录需求 / 异常事件", a.available ? `${perfVal(a.auto_refresh_success)} / ${perfVal(a.manual_login_required_events)} / ${perfVal(a.auth_exception_events)}` : "暂无数据"],
-      ["招商局：创建任务数 / 平均任务大小", zsAvail ? `${perfVal(z.created_tasks)} / ${perfVal(z.avg_task_size)}` : "暂无数据"],
-      ["招商局：未完成任务 / 远端异常", zsAvail ? `${perfVal(z.unfinished_tasks)} / ${perfVal(z.remote_errors)}` : "暂无数据"],
-      ["招商局：平均排队等待（秒）", zsAvail && (z.queue_wait_seconds || {}).available ? perfVal(z.queue_wait_seconds.avg) : "暂无数据"],
-      ["SQLite：事务数 / 平均提交（毫秒）", sql ? `${perfVal(sql.tx_count)} / ${perfVal(sql.commit_ms_avg)}` : "暂无数据"],
-      ["SQLite：最大锁等待（毫秒） / 繁忙次数", sql ? `${perfVal(sql.lock_wait_ms_max)} / ${perfVal(sql.busy_count)}` : "暂无数据"],
-      ["业务：商品总数 / 已处理 / 当前积压", `${perfVal(b.total_products)} / ${perfVal(b.processed)} / ${perfVal(b.backlog)}`],
-    ].map(([label, value]) => ({ label, value }));
+    const conc = m.concurrency || {};
+    const tick = m.latest_tick || {};
+    const wt = w.latest_tick || {};
+    const wdb = w.day_from_db || {};
+    const cs = c.single || {}, cd = c.daily || {};
+    const exLatest = ex.latest || {}, exDay = ex.day || {}, exStages = exDay.stages || {};
+    const dayWait = wdb.eligible_to_submit_wait_seconds || {};
+    const rows = [];
+    const add = (label, value) => rows.push({
+      label,
+      value: value === null || value === undefined || value === "" ? "暂无数据" : String(value),
+    });
+
+    add("模型：当日请求 / 成功 / 失败", modelAvail ? `${perfVal(m.requests)} / ${perfVal(m.success)} / ${perfVal(m.failed)}` : "暂无数据");
+    add("模型：配置并发上限（产品硬上限，非实际在途）", perfVal(conc.configured_cap !== undefined ? conc.configured_cap : cfg.effective_concurrency));
+    add("模型：本 tick 本地已派发未结算峰值（非服务商并发）", modelAvail ? perfVal(tick.model_max_inflight !== undefined ? tick.model_max_inflight : conc.local_dispatched_unsettled_peak_latest_tick) : "暂无数据");
+    add("模型：客户端日志估算 HTTP 区间重叠峰值（非服务商并发）", modelAvail ? perfVal(m.peak_inflight) : "暂无数据");
+    add("模型：客户端日志估算平均在途（活跃时段 / 全时段）", modelAvail ? `${perfVal(m.avg_concurrency)} / ${perfVal(m.avg_concurrency_window)}` : "暂无数据");
+    add("模型：完成吞吐 QPS（活跃时段 / 全时段）", modelAvail ? `${perfVal(m.qps)} / ${perfVal(m.qps_window)} 次/秒` : "暂无数据");
+    add("模型并发口径", "配置上限=产品/策略硬上限；本 tick 本地派发峰值=已派发未结算批次（含 gate 等待）；客户端日志估算峰值=以完成日志 ts 减 duration_ms 回推区间重叠（非起止计时实测）；服务商侧真实并发=未知（不可本地观测）");
+    add("模型：响应耗时 P50 / P95 / P99", modelAvail ? perfLatency(m.latency_ms, ["p50_ms", "p95_ms", "p99_ms"]) : "暂无数据");
+    add("模型：槽位等待 P95 / 最大（客户端 gate）", perfLatency(wait, ["p95_ms", "max_ms"]));
+    add("模型：429 / 重试 / 超时", modelAvail ? `${perfVal(m.rate_limited)} / ${perfVal(m.retried_calls)} / ${perfVal(m.timeouts)}` : "暂无数据");
+    add("模型：配额读取失败 / 重试（最近运行）", `${perfVal((m.quota_io || {}).read_failures)} / ${perfVal((m.quota_io || {}).read_retries)}`);
+    add("DETAIL：已处理 / 成功率", detailAvail ? `${perfVal(d.processed)} / ${perfVal(d.success_rate)}` : "暂无数据");
+    add("DETAIL：响应耗时 P95", detailAvail ? perfLatency(d.response_ms, ["p95_ms"]) : "暂无数据");
+
+    add("收口：最近一次耗时（秒）", cs.available ? `${perfVal(cs.elapsed_seconds)} 秒${cs.outcome ? `（${cs.outcome}）` : ""}` : "暂无数据");
+    add("收口：当日累计耗时（秒） / 次数", cd.available ? `${perfVal(cd.elapsed_seconds)} 秒 / ${perfVal(cd.count)} 次` : "暂无数据");
+    let excelLatestPair = "暂无数据";
+    if (exLatest.available) {
+      if (exLatest.outcome === "reused" && (exLatest.excel_generate_ms === null || exLatest.excel_generate_ms === undefined) && (exLatest.excel_save_publish_ms === null || exLatest.excel_save_publish_ms === undefined)) {
+        excelLatestPair = "未重新生成（复用已有 Excel）";
+      } else {
+        excelLatestPair = `${perfVal(exLatest.excel_generate_ms)} / ${perfVal(exLatest.excel_save_publish_ms)} 毫秒`;
+      }
+    }
+    add("Excel：最近一次生成 / 保存发布（毫秒）", excelLatestPair);
+    add("清单：最近一次生成+校验（毫秒）", exLatest.available ? perfVal(exLatest.manifest_generate_validate_ms) : "暂无数据");
+    add("Excel：当日累计生成 / 保存发布 / 清单校验", exDay.available
+      ? `${perfStageSum(exStages.excel_generate_ms)} / ${perfStageSum(exStages.excel_save_publish_ms)} / ${perfStageSum(exStages.manifest_generate_validate_ms)}`
+      : "暂无数据");
+
+    const act = wt.active_aggregation_wait || {}, elig = wt.eligible_to_submit_wait || {};
+    add("等待：活跃聚合 / 资格→提交（最近 tick，最大毫秒）", (act.available || elig.available) ? `${perfVal(act.max_ms)} / ${perfVal(elig.max_ms)} 毫秒` : "暂无数据");
+    add("等待：资格→提交（当日已提交 平均 / P95 / 最大，秒）", dayWait.available ? `${perfVal(dayWait.avg)} / ${perfVal(dayWait.p95)} / ${perfVal(dayWait.max)}` : "暂无数据");
+    const tickOldest = wt.oldest_pending_age_seconds, liveOldest = wdb.oldest_pending_wait_seconds;
+    add("等待：最老待提交（最近 tick / 实时，秒）", (tickOldest === null || tickOldest === undefined) && (liveOldest === null || liveOldest === undefined) ? "暂无数据" : `${perfVal(tickOldest)} / ${perfVal(liveOldest)}`);
+    add("等待：待提交行数（实时）", wdb.pending_rows === null || wdb.pending_rows === undefined ? "暂无数据" : `${perfVal(wdb.pending_rows)} 条（缺 pending_since 锚点 ${perfVal(wdb.pending_rows_missing_anchor)} 条）`);
+    add("延迟提交：原因", (w.delayed_submit || {}).available ? w.delayed_submit.text : "暂无数据：旧数据没有提交延迟计数");
+    if (wt.flush_reason_detail && wt.flush_reason_detail.length) {
+      add("等待：最近 tick 冲刷原因", wt.flush_reason_detail.map((r) => `${r.label}×${perfVal(r.count)}`).join("；"));
+    }
+
+    let authRecoveryText = "暂无数据";
+    if (a.available) {
+      if (a.recovery_counts) {
+        authRecoveryText = `${perfVal(a.recovery_counts.auto)} / ${perfVal(a.recovery_counts.manual)} / ${perfVal(a.recovery_counts.unknown)}`;
+      } else if (a.auto_refresh_success !== null && a.auto_refresh_success !== undefined) {
+        authRecoveryText = `暂无数据 / 暂无数据 / ${perfVal(a.auto_refresh_success)}（旧字段合计，来源未分）`;
+      }
+    }
+    add("认证：自动恢复 / 人工重登恢复 / 来源未知（今日）", authRecoveryText);
+    add("认证：需人工登录事件 / 其他异常事件", a.available ? `${perfVal(a.manual_login_required_events)} / ${perfVal(a.auth_exception_events)}` : "暂无数据");
+
+    add("招商局：创建任务数 / 平均任务大小", zsAvail ? `${perfVal(z.created_tasks)} / ${perfVal(z.avg_task_size)}` : "暂无数据");
+    add("招商局：未完成任务 / 远端异常", zsAvail ? `${perfVal(z.unfinished_tasks)} / ${perfVal(z.remote_errors)}` : "暂无数据");
+    add("招商局：平均排队等待（秒）", zsAvail && (z.queue_wait_seconds || {}).available ? perfVal(z.queue_wait_seconds.avg) : "暂无数据");
+
+    add("人工阻塞：口径", mb.summary || "暂无数据");
+    const groups = Array.isArray(mb.groups) ? mb.groups : [];
+    groups.filter((g) => g && Number(g.count) > 0).slice(0, 8).forEach((g) => {
+      add(`人工阻塞：${g.label || g.reason_code || "未分类"}（${perfScopeShort(g.scope)}）`, `${perfVal(g.count)} 项`);
+    });
+    add("无 Excel：直接原因", eo.available === false ? "暂无数据" : (eo.summary_text || "暂无数据"));
+    add("最终 Excel：已生成 / 已收口", eo.available === false || eo.available === undefined ? "暂无数据" : `${eo.has_excel ? "是" : "否"} / ${eo.finalized ? "是" : "否"}`);
+    if (b.run_level_backlog !== undefined && b.run_level_backlog !== null) {
+      add("业务：积压口径（权威 / 运行级）", `${b.backlog_scope && b.backlog_scope.basis === "frozen_snapshot" ? "冻结快照去重" : (b.backlog_scope && b.backlog_scope.basis) || "未标注"} / 运行级 ${perfVal(b.run_level_backlog)} 条`);
+    }
+
+    add("SQLite：事务数 / 平均提交（毫秒）", sql ? `${perfVal(sql.tx_count)} / ${perfVal(sql.commit_ms_avg)}` : "暂无数据");
+    add("SQLite：最大锁等待（毫秒） / 繁忙次数", sql ? `${perfVal(sql.lock_wait_ms_max)} / ${perfVal(sql.busy_count)}` : "暂无数据");
+    add("业务：商品总数 / 已处理 / 当前积压", `${perfVal(b.total_products)} / ${perfVal(b.processed)} / ${perfVal(b.backlog)}`);
     return {
       bottleneck: (perf.bottleneck || {}).text || "暂无数据",
       rows,

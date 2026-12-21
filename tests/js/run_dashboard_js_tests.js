@@ -101,29 +101,111 @@ function test_performance_view_seams() {
   check("perf: missing -> 暂无数据", missing.bottleneck.includes("暂无数据"));
   const view = performanceView({
     bottleneck: { text: "主要等待人工处理" }, scopes: { day: "当日" },
+    closeout: {
+      single: { available: true, elapsed_seconds: 12.5, outcome: "COMPLETED", passes: 2 },
+      daily: { available: true, elapsed_seconds: 30, count: 2 },
+    },
+    excel: {
+      available: true,
+      latest: { available: true, outcome: "published", excel_generate_ms: 100, excel_save_publish_ms: 40, manifest_generate_validate_ms: 20 },
+      day: { available: true, stages: {
+        excel_generate_ms: { count: 1, sum_ms: 100 },
+        excel_save_publish_ms: { count: 1, sum_ms: 40 },
+        manifest_generate_validate_ms: { count: 1, sum_ms: 20 },
+      } },
+    },
+    waits: {
+      latest_tick: {
+        active_aggregation_wait: { available: true, rows: 0, max_ms: 0 },
+        eligible_to_submit_wait: { available: true, rows: 2, max_ms: 120 },
+        oldest_pending_age_seconds: 0,
+        flush_reason_detail: [{ label: "同 tick 立即提交（新策略）", count: 1 }],
+      },
+      delayed_submit: { available: true, text: "最近一次 tick 未因聚合策略或预算不足延迟提交。" },
+      day_from_db: {
+        eligible_to_submit_wait_seconds: { available: true, avg: 5, p95: 8, max: 9 },
+        oldest_pending_wait_seconds: 0, pending_rows: 0, pending_rows_missing_anchor: 0,
+      },
+    },
+    manual_blockers: {
+      summary: "冻结快照内人工阻塞 13 条；运行级另有范围外残留 4 个。",
+      groups: [
+        { label: "远端任务已结束但未找到精确 SQL 结果（无价格行）", reason_code: "REMOTE_TASK_NO_SQL_RESULT", count: 12, scope: "frozen_snapshot" },
+        { label: "远端任务需人工（无错误文本）", reason_code: "REMOTE_MANUAL_NO_ERROR", count: 4, scope: "excluded_out_of_scope" },
+      ],
+    },
+    excel_output: {
+      available: true, has_excel: false, finalized: false, summary_text: "13 条必爬行采集终态失败/需人工",
+      code: "CRAWL_TERMINAL",
+    },
     model: {
       available: true, requests: 4, success: 2, failed: 2, avg_concurrency: 1.5,
-      peak_inflight: 2, qps: 3, configured: { effective_concurrency: 256 },
+      avg_concurrency_window: 0.75, peak_inflight: 2, qps: 3, qps_window: 1.5,
+      configured: { effective_concurrency: 256 }, concurrency: { configured_cap: 256 },
+      latest_tick: { model_max_inflight: 7 },
       latency_ms: { available: true, p50_ms: 10, p95_ms: 20, p99_ms: 30 },
-      slot_wait_ms: { available: false }, rate_limited: 1, retried_calls: 1, timeouts: 0,
+      slot_wait_ms: { available: true, p95_ms: 20, max_ms: 30 }, rate_limited: 1, retried_calls: 1, timeouts: 0,
     },
     detail: { available: true, processed: 1, success_rate: 1, response_ms: { available: true, p95_ms: 5 } },
-    auth: { available: true, auto_refresh_success: 1, manual_login_required_events: 0, auth_exception_events: 1 },
+    auth: { available: true, auto_refresh_success: 1, recovery_counts: { auto: 1, manual: 2, unknown: 3, total: 6 }, manual_login_required_events: 0, auth_exception_events: 1 },
     zhaoshang: { available: true, created_tasks: 2, avg_task_size: 3, unfinished_tasks: 0, remote_errors: 0, queue_wait_seconds: { available: false } },
     sqlite: { available: true, latest_command: { tx_count: 10, commit_ms_avg: 0.5, lock_wait_ms_max: 0.1, busy_count: 0 } },
-    business: { total_products: 10, processed: 9, backlog: 1 },
+    business: { total_products: 10, processed: 9, backlog: 1, run_level_backlog: 5, backlog_scope: { basis: "frozen_snapshot" } },
   });
   check("perf: bottleneck text", view.bottleneck === "主要等待人工处理");
   const byLabel = Object.fromEntries(view.rows.map((r) => [r.label, r.value]));
-  check("perf: configured vs actual", byLabel["模型：配置并发上限（非实际）"] === "256" &&
-    byLabel["模型：实际平均并发 / 峰值在途"] === "1.5 / 2");
+  check("perf: configured cap / local dispatched peak / client overlap peak are distinct",
+    byLabel["模型：配置并发上限（产品硬上限，非实际在途）"] === "256" &&
+    byLabel["模型：本 tick 本地已派发未结算峰值（非服务商并发）"] === "7" &&
+    byLabel["模型：客户端日志估算 HTTP 区间重叠峰值（非服务商并发）"] === "2");
+  check("perf: client avg in-flight active/whole window", byLabel["模型：客户端日志估算平均在途（活跃时段 / 全时段）"] === "1.5 / 0.75");
+  check("perf: active and whole-window QPS both explicit", byLabel["模型：完成吞吐 QPS（活跃时段 / 全时段）"] === "3 / 1.5 次/秒");
+  check("perf: concurrency caveat is rendered", (byLabel["模型并发口径"] || "").includes("服务商侧真实并发=未知"));
   check("perf: zero is 0", byLabel["模型：429 / 重试 / 超时"] === "1 / 1 / 0");
-  check("perf: unknown slot wait is 暂无数据", byLabel["模型：槽位等待 P95"] === "暂无数据");
+  check("perf: slot wait P95/max", byLabel["模型：槽位等待 P95 / 最大（客户端 gate）"] === "20 / 30 毫秒");
+  check("perf: single closeout elapsed", byLabel["收口：最近一次耗时（秒）"] === "12.5 秒（COMPLETED）");
+  check("perf: daily cumulative closeout", byLabel["收口：当日累计耗时（秒） / 次数"] === "30 秒 / 2 次");
+  check("perf: excel generate/save-publish latest", byLabel["Excel：最近一次生成 / 保存发布（毫秒）"] === "100 / 40 毫秒");
+  check("perf: manifest generate+validate latest", byLabel["清单：最近一次生成+校验（毫秒）"] === "20");
+  check("perf: excel day cumulative", byLabel["Excel：当日累计生成 / 保存发布 / 清单校验"] === "100 毫秒（1 次） / 40 毫秒（1 次） / 20 毫秒（1 次）");
+  check("perf: active aggregation vs eligible->submit max", byLabel["等待：活跃聚合 / 资格→提交（最近 tick，最大毫秒）"] === "0 / 120 毫秒");
+  check("perf: day eligible->submit distribution", byLabel["等待：资格→提交（当日已提交 平均 / P95 / 最大，秒）"] === "5 / 8 / 9");
+  check("perf: oldest pending tick/live", byLabel["等待：最老待提交（最近 tick / 实时，秒）"] === "0 / 0");
+  check("perf: delayed-submit reason text", byLabel["延迟提交：原因"].includes("未因聚合策略或预算不足延迟提交"));
+  check("perf: auth recovery auto/manual/unknown", byLabel["认证：自动恢复 / 人工重登恢复 / 来源未知（今日）"] === "1 / 2 / 3");
+  check("perf: manual blocker grouping by reason and scope",
+    byLabel["人工阻塞：远端任务已结束但未找到精确 SQL 结果（无价格行）（计入权威收口）"] === "12 项" &&
+    byLabel["人工阻塞：远端任务需人工（无错误文本）（范围外，不计入）"] === "4 项");
+  check("perf: direct reason no Excel", byLabel["无 Excel：直接原因"] === "13 条必爬行采集终态失败/需人工");
+  check("perf: final excel flags", byLabel["最终 Excel：已生成 / 已收口"] === "否 / 否");
   check("perf: unknown queue wait", byLabel["招商局：平均排队等待（秒）"] === "暂无数据");
-  const zeros = performanceView({ model: { available: true, requests: 0, success: 0, failed: 0 } });
+  const zeros = performanceView({ model: {
+    available: true, requests: 0, success: 0, failed: 0,
+    slot_wait_ms: { available: false }, configured: { effective_concurrency: 256 }, latest_tick: {},
+  } });
   const zr = Object.fromEntries(zeros.rows.map((r) => [r.label, r.value]));
   check("perf: zero requests stays 0", zr["模型：当日请求 / 成功 / 失败"] === "0 / 0 / 0");
-  check("perf: active-window QPS label is explicit", !!zr["模型：实际完成吞吐 QPS（活跃时段）"]);
+  check("perf: zero/deferred waits are rendered as real zero when present", zr["模型：429 / 重试 / 超时"] === "暂无数据 / 暂无数据 / 暂无数据");
+  check("perf: unknown slot wait is 暂无数据", zr["模型：槽位等待 P95 / 最大（客户端 gate）"] === "暂无数据");
+  check("perf: active+whole QPS label is explicit", !!zr["模型：完成吞吐 QPS（活跃时段 / 全时段）"]);
+  check("perf: missing timings stay 暂无数据, not 0",
+    zr["收口：最近一次耗时（秒）"] === "暂无数据" &&
+    zr["收口：当日累计耗时（秒） / 次数"] === "暂无数据" &&
+    zr["Excel：最近一次生成 / 保存发布（毫秒）"] === "暂无数据" &&
+    zr["清单：最近一次生成+校验（毫秒）"] === "暂无数据" &&
+    zr["延迟提交：原因"].includes("暂无数据") &&
+    zr["无 Excel：直接原因"] === "暂无数据");
+  const reused = performanceView({
+    excel: { latest: { available: true, outcome: "reused", excel_generate_ms: null, excel_save_publish_ms: null, manifest_generate_validate_ms: 5 } },
+  });
+  const reusedMap = Object.fromEntries(reused.rows.map((r) => [r.label, r.value]));
+  check("perf: reused Excel is not reported as zero generation",
+    reusedMap["Excel：最近一次生成 / 保存发布（毫秒）"].includes("复用已有 Excel") &&
+    reusedMap["清单：最近一次生成+校验（毫秒）"] === "5");
+  const legacyAuth = performanceView({ auth: { available: true, auto_refresh_success: 3 } });
+  const legacyMap = Object.fromEntries(legacyAuth.rows.map((r) => [r.label, r.value]));
+  check("perf: legacy auth total without provenance is labelled unknown",
+    legacyMap["认证：自动恢复 / 人工重登恢复 / 来源未知（今日）"] === "暂无数据 / 暂无数据 / 3（旧字段合计，来源未分）");
 }
 
 function test_remote_job_diagnostic_view() {

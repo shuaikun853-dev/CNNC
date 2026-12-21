@@ -121,6 +121,10 @@ def _deps(state: State) -> TickDependencies:
 def _config(
     *,
     enabled: bool = True,
+    # These tests pin the explicit legacy cross-tick fill mode so the opt-in
+    # aggregation capability stays covered.  Production defaults to same-tick;
+    # see tests/test_crawl_same_tick_submit_20261218.py.
+    same_tick_only: bool = False,
     target: int = 3,
     max_wait: float = 600.0,
     cutoff_lead: float = 60.0,
@@ -134,6 +138,7 @@ def _config(
         lease_ttl_seconds=1440,
         cutoff_at=cutoff or datetime(2026, 8, 11, 23, 0, tzinfo=UTC),
         crawl_submit_aggregation_enabled=enabled,
+        crawl_submit_same_tick_only=same_tick_only,
         crawl_submit_target_members=target,
         crawl_submit_max_wait_seconds=max_wait,
         crawl_submit_cutoff_lead_seconds=cutoff_lead,

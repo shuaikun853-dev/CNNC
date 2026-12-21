@@ -44,12 +44,23 @@ from app.services.incremental_audit_materializer import (
     MaterializationResult,
 )
 from app.services.page_price_semantics import (
+    CRAWL_PENDING_STATES,
+    EXPORT_NO_PRICE_RSP_DESC,
+    EXPORT_NO_PRICE_TERMINAL_EVIDENCE_TYPE,
+    INFLIGHT_REMOTE_STATES,
+    RECOVERY_EXHAUSTED_EVIDENCE_TYPE,
+    RECOVERY_EXHAUSTED_REMOTE_STATE,
+    UNSUBMITTED_REMOTE_STATES,
     FinalPagePriceProjection,
     build_final_page_price_projection,
+    classify_finalize_crawl,
+    classify_finalize_remote_jobs,
     crawl_identity,
     remote_job_is_closed_by_local_fallback,
+    valid_no_result_result as _valid_no_result,
     valid_page_price_result,
     valid_projected_page_price,
+    valid_recovery_exhausted_evidence as _valid_recovery_exhausted_evidence,
 )
 from app.services.customer_match_attributes import collect_customer_attributes, customer_attribute_cache_key
 from app.services.completion_integrity import (
@@ -260,21 +271,9 @@ def is_recoverable_finalize_wait(readiness: FinalizeReadiness | None) -> bool:
     return has_pending and not has_actionable_blocker
 
 
-# Crawl rows in any of these states keep the ordinary coarse crawl_pending
-# count; force-finalize further splits them into tolerable vs intolerable.
-CRAWL_PENDING_STATES = frozenset({
-    "PENDING",
-    "PRIORITY_PENDING",
-    "SUBMITTED",
-    "RUNNING",
-    "EXPORTED",
-    "RETRYABLE_FAILED",
-    "SUBMIT_UNKNOWN",
-})
-# Remote jobs already submitted to Zhaoshang and still awaiting execution or
-# harvest.  These are the only blockers force-finalize may give up waiting on.
-INFLIGHT_REMOTE_STATES = frozenset({"SUBMITTED", "RUNNING", "EXPORTED"})
-UNSUBMITTED_REMOTE_STATES = frozenset({"SUBMIT_INTENT", "SUBMIT_UNKNOWN", "PRIORITY_PENDING"})
+# CRAWL_PENDING_STATES / INFLIGHT_REMOTE_STATES / UNSUBMITTED_REMOTE_STATES
+# are imported from app.services.page_price_semantics so the read-only status
+# projection and finalize classify the frozen scope with one shared rule set.
 
 FORCE_FINALIZE_REASON = "operator accepted limited remote crawl incompleteness"
 FORCE_FINALIZE_INCOMPLETE_TASKS_KEY = "force_finalize_incomplete_tasks"
@@ -587,20 +586,6 @@ def _force_legacy_error_type(
     return reason or "FORCE_FINALIZE_BLOCKED"
 
 
-def _crawl_awaiting_remote(
-    crawl: Mapping[str, Any],
-    remote_jobs: Mapping[int, Mapping[str, Any]],
-) -> bool:
-    """True when this crawl row is bound to an in-flight Zhaoshang task."""
-    state = normalize_cell_str(crawl.get("state"))
-    if state in INFLIGHT_REMOTE_STATES:
-        return True
-    if state in {"PENDING", "PRIORITY_PENDING", "RETRYABLE_FAILED"}:
-        job = remote_jobs.get(int(crawl.get("remote_job_id") or 0))
-        return bool(job is not None and normalize_cell_str(job.get("state")) in INFLIGHT_REMOTE_STATES)
-    return False
-
-
 def _decode_json(value: object, expected: type, field: str) -> Any:
     try:
         decoded = json.loads(str(value or ""))
@@ -812,78 +797,9 @@ def _valid_crawl_price(result: Mapping[str, Any]) -> bool:
     return valid_page_price_result(result)
 
 
-EXPORT_NO_PRICE_TERMINAL_EVIDENCE_TYPE = "EXPORT_NO_PRICE_TERMINAL"
-EXPORT_NO_PRICE_RSP_DESC = "未检索到商品价格信息"
-RECOVERY_EXHAUSTED_EVIDENCE_TYPE = "REMOTE_STALL_RECOVERY_EXHAUSTED"
-RECOVERY_EXHAUSTED_REMOTE_STATE = "RECOVERY_EXHAUSTED"
-
-
-def _valid_no_result(result: Mapping[str, Any]) -> bool:
-    evidence_type = normalize_cell_str(result.get("evidence_type"))
-    if evidence_type == EXPORT_NO_PRICE_TERMINAL_EVIDENCE_TYPE:
-        try:
-            export_count = int(result.get("export_count"))
-        except (TypeError, ValueError):
-            return False
-        export_valid = (
-            normalize_cell_str(result.get("export_rspDesc")) == EXPORT_NO_PRICE_RSP_DESC
-            and export_count == 0
-        )
-    elif evidence_type == RECOVERY_EXHAUSTED_EVIDENCE_TYPE:
-        try:
-            export_count = int(result.get("export_count"))
-        except (TypeError, ValueError):
-            return False
-        export_valid = (
-            normalize_cell_str(result.get("remote_state")) == RECOVERY_EXHAUSTED_REMOTE_STATE
-            and int(result.get("recovery_attempt") or 0) == 1
-            and bool(result.get("disable_confirmed"))
-            and bool(result.get("enable_confirmed"))
-            and bool(result.get("post_recovery_harvest_checked"))
-            and export_count == 0
-        )
-    else:
-        export_valid = evidence_type == "EXPORTED_NO_MATCHING_ROW"
-    return (
-        normalize_cell_str(result.get("page_price_status")) == "NO_RESULT"
-        and result.get("page_price_value") is None
-        and export_valid
-        and bool(normalize_cell_str(result.get("no_result_reason")))
-    )
-
-
-def _valid_recovery_exhausted_evidence(remote_job: Mapping[str, Any]) -> bool:
-    """Accept the local give-up terminal only with its complete proof."""
-    if not bool(int(remote_job.get("post_attempted") or 0)):
-        return False
-    if not normalize_cell_str(remote_job.get("remote_identity")):
-        return False
-    if int(remote_job.get("recovery_attempts") or 0) != 1:
-        return False
-    try:
-        evidence = json.loads(str(remote_job.get("recovery_evidence_json") or ""))
-    except (TypeError, ValueError, json.JSONDecodeError):
-        return False
-    if not isinstance(evidence, dict):
-        return False
-    restart = evidence.get("restart")
-    if not isinstance(restart, dict) or normalize_cell_str(restart.get("phase")) != "ENABLE_CONFIRMED":
-        return False
-    disable_evidence = restart.get("disable_evidence")
-    enable_evidence = restart.get("enable_evidence")
-    if not (
-        isinstance(disable_evidence, dict)
-        and disable_evidence.get("confirmed_disabled") is True
-        and isinstance(enable_evidence, dict)
-        and enable_evidence.get("confirmed_enabled") is True
-    ):
-        return False
-    try:
-        datetime.fromisoformat(str(restart.get("recovery_at") or ""))
-    except (TypeError, ValueError):
-        return False
-    return True
-
+# ``_valid_no_result`` and ``_valid_recovery_exhausted_evidence`` are imported
+# from app.services.page_price_semantics at the top of this module; existing
+# callers (dashboard projection, tests) keep importing them from here.
 
 def _conflicting_export_price_reason(
     remote_job: Mapping[str, Any] | None,
@@ -1138,7 +1054,10 @@ def build_frozen_audit_artifact(
     local_closed_remote_job_ids = {
         job_id
         for job_id, crawl_rows in crawls_by_remote_job.items()
-        if remote_job_is_closed_by_local_fallback(crawl_rows)
+        if remote_job_is_closed_by_local_fallback(
+            crawl_rows,
+            remote_state=str((remote_jobs.get(job_id) or {}).get("state") or ""),
+        )
     }
     replacements_by_old = {
         int(replacement["old_remote_job_id"]): replacement
@@ -1286,8 +1205,6 @@ def build_frozen_audit_artifact(
             counts["model_pending"] += 1
 
         crawl_candidates = crawls_by_key.get(_crawl_key(row), [])
-        successful = [crawl for crawl in crawl_candidates if crawl["state"] == "SUCCESS"]
-        no_results = [crawl for crawl in crawl_candidates if crawl["state"] == "NO_RESULT"]
         required = bool(row.get("__crawl_required", bool(normalize_cell_str(row.get("extLink")))))
         if required and price_state.key == CUSTOMER_ABSENT_SKIPPED:
             # WP6: the authoritative customer snapshot proves the document is
@@ -1312,69 +1229,31 @@ def build_frozen_audit_artifact(
                 if crawl.get("remote_job_id") is not None
                 and int(crawl["remote_job_id"]) not in local_closed_remote_job_ids
             )
-        review_selected: Mapping[str, Any] | None = None
-        review_status = "NOT_REQUIRED"
+        # One shared decision with read-only status (page_price_semantics):
+        # review outcome, price evidence and every finalize readiness counter.
+        crawl_decision = classify_finalize_crawl(
+            crawl_candidates,
+            required=required,
+            remote_jobs=remote_jobs,
+        )
+        review_selected: Mapping[str, Any] | None = crawl_decision.selected
+        review_status = crawl_decision.review_status
         review_price: Decimal | None = None
-        review_reason = ""
-        if successful:
-            selected = max(successful, key=lambda value: int(value["id"]))
-            review_selected = selected
-            crawl_result = _decode_json(selected.get("result_json"), dict, "crawl result")
-            if _valid_crawl_price(crawl_result):
-                review_price = parse_decimal(crawl_result.get("page_price_value"))
-                row["__page_price_value"] = review_price
-                row["__page_price_status"] = crawl_result.get("page_price_status")
-                row["__page_price_source"] = crawl_result.get("page_price_source")
-                review_status = "SUCCESS"
-            elif required:
-                counts["crawl_invalid_price"] += 1
-                review_status = "MANUAL_REVIEW"
-                review_reason = "crawl result has no valid exact price"
-        elif no_results:
-            selected = max(no_results, key=lambda value: int(value["id"]))
-            review_selected = selected
-            crawl_result = _decode_json(selected.get("result_json"), dict, "crawl no-result evidence")
-            if _valid_no_result(crawl_result):
-                row["__page_price_value"] = None
-                row["__page_price_status"] = "NO_RESULT"
-                row["__page_price_source"] = crawl_result.get("page_price_source") or "招商局（无采集结果）"
-                counts["crawl_no_result"] += 1
-                review_status = "NO_RESULT"
-            elif required:
-                counts["crawl_invalid_price"] += 1
-                review_status = "MANUAL_REVIEW"
-                review_reason = "crawl NO_RESULT evidence is invalid"
-        elif required:
-            review_selected = max(crawl_candidates, key=lambda value: int(value["id"])) if crawl_candidates else None
-            review_status = "MANUAL_REVIEW"
-            if not crawl_candidates:
-                counts["crawl_unplanned"] += 1
-                review_reason = "required crawl identity has no durable crawl work"
-            elif any(crawl["state"] in CRAWL_PENDING_STATES for crawl in crawl_candidates):
-                counts["crawl_pending"] += 1
-                pending_candidates = [
-                    crawl for crawl in crawl_candidates if crawl["state"] in CRAWL_PENDING_STATES
-                ]
-                if any(crawl["state"] == "SUBMIT_UNKNOWN" for crawl in pending_candidates):
-                    counts["crawl_submit_unknown"] += 1
-                elif all(_crawl_awaiting_remote(crawl, remote_jobs) for crawl in pending_candidates):
-                    counts["crawl_awaiting_remote"] += 1
-                elif all(crawl.get("remote_job_id") is None for crawl in pending_candidates):
-                    counts["crawl_pending_waiting_submit"] += 1
-                elif all(
-                    normalize_cell_str(
-                        (remote_jobs.get(int(crawl.get("remote_job_id") or 0)) or {}).get("state")
-                    )
-                    in UNSUBMITTED_REMOTE_STATES
-                    for crawl in pending_candidates
-                ):
-                    counts["crawl_pending_awaiting_priority"] += 1
-                else:
-                    counts["crawl_pending_blocked"] += 1
-                review_reason = normalize_cell_str(review_selected.get("error_text")) if review_selected else ""
-            else:
-                counts["crawl_terminal"] += 1
-                review_reason = normalize_cell_str(review_selected.get("error_text")) if review_selected else ""
+        review_reason = crawl_decision.reason
+        if crawl_decision.kind == "SUCCESS":
+            review_price = parse_decimal(crawl_decision.price_value)
+            row["__page_price_value"] = review_price
+            row["__page_price_status"] = crawl_decision.price_status
+            row["__page_price_source"] = crawl_decision.price_source
+        elif crawl_decision.kind == "NO_RESULT":
+            row["__page_price_value"] = None
+            row["__page_price_status"] = "NO_RESULT"
+            row["__page_price_source"] = crawl_decision.price_source
+        for counter in crawl_decision.counters:
+            counts[counter] += 1
+        if crawl_decision.kind in {"PENDING", "TERMINAL"}:
+            # Same diagnostic precedence as before: export-price conflict, then
+            # the bound remote job's error, then the crawl state fallback.
             if review_selected is not None:
                 remote_job_id = int(review_selected.get("remote_job_id") or 0)
                 remote_job = remote_jobs.get(remote_job_id)
@@ -1425,70 +1304,19 @@ def build_frozen_audit_artifact(
         row["__crawl_required"] = required
         rows.append(row)
 
-    pending_remote_states = {
-        "SUBMIT_INTENT",
-        "SUBMIT_UNKNOWN",
-        "PRIORITY_PENDING",
-        "SUBMITTED",
-        "RUNNING",
-        "EXPORTED",
-    }
-    for job_id in relevant_remote_job_ids:
-        remote_job = remote_jobs.get(job_id)
-        state = normalize_cell_str(remote_job.get("state") if remote_job else "")
-        if state == "COMPLETED":
-            if (
-                remote_job is not None
-                and bool(int(remote_job.get("post_attempted") or 0))
-                and bool(normalize_cell_str(remote_job.get("remote_identity")))
-            ):
-                continue
-            counts["remote_invalid"] += 1
-            continue
-        if state == "RECOVERY_EXHAUSTED":
-            # A local give-up is acceptable only with its complete durable
-            # recovery proof; anything less stays an invalid-state blocker.
-            if remote_job is not None and _valid_recovery_exhausted_evidence(remote_job):
-                continue
-            counts["remote_invalid"] += 1
-            continue
-        if state == "SUPERSEDED":
-            # A manual rebuild durably retired this task; its replacement job
-            # carries the remaining work, so the old task neither blocks nor
-            # counts as pending/manual. Without a recorded replacement whose
-            # new job still exists, SUPERSEDED is not trusted evidence.
-            replacement = replacements_by_old.get(job_id)
-            if replacement is not None and int(replacement["new_remote_job_id"]) in remote_jobs:
-                continue
-            counts["remote_invalid"] += 1
-            continue
-        if state in pending_remote_states:
-            counts["remote_pending"] += 1
-            if state == "SUBMIT_INTENT":
-                counts["remote_intent"] += 1
-            elif state == "SUBMIT_UNKNOWN":
-                counts["remote_submit_unknown"] += 1
-            elif state == "PRIORITY_PENDING":
-                counts["remote_priority_pending"] += 1
-            else:
-                counts["remote_awaiting_remote"] += 1
-        elif state == "MANUAL_REQUIRED":
-            counts["remote_manual"] += 1
-        else:
-            counts["remote_invalid"] += 1
-
-    # WP6 frozen-snapshot counts: in-flight tasks are "remote_incomplete";
-    # every not-yet-settled intent/unknown/priority/manual/invalid task is
-    # "unresolved_remote_tasks" (SUPERSEDED and proven RECOVERY_EXHAUSTED were
-    # already skipped above and never counted).
-    counts["remote_incomplete_jobs"] = counts["remote_awaiting_remote"]
-    counts["remote_unresolved_tasks"] = (
-        counts["remote_intent"]
-        + counts["remote_submit_unknown"]
-        + counts["remote_priority_pending"]
-        + counts["remote_manual"]
-        + counts["remote_invalid"]
+    # One shared classification with read-only status (page_price_semantics):
+    # only jobs linked to required frozen rows (and not locally closed by
+    # all-success crawl evidence) are in scope; COMPLETED proof,
+    # RECOVERY_EXHAUSTED proof and SUPERSEDED-with-existing-replacement skip.
+    remote_counts = classify_finalize_remote_jobs(
+        relevant_remote_job_ids,
+        remote_jobs,
+        {
+            int(old_id): int(replacement["new_remote_job_id"])
+            for old_id, replacement in replacements_by_old.items()
+        },
     )
+    counts.update(remote_counts.as_counts())
 
     readiness = FinalizeReadiness(
         **counts,

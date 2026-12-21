@@ -6,15 +6,21 @@ import dataclasses
 import hashlib
 import json
 import os
+import time
 import uuid
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from openpyxl import load_workbook
+
+from app.services.closeout_timings import (
+    build_materialization_record,
+    record_materialization_timing,
+)
 
 
 TENANT_ID = "188605"
@@ -66,6 +72,9 @@ class MaterializationResult:
     #: Durable completeness evidence requested for this publication (None for
     #: legacy/v1 reuse).
     completeness: Mapping[str, Any] | None = None
+    #: Additive wall-clock timing evidence for this attempt (None only for
+    #: historical callers/tests constructing the dataclass directly).
+    timing: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -126,6 +135,16 @@ def _file_sha256(path: Path) -> str:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def _elapsed_ms(started: float) -> float:
+    """Monotonic elapsed milliseconds, rounded to the persisted precision."""
+    return round(max(0.0, (time.perf_counter() - started) * 1000.0), 3)
+
+
+def _sum_ms(timing: Mapping[str, Any], *keys: str) -> float | None:
+    values = [float(timing[key]) for key in keys if isinstance(timing.get(key), (int, float))]
+    return round(sum(values), 3) if values else None
 
 
 class LegacyWorkbookMaterializer:
@@ -390,13 +409,24 @@ class LegacyWorkbookMaterializer:
         artifact: FrozenAuditArtifact,
         input_manifest_sha256: str,
         completeness: Mapping[str, Any] | None = None,
+        timing: dict[str, Any] | None = None,
     ) -> MaterializationResult:
+        # The reuse path never generates/saves a workbook; it validates the
+        # published bytes and the manifest projection.  ``timing`` collects
+        # only the steps that actually ran.
+        timing = timing if timing is not None else {}
+        started = time.perf_counter()
         try:
             projection = self._validate_workbook(output_path, artifact)
         except MaterializationValidationError as exc:
             raise ArtifactConflictError("published workbook no longer matches its frozen artifact") from exc
+        finally:
+            timing["validate_workbook_ms"] = _elapsed_ms(started)
+        started = time.perf_counter()
         workbook_sha256 = _file_sha256(output_path)
+        timing["workbook_sha256_ms"] = _elapsed_ms(started)
         if manifest_path.is_file():
+            started = time.perf_counter()
             try:
                 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError) as exc:
@@ -425,23 +455,31 @@ class LegacyWorkbookMaterializer:
             resolved_completeness = (
                 existing_completeness if isinstance(existing_completeness, Mapping) else None
             )
+            manifest_sha256 = _file_sha256(manifest_path)
+            timing["manifest_read_validate_ms"] = _elapsed_ms(started)
             return MaterializationResult(
                 output_path,
                 manifest_path,
                 input_manifest_sha256,
-                _file_sha256(manifest_path),
+                manifest_sha256,
                 workbook_sha256,
                 len(projection.keys),
                 True,
                 completeness=resolved_completeness,
             )
 
+        started = time.perf_counter()
         if self._embedded_manifest_hash(output_path) != input_manifest_sha256:
             raise ArtifactConflictError("published workbook lacks embedded evidence for this frozen input")
+        timing["embedded_manifest_check_ms"] = _elapsed_ms(started)
+        started = time.perf_counter()
         payload = self._manifest_payload(
             artifact, input_manifest_sha256, workbook_sha256, projection, completeness
         )
+        timing["manifest_payload_ms"] = _elapsed_ms(started)
+        started = time.perf_counter()
         manifest_sha256 = self._write_manifest_atomically(manifest_path, payload)
+        timing["manifest_write_ms"] = _elapsed_ms(started)
         return MaterializationResult(
             output_path,
             manifest_path,
@@ -482,60 +520,206 @@ class LegacyWorkbookMaterializer:
         *,
         completeness: Mapping[str, Any] | None = None,
     ) -> MaterializationResult:
+        # Timing is additive observability: every branch keeps the original
+        # validation/publication semantics, and a sidecar write failure can
+        # never turn a successful publication into an error.
         output_path = Path(output_path)
-        self._validate_artifact(artifact, output_path)
-        input_manifest_sha256 = self._input_manifest_hash(artifact)
-        manifest_path = self._manifest_path(output_path)
-        if output_path.exists():
-            return self._result_from_existing(
-                output_path, manifest_path, artifact, input_manifest_sha256, completeness
-            )
-        if manifest_path.exists():
-            raise ArtifactConflictError("manifest exists without its published workbook")
+        started_at = datetime.now(UTC).isoformat(timespec="milliseconds")
+        perf_started = time.perf_counter()
+        measured: dict[str, Any] = {}
+        recorded = False
 
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        temp_path = output_path.with_name(f".{output_path.stem}.{uuid.uuid4().hex}.tmp{output_path.suffix}")
-        if self._writer is not None:
-            writer = self._writer
-        else:
-            highlight = artifact.not_same_highlight
-
-            def writer(path, headers, rows, enriched, audit_response):  # type: ignore[misc]
-                self._default_writer(
-                    path,
-                    headers,
-                    rows,
-                    enriched,
-                    audit_response,
-                    not_same_highlight=highlight,
+        def _finish(
+            *,
+            outcome: str,
+            reused: bool,
+            recovered_sidecar: bool,
+            row_count: int | None,
+            error_type: str | None,
+        ) -> dict[str, Any]:
+            nonlocal recorded
+            if "input_prepare_ms" not in measured:
+                measured["input_prepare_ms"] = _sum_ms(
+                    measured, "validate_artifact_ms", "input_manifest_hash_ms"
                 )
+            if "excel_generate_ms" not in measured and "writer_ms" in measured:
+                measured["excel_generate_ms"] = measured["writer_ms"]
+            if "excel_save_publish_ms" not in measured and "publish_replace_ms" in measured:
+                measured["excel_save_publish_ms"] = _sum_ms(
+                    measured, "embed_hash_ms", "publish_replace_ms", "workbook_sha256_ms"
+                )
+            if "manifest_generate_validate_ms" not in measured:
+                measured["manifest_generate_validate_ms"] = _sum_ms(
+                    measured,
+                    "validate_workbook_ms",
+                    "manifest_read_validate_ms",
+                    "embedded_manifest_check_ms",
+                    "manifest_payload_ms",
+                    "manifest_write_ms",
+                )
+            record = build_materialization_record(
+                timing=measured,
+                started_at=started_at,
+                ended_at=datetime.now(UTC).isoformat(timespec="milliseconds"),
+                total_ms=_elapsed_ms(perf_started),
+                outcome=outcome,
+                reused=reused,
+                recovered_sidecar=recovered_sidecar,
+                row_count=row_count,
+                output_name=output_path.name,
+                error_type=error_type,
+            )
+            if not recorded:
+                recorded = True
+                try:
+                    if output_path.parent.is_dir():
+                        record_materialization_timing(output_path.parent, record)
+                except Exception:  # noqa: BLE001 - monitoring must never break publication
+                    pass
+            return record
+
         try:
-            writer(
-                temp_path,
-                list(artifact.headers),
-                [dict(row) for row in artifact.frozen_rows],
-                [dict(row) for row in artifact.enriched_rows],
-                artifact.audit_response,
+            started = time.perf_counter()
+            try:
+                self._validate_artifact(artifact, output_path)
+            finally:
+                measured["validate_artifact_ms"] = _elapsed_ms(started)
+            started = time.perf_counter()
+            try:
+                input_manifest_sha256 = self._input_manifest_hash(artifact)
+            finally:
+                measured["input_manifest_hash_ms"] = _elapsed_ms(started)
+            measured["input_prepare_ms"] = _sum_ms(
+                measured, "validate_artifact_ms", "input_manifest_hash_ms"
             )
-            self._embed_manifest_hash(temp_path, input_manifest_sha256)
-            projection = self._validate_workbook(temp_path, artifact)
-            os.replace(temp_path, output_path)
-            if self._after_workbook_replace is not None:
-                self._after_workbook_replace()
-            workbook_sha256 = _file_sha256(output_path)
-            payload = self._manifest_payload(
-                artifact, input_manifest_sha256, workbook_sha256, projection, completeness
+            manifest_path = self._manifest_path(output_path)
+            if output_path.exists():
+                existing = self._result_from_existing(
+                    output_path,
+                    manifest_path,
+                    artifact,
+                    input_manifest_sha256,
+                    completeness,
+                    timing=measured,
+                )
+                measured["excel_generate_ms"] = None
+                measured["excel_save_publish_ms"] = None
+                record = _finish(
+                    outcome="reused",
+                    reused=True,
+                    recovered_sidecar=existing.recovered_sidecar,
+                    row_count=existing.row_count,
+                    error_type=None,
+                )
+                return dataclasses.replace(existing, timing=record)
+            if manifest_path.exists():
+                raise ArtifactConflictError("manifest exists without its published workbook")
+
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            temp_path = output_path.with_name(
+                f".{output_path.stem}.{uuid.uuid4().hex}.tmp{output_path.suffix}"
             )
-            manifest_sha256 = self._write_manifest_atomically(manifest_path, payload)
-            return MaterializationResult(
-                output_path,
-                manifest_path,
-                input_manifest_sha256,
-                manifest_sha256,
-                workbook_sha256,
-                len(projection.keys),
-                False,
-                completeness=_jsonable(dict(completeness)) if completeness is not None else None,
-            )
-        finally:
-            temp_path.unlink(missing_ok=True)
+            if self._writer is not None:
+                writer = self._writer
+            else:
+                highlight = artifact.not_same_highlight
+
+                def writer(path, headers, rows, enriched, audit_response):  # type: ignore[misc]
+                    self._default_writer(
+                        path,
+                        headers,
+                        rows,
+                        enriched,
+                        audit_response,
+                        not_same_highlight=highlight,
+                    )
+            try:
+                started = time.perf_counter()
+                try:
+                    writer(
+                        temp_path,
+                        list(artifact.headers),
+                        [dict(row) for row in artifact.frozen_rows],
+                        [dict(row) for row in artifact.enriched_rows],
+                        artifact.audit_response,
+                    )
+                finally:
+                    measured["writer_ms"] = _elapsed_ms(started)
+                    measured["excel_generate_ms"] = measured["writer_ms"]
+                started = time.perf_counter()
+                try:
+                    self._embed_manifest_hash(temp_path, input_manifest_sha256)
+                finally:
+                    measured["embed_hash_ms"] = _elapsed_ms(started)
+                started = time.perf_counter()
+                try:
+                    projection = self._validate_workbook(temp_path, artifact)
+                finally:
+                    measured["validate_workbook_ms"] = _elapsed_ms(started)
+                started = time.perf_counter()
+                try:
+                    os.replace(temp_path, output_path)
+                    if self._after_workbook_replace is not None:
+                        self._after_workbook_replace()
+                finally:
+                    measured["publish_replace_ms"] = _elapsed_ms(started)
+                started = time.perf_counter()
+                try:
+                    workbook_sha256 = _file_sha256(output_path)
+                finally:
+                    measured["workbook_sha256_ms"] = _elapsed_ms(started)
+                measured["excel_save_publish_ms"] = _sum_ms(
+                    measured, "embed_hash_ms", "publish_replace_ms", "workbook_sha256_ms"
+                )
+                started = time.perf_counter()
+                try:
+                    payload = self._manifest_payload(
+                        artifact, input_manifest_sha256, workbook_sha256, projection, completeness
+                    )
+                finally:
+                    measured["manifest_payload_ms"] = _elapsed_ms(started)
+                started = time.perf_counter()
+                try:
+                    manifest_sha256 = self._write_manifest_atomically(manifest_path, payload)
+                finally:
+                    measured["manifest_write_ms"] = _elapsed_ms(started)
+                measured["manifest_generate_validate_ms"] = _sum_ms(
+                    measured,
+                    "validate_workbook_ms",
+                    "manifest_payload_ms",
+                    "manifest_write_ms",
+                )
+                record = _finish(
+                    outcome="published",
+                    reused=False,
+                    recovered_sidecar=False,
+                    row_count=len(projection.keys),
+                    error_type=None,
+                )
+                return MaterializationResult(
+                    output_path,
+                    manifest_path,
+                    input_manifest_sha256,
+                    manifest_sha256,
+                    workbook_sha256,
+                    len(projection.keys),
+                    False,
+                    completeness=(
+                        _jsonable(dict(completeness)) if completeness is not None else None
+                    ),
+                    timing=record,
+                )
+            finally:
+                temp_path.unlink(missing_ok=True)
+        except BaseException as exc:
+            try:
+                _finish(
+                    outcome="failed",
+                    reused=False,
+                    recovered_sidecar=False,
+                    row_count=None,
+                    error_type=type(exc).__name__,
+                )
+            except BaseException:  # noqa: BLE001 - never replace the real failure
+                pass
+            raise

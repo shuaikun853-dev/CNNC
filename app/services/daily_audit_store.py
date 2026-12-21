@@ -2736,7 +2736,16 @@ class DailyAuditStore:
             )
             state = "MANUAL_REQUIRED" if manual else str(job["state"])
             stored_error = error
-            if state == "SUBMIT_UNKNOWN" and error is None:
+            if state == "MANUAL_REQUIRED" and error is None:
+                # A job may already carry the diagnostic that moved it to
+                # MANUAL_REQUIRED (priority scope conflict, unresolved
+                # provenance, ...).  A later harvest summary with no new error
+                # must not erase that evidence.  If this call itself reaches
+                # a retry cap without a cause, persist a stable explicit label.
+                stored_error = job["error_text"] or (
+                    "priority limit reached" if priority_phase else "harvest limit reached"
+                )
+            elif state == "SUBMIT_UNKNOWN" and error is None:
                 stored_error = job["error_text"]
             connection.execute(
                 f"UPDATE remote_jobs SET state=?, {elapsed_column}=?, error_text=?, updated_at=? WHERE id=?",

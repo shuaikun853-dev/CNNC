@@ -23,10 +23,12 @@ from __future__ import annotations
 import re
 import time
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from app.services.cnnc_auth_outage import auth_outage_type_name_from_error_text
+from app.services.closeout_timings import record_closeout_timing
 from app.services.daily_audit_store import DailyAuditStore, FrozenSnapshotConflict, ProcessLock
 from app.services.incremental_audit_materializer import (
     ArtifactConflictError,
@@ -53,6 +55,19 @@ MIN_MATERIALIZE_SECONDS = 60.0
 # Gauge-like tick counters describe the latest observation, not an amount of
 # work done, so accumulating them across passes would overcount.
 _GAUGE_COUNTER_KEYS = {"crawl_running", "saas_count", "customer_count", "source_count_gap"}
+# Peak/age gauges are maxima: summing the per-pass maxima (or per-tick max
+# values) across closeout passes inflates them (e.g. ``model_max_inflight`` is
+# one tick's local dispatched/unsettled peak, never a daily total).  Keep the
+# largest observed value in the merged closeout summary instead.
+_MAX_GAUGE_COUNTER_KEYS = {
+    "model_max_inflight",
+    "harvest_read_peak_inflight",
+    "crawl_submit_pending_peak",
+    "crawl_submit_active_aggregation_wait_max_ms",
+    "crawl_submit_wait_max_ms",
+    "crawl_submit_oldest_pending_age_seconds",
+    "crawl_submit_deferred_oldest_age_seconds",
+}
 
 # Known-transient failure labels (from _safe_error's fixed vocabulary) keep
 # retrying until the long-operation deadline.  Known-deterministic labels fail
@@ -229,13 +244,15 @@ class CloseoutConfig:
 
 def _accumulate(counters: dict[str, int], summary: TickSummary) -> None:
     for key, value in summary.counters.items():
-        if key in _GAUGE_COUNTER_KEYS:
+        if key in _MAX_GAUGE_COUNTER_KEYS:
+            counters[key] = max(counters.get(key, 0), int(value))
+        elif key in _GAUGE_COUNTER_KEYS:
             counters[key] = int(value)
         else:
             counters[key] = counters.get(key, 0) + int(value)
 
 
-def run_closeout(
+def _run_closeout_impl(
     store: DailyAuditStore,
     process_lock: ProcessLock,
     config: TickConfig,
@@ -486,6 +503,105 @@ def run_closeout(
             return merged(summary.outcome), None, str(exc), type(exc).__name__
         trace.append("publication:materialized")
         return merged(summary.outcome), publication, None, None
+
+
+def _closeout_timing_run_dir(store: object) -> Path | None:
+    """Only persist timing beside a real run directory.
+
+    Some unit tests use store doubles without a filesystem path (and a dummy
+    ``output_path``); those must never create side effects in the working
+    directory.  A real ``DailyAuditStore`` exposes ``path = <run_dir>/state.sqlite3``.
+    """
+    raw_path = getattr(store, "path", None)
+    if raw_path is None:
+        return None
+    try:
+        parent = Path(raw_path).parent
+    except TypeError:
+        return None
+    return parent if parent.is_dir() else None
+
+
+def run_closeout(
+    store: DailyAuditStore,
+    process_lock: ProcessLock,
+    config: TickConfig,
+    deps: TickDependencies,
+    closeout: CloseoutConfig,
+    *,
+    output_path: Path | str,
+    materialize: Callable[..., FinalizePublication] = materialize_frozen_daily_run,
+    materialize_kwargs: Mapping[str, Any] | None = None,
+    monotonic: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> tuple[TickSummary, FinalizePublication | None, str | None, str | None]:
+    """Drive one business day to FINAL and record one durable closeout timing.
+
+    The orchestration body lives in :func:`_run_closeout_impl` unchanged.  This
+    thin wrapper measures the *whole* command wall clock (all passes, sleeps and
+    the final materialization) with the same injected monotonic clock and
+    appends exactly one record to ``closeout_timings.json`` in the run
+    directory.  Timing persistence is best-effort and happens in ``finally`` so
+    failed/blocked/deadline/no-op closeouts are measured too.  No SQLite write
+    or business-state change is added.
+    """
+    started_monotonic = monotonic()
+    started_at = datetime.now(UTC).isoformat(timespec="milliseconds")
+    outcome = "EXCEPTION"
+    passes = 0
+    materialized = False
+    blocked_type: str | None = None
+    materialization_total_ms: float | None = None
+    try:
+        result = _run_closeout_impl(
+            store,
+            process_lock,
+            config,
+            deps,
+            closeout,
+            output_path=output_path,
+            materialize=materialize,
+            materialize_kwargs=materialize_kwargs,
+            monotonic=monotonic,
+            sleep=sleep,
+        )
+        summary, publication, _blocked, blocked_type = result
+        outcome = str(getattr(summary, "outcome", None) or "UNKNOWN")
+        phase_trace = getattr(summary, "phase_trace", ()) or ()
+        passes = sum(1 for item in phase_trace if str(item).startswith("pass"))
+        materialized = publication is not None
+        materialization = getattr(publication, "materialization", None)
+        timing = getattr(materialization, "timing", None)
+        if isinstance(timing, Mapping):
+            raw_total = timing.get("total_ms")
+            if isinstance(raw_total, (int, float)) and not isinstance(raw_total, bool):
+                materialization_total_ms = max(0.0, float(raw_total))
+        return result
+    except BaseException as exc:
+        outcome = "EXCEPTION:" + type(exc).__name__
+        raise
+    finally:
+        try:
+            run_dir = _closeout_timing_run_dir(store)
+            if run_dir is not None:
+                elapsed = max(0.0, float(monotonic()) - started_monotonic)
+                record_closeout_timing(
+                    run_dir,
+                    {
+                        "started_at": started_at,
+                        "ended_at": datetime.now(UTC).isoformat(timespec="milliseconds"),
+                        "elapsed_seconds": elapsed,
+                        "outcome": outcome,
+                        "passes": passes,
+                        "materialized": materialized,
+                        "blocked_type": blocked_type,
+                        "wall_budget_seconds": float(closeout.wall_budget_seconds),
+                        "materialization_total_ms": materialization_total_ms,
+                    },
+                    business_date=str(getattr(config, "business_date", "") or "") or None,
+                )
+        except Exception:  # noqa: BLE001 - monitoring must never mask closeout result
+            pass
 
 
 def _idle_wait(
