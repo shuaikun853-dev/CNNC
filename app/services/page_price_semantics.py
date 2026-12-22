@@ -39,6 +39,11 @@ def crawl_identity(row: Mapping[str, Any]) -> tuple[str, str, str]:
     )
 
 
+def crawl_identity_complete(row: Mapping[str, Any]) -> bool:
+    """All three exact-identity components must be present to match crawl work."""
+    return all(crawl_identity(row))
+
+
 def valid_page_price_result(result: Mapping[str, Any]) -> bool:
     status = str(result.get("page_price_status") or "").strip()
     try:
@@ -114,60 +119,141 @@ def is_local_fallback_success(crawl: Mapping[str, Any]) -> bool:
     )
 
 
-# Remote states whose own evidence is validated independently by finalize.
-# All-success crawl evidence must NOT silently close them: in-flight tasks are
-# the WP6 ``remote_incomplete_jobs`` count, and COMPLETED / SUPERSEDED /
-# RECOVERY_EXHAUSTED require their own proof (identity, replacement lineage,
-# complete durable recovery evidence).  Any other state (notably the stale
-# MANUAL_REQUIRED and SUBMIT_UNKNOWN left behind after a final remote check,
-# plus not-yet-submitted intents) can be closed by complete valid crawl price
-# evidence.
-REMOTE_STATES_VALIDATED_INDEPENDENTLY = frozenset({
+# Pre-2026-12-21 local-fallback closure was a narrow explicit business
+# exception: every linked crawl had to be a valid exact SUCCESS and at least
+# one had to come from the authorized local crawler.  Preserve only the
+# states whose original regression contracts exercised that exception;
+# never let it bypass COMPLETED/SUPERSEDED/RECOVERY_EXHAUSTED proof.
+LEGACY_LOCAL_FALLBACK_CLOSURE_STATES = frozenset({
     "SUBMITTED",
-    "RUNNING",
-    "EXPORTED",
-    "COMPLETED",
-    "SUPERSEDED",
-    "RECOVERY_EXHAUSTED",
+    "SUBMIT_UNKNOWN",
+    "MANUAL_REQUIRED",
 })
+
+# The only state whose *remote-price* all-success closure was explicitly
+# authorized by the 2026-12-17 job-88 remediation.  It is not a generic
+# status exclusion list: every other state, including unknown/empty states
+# and missing job rows, remains blocking unless the legacy local-fallback
+# evidence below applies.
+GENERALIZED_CLOSURE_REMOTE_STATES = frozenset({"MANUAL_REQUIRED"})
+
+
+POST_ATTEMPTED_UNSET = "unset"
+POST_ATTEMPTED_BURNED = "burned"
+POST_ATTEMPTED_INVALID = "invalid"
+
+
+def classify_post_attempted(value: Any) -> str:
+    """Classify one raw-SQLite or mapped ``post_attempted`` value exactly.
+
+    SQLite stores canonical values as INTEGER 0/1.  ``DailyAuditStore._row``
+    historically maps those to bool False/True; both canonical representations
+    are accepted here.  The mapping's corrupt-value sentinel (2), truthy or
+    negative integers, floats, numeric strings, arbitrary text, None and
+    containers are all ``invalid``: they are never coerced with int(), bool(),
+    ``or 0`` or loose equality.  Claim acquisition has an additional raw-DB
+    boundary check (only ``type(raw) is int and raw == 0`` may be transitioned
+    to the burned marker) because accepting a mapped False there would blur
+    the two layers.
+    """
+    if type(value) is bool:
+        return POST_ATTEMPTED_BURNED if value else POST_ATTEMPTED_UNSET
+    if type(value) is int:
+        if value == 0:
+            return POST_ATTEMPTED_UNSET
+        if value == 1:
+            return POST_ATTEMPTED_BURNED
+    return POST_ATTEMPTED_INVALID
+
+
+def remote_post_evidence_confirmed(remote_job: Mapping[str, Any] | None) -> bool:
+    """Only canonical durable POST evidence is accepted.
+
+    SQLite stores the INTEGER NOT NULL 0/1 contract.  Raw rows expose ``1``;
+    the DailyAuditStore mapping API historically exposes canonical 0/1 as
+    bool False/True (pinned by existing store tests).  Both canonical forms
+    are accepted here.  Truthy integers (2, -1), floats, strings and arbitrary
+    booleans from corrupt/foreign mappings are not proof; malformed evidence
+    simply fails closed for every caller (price gate, COMPLETED, recovery).
+    """
+    if not isinstance(remote_job, Mapping):
+        return False
+    return (
+        classify_post_attempted(remote_job.get("post_attempted"))
+        == POST_ATTEMPTED_BURNED
+    )
 
 
 def remote_job_is_closed_by_linked_success(
     crawls: Sequence[Mapping[str, Any]],
     *,
+    remote_job: Mapping[str, Any] | None = None,
     remote_state: str | None = None,
 ) -> bool:
-    """Whether every linked crawl row proves a valid exact price.
+    """Whether one concrete remote job may stop blocking the price gate.
 
-    A stale remote state (``MANUAL_REQUIRED`` / ``SUBMIT_UNKNOWN`` left behind
-    after the final remote check harvested results into crawl_work) no longer
-    blocks when *all* links are ``SUCCESS`` with a valid exact page price.
-    The evidence source does not matter: remote batch_sql prices and local
-    fallback prices close the same way.  Any pending, manual, terminal,
-    missing, unreadable or price-invalid linked crawl still blocks — and an
-    empty link set never closes a job (an orphan job stays visible).
+    This is a positive allow contract, not a status blacklist:
 
-    ``remote_state`` is optional for older callers that only have crawl rows.
-    When supplied (finalize and read-only status), independently validated
-    states return ``False`` so RUNNING / EXPORTED completeness, COMPLETED
-    identity proof, SUPERSEDED replacement lineage and RECOVERY_EXHAUSTED
-    evidence proof keep their existing gates.
+    * every linked crawl must exist and belong to the exact job id, be
+      terminal ``SUCCESS`` and carry a valid exact page price;
+    * the newly authorized remote-price closure applies only to
+      ``MANUAL_REQUIRED`` with durable POST and non-empty remote identity
+      evidence (the job-88 shape).  Its historical state is never rewritten;
+    * the older explicit local-fallback exception remains valid only for the
+      states covered by its original contracts and only when at least one
+      crawl is a valid ``本地兜底:*`` success.  It does not assert that the
+      remote task was reconciled or completed.
+
+    Missing job rows, missing/empty/unknown states, orphan/cross-job links,
+    empty link sets and every other state fail closed.  ``remote_state`` is
+    retained only for pure legacy callers that do not have a job mapping;
+    production callers pass the actual persisted ``remote_job`` mapping.
     """
     if not crawls:
         return False
     if not all(crawl_success_has_valid_exact_price(crawl) for crawl in crawls):
         return False
-    if (
-        remote_state is not None
-        and _raw_text(remote_state) in REMOTE_STATES_VALIDATED_INDEPENDENTLY
-    ):
+    if remote_job is not None:
+        state = _raw_text(remote_job.get("state"))
+        raw_job_id = remote_job.get("id")
+        try:
+            job_id = int(raw_job_id)
+        except (TypeError, ValueError):
+            return False
+        if job_id <= 0:
+            return False
+        for crawl in crawls:
+            raw_linked_id = crawl.get("remote_job_id")
+            if raw_linked_id is None:
+                return False
+            try:
+                linked_id = int(raw_linked_id)
+            except (TypeError, ValueError):
+                return False
+            if linked_id != job_id:
+                # Orphan/cross-job linkage is not evidence for this task.
+                return False
+    else:
+        state = _raw_text(remote_state)
+    if not state:
         return False
-    return True
+    if (
+        state in LEGACY_LOCAL_FALLBACK_CLOSURE_STATES
+        and any(is_local_fallback_success(crawl) for crawl in crawls)
+    ):
+        return True
+    if state not in GENERALIZED_CLOSURE_REMOTE_STATES or remote_job is None:
+        return False
+    return bool(
+        remote_post_evidence_confirmed(remote_job)
+        and _raw_text(remote_job.get("remote_identity"))
+    )
 
 
 def remote_job_is_closed_by_local_fallback(
     crawls: Sequence[Mapping[str, Any]],
     *,
+    remote_job: Mapping[str, Any] | None = None,
     remote_state: str | None = None,
 ) -> bool:
     """Backward-compatible name for the generalized closure predicate.
@@ -179,7 +265,9 @@ def remote_job_is_closed_by_local_fallback(
     finalize, status, dashboard projection) import this name, so it delegates
     to :func:`remote_job_is_closed_by_linked_success`.
     """
-    return remote_job_is_closed_by_linked_success(crawls, remote_state=remote_state)
+    return remote_job_is_closed_by_linked_success(
+        crawls, remote_job=remote_job, remote_state=remote_state
+    )
 
 
 def crawl_awaiting_remote(
@@ -235,7 +323,7 @@ def valid_no_result_result(result: Mapping[str, Any]) -> bool:
 
 def valid_recovery_exhausted_evidence(remote_job: Mapping[str, Any]) -> bool:
     """Accept the local give-up terminal only with its complete proof."""
-    if not bool(int(remote_job.get("post_attempted") or 0)):
+    if not remote_post_evidence_confirmed(remote_job):
         return False
     if not _raw_text(remote_job.get("remote_identity")):
         return False
@@ -526,7 +614,7 @@ def finalize_remote_job_outcome(
     if state == "COMPLETED":
         if (
             remote_job is not None
-            and bool(int(remote_job.get("post_attempted") or 0))
+            and remote_post_evidence_confirmed(remote_job)
             and bool(_raw_text(remote_job.get("remote_identity")))
         ):
             return REMOTE_JOB_OUTCOME_ACCEPTED

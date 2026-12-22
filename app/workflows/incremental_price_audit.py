@@ -65,7 +65,10 @@ from app.services.incremental_local_fallback import (
     run_incremental_local_fallback,
 )
 from app.services.page_price_semantics import (
+    REMOTE_JOB_OUTCOME_ACCEPTED,
+    finalize_remote_job_outcome,
     remote_job_is_closed_by_local_fallback,
+    remote_post_evidence_confirmed,
     valid_page_price_result,
 )
 from app.services.remote_running_recovery import (
@@ -609,6 +612,9 @@ def source_stability_seconds(
 _HARVESTABLE_REMOTE_STATES = {
     "PRIORITY_PENDING", "SUBMITTED", "RUNNING", "EXPORTED", "SUBMIT_UNKNOWN",
 }
+_HARVEST_INVALID_POST_EVIDENCE_ERROR = (
+    "harvest refused: invalid durable post_attempted evidence; manual review required"
+)
 
 
 def _harvest_limits(
@@ -975,6 +981,33 @@ def _harvest_batch(
                 candidate = -1
             if math.isfinite(candidate) and candidate >= 0:
                 evidence_elapsed = candidate
+        # Every harvestable remote job already passed a durable submission
+        # claim, so its canonical POST evidence is a precondition for trusting
+        # ANY returned crawl result.  Check it before any complete_crawl_work
+        # call: corrupt post_attempted (mapped sentinel 2 / raw float/text)
+        # must never turn a crawl into SUCCESS, complete the job, or abort the
+        # whole sweep.  record_harvest persists the explicit diagnostic and
+        # keeps the raw evidence; the normal retry cap eventually moves the
+        # job to MANUAL_REQUIRED without fabricating success/attempt state.
+        if not remote_post_evidence_confirmed(job):
+            counters["harvest_conflicts"] = (
+                int(counters.get("harvest_conflicts", 0)) + 1
+            )
+            max_attempts, max_elapsed_seconds, phase = claim_limits[job_id]
+            previous_error = str(job.get("error_text") or "").strip()
+            diagnostic = _HARVEST_INVALID_POST_EVIDENCE_ERROR
+            if previous_error and diagnostic not in previous_error:
+                diagnostic = f"{previous_error}; {diagnostic}"
+            store.record_harvest(
+                token,
+                job_id,
+                elapsed_seconds=elapsed,
+                max_attempts=max_attempts,
+                max_elapsed_seconds=max_elapsed_seconds,
+                error=diagnostic,
+                phase=phase,
+            )
+            continue
         if not isinstance(evidence, Mapping):
             max_attempts, max_elapsed_seconds, phase = claim_limits[job_id]
             store.record_harvest(
@@ -1063,7 +1096,7 @@ def _harvest_batch(
         if not remote_identity:
             if (
                 str(job.get("state")) == "SUBMIT_UNKNOWN"
-                and int(job.get("post_attempted") or 0) == 1
+                and remote_post_evidence_confirmed(job)
                 and str(evidence.get("reconcile_status") or "") == "NOT_FOUND"
                 and not str(evidence.get("reconcile_diagnostic") or "").strip()
                 and not evidence.get("manual_error")
@@ -1078,41 +1111,68 @@ def _harvest_batch(
             continue
         original_state = str(job["state"])
         atomic_crawl_transition = False
-        if original_state == "SUBMIT_UNKNOWN" and state == "PRIORITY_PENDING":
-            if _is_batch_remote_job(job):
-                store.reconcile_batch_remote_job_and_crawl_work(
+        try:
+            if original_state == "SUBMIT_UNKNOWN" and state == "PRIORITY_PENDING":
+                if _is_batch_remote_job(job):
+                    store.reconcile_batch_remote_job_and_crawl_work(
+                        token,
+                        job_id,
+                        remote_identity=remote_identity,
+                        result=evidence.get("result"),
+                    )
+                else:
+                    store.reconcile_remote_job_and_crawl_work(
+                        token,
+                        job_id,
+                        remote_identity=remote_identity,
+                    )
+                atomic_crawl_transition = True
+            elif original_state == "PRIORITY_PENDING" and state == "SUBMITTED":
+                if _is_batch_remote_job(job):
+                    store.confirm_batch_remote_job_priority_and_crawl_work(
+                        token,
+                        job_id,
+                        remote_identity=remote_identity,
+                        result=evidence.get("result"),
+                    )
+                else:
+                    store.confirm_remote_job_priority_and_crawl_work(
+                        token,
+                        job_id,
+                        remote_identity=remote_identity,
+                    )
+                atomic_crawl_transition = True
+            else:
+                store.reconcile_remote_job(
                     token,
                     job_id,
                     remote_identity=remote_identity,
+                    state=state,
+                    export_path=evidence.get("export_path"),
                     result=evidence.get("result"),
                 )
-            else:
-                store.reconcile_remote_job_and_crawl_work(
-                    token,
-                    job_id,
-                    remote_identity=remote_identity,
-                )
-            atomic_crawl_transition = True
-        elif original_state == "PRIORITY_PENDING" and state == "SUBMITTED":
-            if _is_batch_remote_job(job):
-                store.confirm_batch_remote_job_priority_and_crawl_work(
-                    token,
-                    job_id,
-                    remote_identity=remote_identity,
-                    result=evidence.get("result"),
-                )
-            else:
-                store.confirm_remote_job_priority_and_crawl_work(
-                    token,
-                    job_id,
-                    remote_identity=remote_identity,
-                )
-            atomic_crawl_transition = True
-        else:
-            store.reconcile_remote_job(
-                token, job_id, remote_identity=remote_identity, state=state,
-                export_path=evidence.get("export_path"), result=evidence.get("result"),
+        except (RemoteIntentConflict, ValueError) as exc:
+            # Only a malformed POST-evidence conflict is isolated here.  Other
+            # durable conflicts (for example an identity mismatch) retain the
+            # existing fail-closed sweep/outer-FAILED contract.  Never record
+            # success here; leave the job/crawl for the next bounded retry
+            # with an explicit diagnostic.
+            if remote_post_evidence_confirmed(job) or "post_attempted" not in str(exc):
+                raise
+            counters["harvest_conflicts"] = (
+                int(counters.get("harvest_conflicts", 0)) + 1
             )
+            max_attempts, max_elapsed_seconds, phase = claim_limits[job_id]
+            store.record_harvest(
+                token,
+                job_id,
+                elapsed_seconds=evidence_elapsed,
+                max_attempts=max_attempts,
+                max_elapsed_seconds=max_elapsed_seconds,
+                error=f"harvest reconciliation refused: {type(exc).__name__}: {str(exc)[:240]}",
+                phase=phase,
+            )
+            continue
         if manual_crawl_results:
             store.mark_remote_manual(
                 token, job_id, "harvest has unresolved provenance mappings"
@@ -2431,6 +2491,12 @@ def _submit(
         counters["submit_paused"] = counters.get("submit_paused", 0) + 1
         return False
 
+    # Small callers/tests may supply a partial counter mapping, while the
+    # normal tick always passes _empty_counters().  Never let a valid dispatch
+    # crash after the durable claim merely because one of these keys is absent.
+    for counter_name in ("crawl_submitted", "submit_unknown", "submit_not_attempted"):
+        counters.setdefault(counter_name, 0)
+
     def dispatch(job: Mapping[str, Any], crawls: Sequence[Mapping[str, Any]]) -> bool:
         """Dispatch one durable intent; ``False`` means budget ran out first."""
         if not budget.can_start_heavy():
@@ -2799,6 +2865,11 @@ def _backlog(
     stages = store.list_stage_work(token)
     crawls = store.list_crawl_work(token)
     jobs = store.list_remote_jobs(token)
+    jobs_by_id = {int(job["id"]): job for job in jobs}
+    replacements_by_old = {
+        int(row["old_remote_job_id"]): int(row["new_remote_job_id"])
+        for row in store.list_remote_replacements(token.run_id)
+    }
     linked_job_ids = {
         int(work["remote_job_id"])
         for work in crawls
@@ -2811,12 +2882,47 @@ def _backlog(
     local_closed_job_ids = {
         job_id
         for job_id, crawl_rows in crawls_by_remote_job.items()
-        if remote_job_is_closed_by_local_fallback(crawl_rows)
+        if remote_job_is_closed_by_local_fallback(
+            crawl_rows, remote_job=jobs_by_id.get(job_id)
+        )
     }
 
     def _remote_blocks(job: Mapping[str, Any]) -> bool:
         job_id = int(job["id"])
         return job_id not in linked_job_ids or job_id not in local_closed_job_ids
+
+    remote_pending = 0
+    remote_unknown = 0
+    remote_manual = 0
+    remote_intent = 0
+    orphan_referenced_job_ids = sorted(
+        job_id for job_id in linked_job_ids if job_id not in jobs_by_id
+    )
+    remote_invalid = len(orphan_referenced_job_ids)
+    for job in jobs:
+        if not _remote_blocks(job):
+            continue
+        job_id = int(job["id"])
+        replacement_id = replacements_by_old.get(job_id)
+        outcome = finalize_remote_job_outcome(
+            job,
+            replacement_new_job_id=replacement_id,
+            replacement_exists_in_run=(
+                replacement_id is not None and replacement_id in jobs_by_id
+            ),
+        )
+        if outcome == REMOTE_JOB_OUTCOME_ACCEPTED:
+            continue
+        if outcome in {"remote_priority_pending", "remote_awaiting_remote"}:
+            remote_pending += 1
+        elif outcome == "remote_submit_unknown":
+            remote_unknown += 1
+        elif outcome == "remote_manual":
+            remote_manual += 1
+        elif outcome == "remote_intent":
+            remote_intent += 1
+        else:
+            remote_invalid += 1
     # DETAIL rows are only re-scoped when the caller passes an authoritative
     # snapshot.  ``None`` means "no authoritative snapshot this pass"
     # (drain/harvest/sweep or no-snapshot fallback) and keeps the historical
@@ -2917,9 +3023,11 @@ def _backlog(
         "customer_absent_skipped": customer_absent_skipped,
         "customer_price_success_blockers": customer_price_success_blockers,
         "crawl_pending": sum(work["state"] in {"PENDING", "RUNNING", "RETRYABLE_FAILED", "SUBMITTED", "EXPORTED", "SUBMIT_UNKNOWN"} for work in crawls),
-        "remote_pending": sum(_remote_blocks(job) and job["state"] in {"PRIORITY_PENDING", "SUBMITTED", "RUNNING", "EXPORTED"} for job in jobs),
-        "remote_unknown": sum(_remote_blocks(job) and job["state"] == "SUBMIT_UNKNOWN" for job in jobs),
-        "remote_manual": sum(_remote_blocks(job) and job["state"] == "MANUAL_REQUIRED" for job in jobs),
+        "remote_pending": remote_pending,
+        "remote_unknown": remote_unknown,
+        "remote_manual": remote_manual,
+        "remote_intent": remote_intent,
+        "remote_invalid": remote_invalid,
     }
 
 
@@ -3193,7 +3301,7 @@ def run_existing_remote_drain(
         counters["drain_completed"] = completed_after - completed_before
         trace.extend((f"stop:{stop_reason}", "checkpoint"))
         backlog = before_backlog
-        if backlog["remote_manual"]:
+        if backlog["remote_manual"] or backlog["remote_invalid"]:
             outcome = "MANUAL_REVIEW_REQUIRED"
         elif backlog["remote_unknown"]:
             outcome = "WAITING_REMOTE_RECONCILIATION"
@@ -3203,6 +3311,12 @@ def run_existing_remote_drain(
                 "max_iterations": "DRAIN_MAX_ITERATIONS",
                 "no_progress": "DRAIN_NO_PROGRESS",
             }.get(stop_reason, "WAITING_REMOTE")
+        elif backlog["remote_intent"]:
+            # Backlog still distinguishes remote_intent separately; the public
+            # outcome stays in the established waiting-remote vocabulary so
+            # existing callers/contracts remain compatible and never see
+            # DRAINED while an intent is still pending.
+            outcome = "WAITING_REMOTE"
         else:
             outcome = "DRAINED"
         store.update_daily_metrics(token, counters)
@@ -3306,6 +3420,7 @@ def run_harvest_only(
             config.heavy_work_reserve_seconds,
             deps.monotonic,
         )
+        local_fallback_metrics: dict[str, Any] = {}
         if eligible:
             trace.append("harvest")
             _harvest(store, token, deps, budget, counters, config)
@@ -3313,7 +3428,7 @@ def run_harvest_only(
             trace.append("local_fallback")
             fallback_now = deps.wall_clock()
             fallback_tick_id = fallback_now.astimezone(UTC).isoformat(timespec="seconds")
-            local_metrics = run_incremental_local_fallback(
+            local_fallback_metrics = run_incremental_local_fallback(
                 store, token, now=fallback_now, tick_id=fallback_tick_id,
                 final_remote_check=lambda candidates: _final_remote_check_for_local_fallback(
                     store, token, deps, budget, candidates, typed=True,
@@ -3323,22 +3438,24 @@ def run_harvest_only(
                 ),
                 execution_budget_seconds=lambda: max(0.0, budget.remaining() - budget.reserve_seconds),
             )
-            counters["local_fallback_pending"] = int(local_metrics["pending"])
-            counters["local_fallback_running"] = int(local_metrics["running"])
-            counters["local_fallback_success"] = int(local_metrics["success"])
-            counters["local_fallback_failed"] = int(local_metrics["failed"])
+            counters["local_fallback_pending"] = int(local_fallback_metrics["pending"])
+            counters["local_fallback_running"] = int(local_fallback_metrics["running"])
+            counters["local_fallback_success"] = int(local_fallback_metrics["success"])
+            counters["local_fallback_failed"] = int(local_fallback_metrics["failed"])
         trace.append("checkpoint")
         backlog = _backlog(store, token)
-        if backlog["remote_manual"]:
+        if backlog["remote_manual"] or backlog["remote_invalid"]:
             outcome = "MANUAL_REVIEW_REQUIRED"
         elif backlog["remote_unknown"]:
             outcome = "WAITING_REMOTE_RECONCILIATION"
         elif backlog["remote_pending"]:
             outcome = "WAITING_REMOTE"
+        elif backlog["remote_intent"]:
+            outcome = "WAITING_REMOTE"
         else:
             outcome = "HARVESTED"
         counters["crawl_running"] = backlog["crawl_pending"]
-        store.update_daily_metrics(token, counters)
+        store.update_daily_metrics(token, {**counters, "local_fallback": local_fallback_metrics})
         final_run = store.get_run(config.business_date)
         return TickSummary(
             outcome,
@@ -3815,6 +3932,7 @@ def run_incremental_tick(
         if (
             backlog["model_terminal"]
             or backlog["remote_manual"]
+            or backlog["remote_invalid"]
             or backlog["detail_terminal"]
             or customer_price_manual_blockers
         ):
@@ -3827,6 +3945,8 @@ def run_incremental_tick(
             outcome = "WAITING_REMOTE"
         elif not budget.can_start_heavy() and (backlog["stage_pending"] or backlog["crawl_pending"]):
             outcome = "BUDGET_EXHAUSTED"
+        elif backlog["remote_intent"]:
+            outcome = "WAITING_REMOTE"
         elif backlog["stage_pending"] or backlog["crawl_pending"]:
             outcome = "PENDING_RETRY"
         else:

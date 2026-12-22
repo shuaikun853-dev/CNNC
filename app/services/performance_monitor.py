@@ -1391,6 +1391,22 @@ def _manual_blockers_section(
     # access.  Convert once (already-loaded rows, no extra query).
     job_items: list[dict[str, Any]] = [dict(row) for row in jobs]
     crawl_items: list[dict[str, Any]] = [dict(row) for row in crawls]
+    raw_attribution = final.get("blocker_attribution")
+    attribution = raw_attribution if isinstance(raw_attribution, Mapping) else None
+    attribution_jobs: dict[int, Mapping[str, Any]] = {}
+    if attribution is not None:
+        for entry in attribution.get("jobs") or []:
+            if not isinstance(entry, Mapping):
+                continue
+            try:
+                attribution_jobs[int(entry["job_id"])] = entry
+            except (KeyError, TypeError, ValueError):
+                continue
+    authoritative_manual = (
+        attribution.get("manual") if isinstance(attribution, Mapping) else None
+    )
+    if not isinstance(authoritative_manual, Mapping):
+        authoritative_manual = {}
 
     scoped_crawl: int | None = None
     scoped_remote: int | None = None
@@ -1409,7 +1425,9 @@ def _manual_blockers_section(
     readiness_remote_manual = _int(readiness.get("remote_manual"))
     readiness_crawl_terminal = _int(readiness.get("crawl_terminal"))
     scoped_manual_total: int | None = None
-    if scoped_crawl is not None or scoped_remote is not None:
+    if attribution is not None:
+        scoped_manual_total = _int(authoritative_manual.get("blocker_units"))
+    elif scoped_crawl is not None or scoped_remote is not None:
         scoped_manual_total = int(scoped_crawl or 0) + int(scoped_remote or 0)
 
     run_crawl: int | None = None
@@ -1431,38 +1449,81 @@ def _manual_blockers_section(
         if str(row.get("state") or "") in {"TERMINAL_FAILED", "MANUAL_REQUIRED"}
     ]
     if db_available and crawl_blockers:
-        if scoped_crawl is not None and len(crawl_blockers) == scoped_crawl:
-            crawl_scope = "frozen_snapshot"
-        elif scoped_crawl == 0:
-            crawl_scope = "excluded_out_of_scope"
-        elif scoped_crawl is not None:
-            crawl_scope = "run_level_unattributed"
+        by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
+        if attribution is not None:
+            # Only the crawl rows actually selected by the authoritative frozen
+            # row attribution are scoped manual terminal blockers.  Counting
+            # all terminal crawls in the run and comparing cardinalities was
+            # the same identity/count confusion as B1.
+            crawls_by_id = {int(row["id"]): row for row in crawl_items if row.get("id") is not None}
+            for contribution in attribution.get("terminal_crawl_contributions") or []:
+                if not isinstance(contribution, Mapping):
+                    continue
+                try:
+                    crawl_id = int(contribution["crawl_id"])
+                    business_rows = int(contribution.get("business_rows") or 0)
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if business_rows <= 0:
+                    continue
+                row = crawls_by_id.get(crawl_id)
+                if row is None:
+                    row = {"id": crawl_id, "state": "UNKNOWN", "mall_key": ""}
+                    reason_code, label = "CRAWL_ATTRIBUTION_MISSING", "冻结采集归因缺少 crawl 行"
+                else:
+                    reason_code, label = _classify_crawl_blocker_reason(row)
+                state = str(row.get("state") or "UNKNOWN")
+                key = (state, reason_code, "frozen_snapshot")
+                group = by_key.setdefault(
+                    key,
+                    {
+                        "type": "crawl",
+                        "state": state,
+                        "reason_code": reason_code,
+                        "label": label,
+                        "count": 0,
+                        "crawl_ids": [],
+                        "malls": Counter(),
+                        "scope": "frozen_snapshot",
+                        "scope_label": _MANUAL_SCOPE_LABELS["frozen_snapshot"],
+                        "counted_in_scoped_total": True,
+                        "source": "status.final.blocker_attribution",
+                    },
+                )
+                group["count"] += business_rows
+                group["crawl_ids"].append(crawl_id)
+                group["malls"][str(row.get("mall_key") or "未知")] += business_rows
         else:
-            crawl_scope = "run_level_only"
-        by_key: dict[tuple[str, str], dict[str, Any]] = {}
-        for row in crawl_blockers:
-            reason_code, label = _classify_crawl_blocker_reason(row)
-            state = str(row.get("state") or "UNKNOWN")
-            key = (state, reason_code)
-            group = by_key.setdefault(
-                key,
-                {
-                    "type": "crawl",
-                    "state": state,
-                    "reason_code": reason_code,
-                    "label": label,
-                    "count": 0,
-                    "malls": Counter(),
-                    "scope": crawl_scope,
-                    "scope_label": _MANUAL_SCOPE_LABELS.get(crawl_scope, crawl_scope),
-                    "counted_in_scoped_total": crawl_scope == "frozen_snapshot",
-                    "source": "sqlite:crawl_work",
-                },
-            )
-            group["count"] += 1
-            group["malls"][str(row.get("mall_key") or "未知")] += 1
+            # Old persisted status has no identity attribution.  Keep the
+            # human-visible crawl rows as evidence, but never upgrade a count
+            # coincidence into a frozen-scope claim.
+            legacy_scope = "run_level_only" if not scoped_known else "run_level_unattributed"
+            for row in crawl_blockers:
+                reason_code, label = _classify_crawl_blocker_reason(row)
+                state = str(row.get("state") or "UNKNOWN")
+                key = (state, reason_code, legacy_scope)
+                group = by_key.setdefault(
+                    key,
+                    {
+                        "type": "crawl",
+                        "state": state,
+                        "reason_code": reason_code,
+                        "label": label,
+                        "count": 0,
+                        "crawl_ids": [],
+                        "malls": Counter(),
+                        "scope": legacy_scope,
+                        "scope_label": _MANUAL_SCOPE_LABELS.get(legacy_scope, legacy_scope),
+                        "counted_in_scoped_total": False,
+                        "source": "sqlite:crawl_work (legacy unattributed)",
+                    },
+                )
+                group["count"] += 1
+                group["crawl_ids"].append(int(row["id"]))
+                group["malls"][str(row.get("mall_key") or "未知")] += 1
         for group in by_key.values():
             group["malls"] = dict(group["malls"])
+            group["crawl_ids"] = sorted(set(group["crawl_ids"]))
             groups.append(group)
 
     remote_manual_jobs = [
@@ -1473,42 +1534,66 @@ def _manual_blockers_section(
         for row in crawl_items:
             if row.get("remote_job_id") is not None:
                 crawls_by_job[int(row["remote_job_id"])].append(row)
-        overlap_scope_job_ids: set[int] = set()
-        stale_closed_job_ids: set[int] = set()
-        candidates: list[Mapping[str, Any]] = []
+        by_remote_key: dict[tuple[str, str, str], dict[str, Any]] = {}
         for job in remote_manual_jobs:
             job_id = int(job["id"])
             linked = crawls_by_job.get(job_id, [])
-            if linked and any(
-                str(row.get("state") or "") in {"TERMINAL_FAILED", "MANUAL_REQUIRED"}
-                for row in linked
-            ):
-                overlap_scope_job_ids.add(job_id)
-            elif linked and remote_job_is_closed_by_local_fallback(
-                linked, remote_state=str(job.get("state") or "")
-            ):
-                stale_closed_job_ids.add(job_id)
+            deduplicated_into: str | None = None
+            deduplicated_buckets: list[str] = []
+            affected_rows: int | None = None
+            blocked_rows: int | None = None
+            if attribution is not None:
+                entry = attribution_jobs.get(job_id)
+                if entry is None:
+                    scope_name = "run_level_unattributed"
+                elif not bool(entry.get("in_scope")):
+                    scope_name = (
+                        "excluded_out_of_scope"
+                        if entry.get("role") == "proven_out_of_scope"
+                        else "run_level_unattributed"
+                    )
+                elif entry.get("role") == "closed_by_success" or entry.get(
+                    "closed_by_success"
+                ) is True:
+                    scope_name = "excluded_stale_closed"
+                elif entry.get("role") == "overlap_row":
+                    scope_name = "deduplicated_overlap"
+                    deduplicated_buckets = [
+                        str(value) for value in entry.get("blocking_buckets") or []
+                    ]
+                    # Preserve the historical API value ("crawl"); the exact
+                    # row-level destination is additive below.
+                    deduplicated_into = "crawl"
+                elif entry.get("role") == "counted_remote":
+                    scope_name = "frozen_snapshot"
+                else:
+                    scope_name = "run_level_unattributed"
+                try:
+                    affected_rows = int(entry.get("affected_rows"))
+                    blocked_rows = int(entry.get("blocked_rows"))
+                except (TypeError, ValueError):
+                    affected_rows = None
+                    blocked_rows = None
             else:
-                candidates.append(job)
-        if scoped_remote is not None and len(candidates) == scoped_remote:
-            candidate_scope = "frozen_snapshot"
-        elif scoped_remote == 0:
-            candidate_scope = "excluded_out_of_scope"
-        elif scoped_remote is not None:
-            candidate_scope = "run_level_unattributed"
-        else:
-            candidate_scope = "run_level_only"
-        by_remote_key: dict[tuple[str, str], dict[str, Any]] = {}
-        for job in remote_manual_jobs:
-            job_id = int(job["id"])
-            if job_id in overlap_scope_job_ids:
-                scope_name = "deduplicated_overlap"
-            elif job_id in stale_closed_job_ids:
-                scope_name = "excluded_stale_closed"
-            else:
-                scope_name = candidate_scope
+                # Backward-compatible presentation for old persisted statuses:
+                # evidence-based stale/overlap labels are safe, but a remaining
+                # task is never upgraded to frozen scope by count coincidence.
+                if linked and any(
+                    str(row.get("state") or "") in {"TERMINAL_FAILED", "MANUAL_REQUIRED"}
+                    for row in linked
+                ):
+                    scope_name = "deduplicated_overlap"
+                    deduplicated_into = "crawl"
+                elif linked and remote_job_is_closed_by_local_fallback(
+                    linked, remote_job=job
+                ):
+                    scope_name = "excluded_stale_closed"
+                else:
+                    scope_name = (
+                        "run_level_only" if not scoped_known else "run_level_unattributed"
+                    )
             reason_code, label = _classify_remote_manual_reason(job)
-            key = (reason_code, scope_name)
+            key = (reason_code, scope_name, deduplicated_into or "")
             group = by_remote_key.setdefault(
                 key,
                 {
@@ -1517,18 +1602,29 @@ def _manual_blockers_section(
                     "reason_code": reason_code,
                     "label": label,
                     "count": 0,
+                    "job_ids": [],
                     "malls": Counter(),
                     "scope": scope_name,
                     "scope_label": _MANUAL_SCOPE_LABELS.get(scope_name, scope_name),
                     "counted_in_scoped_total": scope_name == "frozen_snapshot",
-                    "deduplicated_into": "crawl" if scope_name == "deduplicated_overlap" else None,
-                    "source": "sqlite:remote_jobs",
+                    "deduplicated_into": deduplicated_into,
+                    "deduplicated_buckets": deduplicated_buckets or None,
+                    "deduplicated_row_buckets": deduplicated_buckets or None,
+                    "affected_business_rows": affected_rows,
+                    "blocking_business_rows": blocked_rows,
+                    "source": (
+                        "status.final.blocker_attribution"
+                        if attribution is not None
+                        else "sqlite:remote_jobs (legacy unattributed)"
+                    ),
                 },
             )
             group["count"] += 1
+            group["job_ids"].append(job_id)
             group["malls"][str(job.get("mall_key") or "未知")] += 1
         for group in by_remote_key.values():
             group["malls"] = dict(group["malls"])
+            group["job_ids"] = sorted(set(group["job_ids"]))
             groups.append(group)
 
     if not groups and direct_reasons:
@@ -1591,10 +1687,26 @@ def _manual_blockers_section(
     excluded_any = any(count for count in excluded.values())
     if scoped_manual_total is None and groups and not scoped_known:
         scoped_manual_total = None
-    if scoped_manual_total is not None:
+    if scoped_manual_total is not None and attribution is not None:
+        overlap_extra = max(
+            0,
+            int(scoped_manual_total or 0)
+            - int(scoped_crawl or 0)
+            - int(scoped_remote or 0),
+        )
+        summary = (
+            f"冻结快照内人工阻塞 {scoped_manual_total} 条"
+            f"（采集终态/需人工 {scoped_crawl or 0} 条，仅远端需人工 {scoped_remote or 0} 个，"
+            f"人工远端任务与行阻塞重叠补计 {overlap_extra} 项）；"
+            f"范围内 MANUAL_REQUIRED 任务 {int(authoritative_manual.get('remote_job_count') or 0)} 个，"
+            f"影响业务行 {int(authoritative_manual.get('affected_rows') or 0)} 条，"
+            f"其中待采集行被其阻塞 {int(authoritative_manual.get('pending_rows_blocked') or 0)} 条；"
+            f"权威 final.pending={_int(final.get('pending')) or 0}，同一任务只计一次。"
+        )
+    elif scoped_manual_total is not None:
         summary = (
             f"冻结快照内人工阻塞 {scoped_manual_total} 条（采集终态/需人工 {scoped_crawl or 0}，"
-            f"仅远端需人工 {scoped_remote or 0}）；权威口径已去重并限定冻结快照。"
+            f"仅远端需人工 {scoped_remote or 0}）；旧状态未提供逐任务归因，未据此推断范围。"
         )
     elif run_level_manual_total is not None:
         summary = f"旧状态仅提供运行级人工阻塞 {run_level_manual_total} 条（未区分冻结快照范围）。"
@@ -1603,7 +1715,16 @@ def _manual_blockers_section(
     if excluded_any:
         extra_parts = []
         if excluded["overlap_deduplicated"]:
-            extra_parts.append(f"与采集行重叠 {excluded['overlap_deduplicated']} 个（只计一次）")
+            overlap_extra = max(
+                0,
+                int(scoped_manual_total or 0)
+                - int(scoped_crawl or 0)
+                - int(scoped_remote or 0),
+            )
+            extra_parts.append(
+                f"与采集行阻塞重叠 {excluded['overlap_deduplicated']} 个"
+                f"（final.pending 按业务行只计一次；其中 {overlap_extra} 个另列为人工任务，不重复计业务行）"
+            )
         if excluded["stale_closed"]:
             extra_parts.append(f"已按全成功采集关闭 {excluded['stale_closed']} 个")
         if excluded["out_of_scope"]:
@@ -1611,7 +1732,7 @@ def _manual_blockers_section(
         if excluded["run_level_unattributed"]:
             extra_parts.append(f"仅运行级未能归属 {excluded['run_level_unattributed']} 个")
         if extra_parts:
-            summary += " 运行级另有：" + "、".join(extra_parts) + "；均不计入权威收口阻塞。"
+            summary += " 其他范围/去重项：" + "、".join(extra_parts) + "；范围外/已关闭项不构成冻结收口阻塞，重叠项不重复计入 final.pending。"
     return {
         "available": db_available or bool(groups) or bool(blocker_summary) or bool(readiness),
         "scope": dict(scope) if scope else {"basis": "run_level_fallback", "deduplicated": False},
@@ -1619,6 +1740,26 @@ def _manual_blockers_section(
         "run_level_manual_total": run_level_manual_total,
         "scoped_crawl_manual": scoped_crawl,
         "scoped_remote_manual": scoped_remote,
+        "scoped_manual_job_count": (
+            _int(authoritative_manual.get("remote_job_count"))
+            if attribution is not None
+            else None
+        ),
+        "scoped_manual_affected_rows": (
+            _int(authoritative_manual.get("affected_rows"))
+            if attribution is not None
+            else None
+        ),
+        "scoped_manual_pending_rows_blocked": (
+            _int(authoritative_manual.get("pending_rows_blocked"))
+            if attribution is not None
+            else None
+        ),
+        "attribution_source": (
+            "status.final.blocker_attribution"
+            if attribution is not None
+            else "legacy_unattributed"
+        ),
         "readiness_raw": {
             "crawl_terminal": readiness_crawl_terminal,
             "remote_manual": readiness_remote_manual,
@@ -1629,10 +1770,10 @@ def _manual_blockers_section(
         "groups": groups,
         "summary": summary,
         "note": (
-            "分组来自只读 SQLite 的 crawl_work/remote_jobs 实际状态与错误文本；scope 标签由 status.final 的权威冻结范围计数校准。"
+            "分组来自 status.final.blocker_attribution 的逐行/逐任务冻结身份；只读 SQLite 仅补充状态与错误文本。"
             "'已按全成功采集关闭' 使用共享收口判据（所有关联 crawl SUCCESS 且有有效精确价格）；"
-            "'重叠' 指同一远端任务已挂在采集阻塞行上，权威口径只计一次；"
-            "运行级/预爬残留不计入冻结快照收口。"
+            "MANUAL_REQUIRED 被行阻塞重叠时仍显示任务身份、影响业务行数和去重去向，不以数量相等推断范围；"
+            "旧状态缺少逐任务归因时标记仅运行级/未归属，不推断为范围外。"
         ),
     }
 
@@ -1831,6 +1972,13 @@ def _bottleneck_text(
     final = status.get("final") or {}
     blockers = final.get("blocker_summary") or {}
     manual = int(blockers.get("crawl_manual") or 0) + int(blockers.get("remote_manual") or 0)
+    attribution_manual = (
+        (final.get("blocker_attribution") or {}).get("manual")
+        if isinstance(final.get("blocker_attribution"), Mapping)
+        else None
+    )
+    if isinstance(attribution_manual, Mapping):
+        manual = max(manual, int(attribution_manual.get("blocker_units") or 0))
     detail_pending = int(blockers.get("detail_pending") or 0)
     model_pending = int(blockers.get("model_pending") or 0)
     terminal_failed = int(blockers.get("detail_terminal") or 0) + int(

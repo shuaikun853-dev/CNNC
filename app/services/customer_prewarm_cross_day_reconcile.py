@@ -32,6 +32,10 @@ from app.services.incremental_audit_runtime import runtime_paths
 from app.services.daily_audit_store import DailyAuditStore, LeaseUnavailable, ProcessLock
 from app.services.shared_crawl_cache import PRODUCER_CUSTOMER_PREWARM_ZHAOSHANG
 from app.services.remote_diagnostics import sanitize_remote_diagnostic
+from app.services.page_price_semantics import (
+    POST_ATTEMPTED_BURNED,
+    classify_post_attempted,
+)
 
 CROSS_DAY_RECONCILE_PER_PASS = 4
 CROSS_DAY_RECONCILE_PER_JOB_TIMEOUT_SECONDS = 30.0
@@ -47,7 +51,7 @@ WHERE j.id = ?
   AND (
       (
           j.state IN ('SUBMIT_INTENT', 'SUBMIT_UNKNOWN')
-          AND COALESCE(j.post_attempted, 0) = 1
+          AND typeof(j.post_attempted) = 'integer' AND j.post_attempted = 1
           AND TRIM(COALESCE(j.remote_identity, '')) = ''
           AND COALESCE(j.recovery_attempts, 0) < ?
       )
@@ -241,7 +245,7 @@ def _eligible_locked_job(
         return None
     state = str(job.get("state") or "")
     identity = str(job.get("remote_identity") or "").strip()
-    if state == "SUBMIT_INTENT" and int(job.get("post_attempted") or 0) == 1:
+    if state == "SUBMIT_INTENT" and classify_post_attempted(job.get("post_attempted")) == POST_ATTEMPTED_BURNED:
         store.mark_submit_unknown(
             token, job_id, "cross-day recovery after interrupted POST claim"
         )

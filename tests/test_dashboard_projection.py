@@ -669,6 +669,25 @@ def test_rf1_project_remote_jobs_marks_exhausted_proof_validity(tmp_path):
     assert _valid_recovery_exhausted_evidence(jobs2[0]) is False
 
 
+@pytest.mark.parametrize("bad_post", [0, 2, -1, "", "bad", 2.5])
+def test_r3_recovery_exhausted_proof_rejects_noncanonical_post_without_crashing_dashboard(
+    tmp_path, bad_post
+):
+    from app.services.page_price_semantics import valid_recovery_exhausted_evidence
+
+    db = _job_db(
+        tmp_path / "invalid-post",
+        state="RECOVERY_EXHAUSTED",
+        post_attempted=bad_post,
+        restart_patch=_PROVEN_RESTART,
+    )
+    jobs = project_remote_jobs(db, "2026-08-26")
+    assert jobs[0]["recovery_exhausted_valid"] is False
+    assert jobs[0]["post_attempted"] == 0
+    assert jobs[0]["post_attempted_evidence_valid"] is False
+    assert valid_recovery_exhausted_evidence(jobs[0]) is False
+
+
 def test_rf1_summary_overall_reflects_exhausted_proof_validity(tmp_path, monkeypatch):
     from app.services import dashboard_projection as dp
 
