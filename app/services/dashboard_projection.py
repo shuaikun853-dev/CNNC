@@ -479,6 +479,7 @@ from app.services.page_price_semantics import (
     is_local_fallback_success,
     remote_job_is_closed_by_linked_success,
     remote_job_is_closed_by_local_fallback,
+    remote_post_evidence_confirmed,
 )
 from app.services.recovery.harvest import is_terminal_nonretryable_priority_manual_family
 # 生产语义权威:finalize 对 RECOVERY_EXHAUSTED durable proof 的接受判定唯一来源
@@ -634,7 +635,7 @@ def project_remote_jobs(state_path: Path, business_date: str) -> list[dict]:
             closure_resolution = None
             script_missing: list[dict] = []
             if remote_job_is_closed_by_linked_success(
-                job_crawls, remote_state=str(row["state"] or "")
+                job_crawls, remote_job=row_dict
             ):
                 # Generalized closure: every linked crawl is SUCCESS with a
                 # valid exact price.  Only when at least one of them carries
@@ -734,7 +735,10 @@ def project_remote_jobs(state_path: Path, business_date: str) -> list[dict]:
                 "created_at": row["created_at"], "updated_at": row["updated_at"],
                 "harvest_attempts": int(row["harvest_attempts"] or 0), "recovering": recovering,
                 "recovery_attempts": recovery_attempts,
-                "post_attempted": int(row["post_attempted"] or 0),
+                "post_attempted": (
+                    1 if remote_post_evidence_confirmed(row_dict) else 0
+                ),
+                "post_attempted_evidence_valid": remote_post_evidence_confirmed(row_dict),
                 "recovery_exhausted_valid": exhausted_valid,
                 "crawl_total": counts.get(int(row["id"]), (0, 0))[0],
                 "crawl_success": counts.get(int(row["id"]), (0, 0))[1],

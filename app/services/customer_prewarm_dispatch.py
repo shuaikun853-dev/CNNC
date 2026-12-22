@@ -118,6 +118,11 @@ from app.services.customer_prewarm_batch import (
     run_customer_prewarm_batch_job_step,
 )
 from app.services.remote_diagnostics import sanitize_remote_diagnostic
+from app.services.page_price_semantics import (
+    POST_ATTEMPTED_BURNED,
+    POST_ATTEMPTED_UNSET,
+    classify_post_attempted,
+)
 from app.services.legacy_zhaoshang_adapter import (
     CnncLegacyZhaoshangAdapter,
     CrawlRequest,
@@ -367,8 +372,9 @@ def find_remote_work_for_url(
         crawl_state = str(row["crawl_state"] or "")
         job_state = str(row["job_state"] or "")
         bound = row["crawl_remote_job_id"] is not None
+        post_state = classify_post_attempted(row["post_attempted"])
         interrupted_submit = (
-            job_state == "SUBMIT_INTENT" and int(row["post_attempted"] or 0) == 1
+            job_state == "SUBMIT_INTENT" and post_state != POST_ATTEMPTED_UNSET
         )
         if bound and (job_state in _INFLIGHT_JOB_STATES or interrupted_submit) and unfinished is None:
             unfinished = {
@@ -378,7 +384,15 @@ def find_remote_work_for_url(
                     "id": int(row["job_id"]),
                     "state": job_state,
                     "remote_identity": str(row["remote_identity"] or ""),
-                    "post_attempted": int(row["post_attempted"] or 0),
+                    # Canonical raw 0/1 become 0/1; malformed raw values stay
+                    # a truthy non-one sentinel (never coerced to False/0).
+                    "post_attempted": (
+                        0
+                        if post_state == POST_ATTEMPTED_UNSET
+                        else 1
+                        if post_state == POST_ATTEMPTED_BURNED
+                        else 2
+                    ),
                 },
             }
         if crawl_state == "SUCCESS":
@@ -1382,7 +1396,7 @@ def _run_leased_pass(
                     old_job is not None
                     and is_customer_prewarm_batch_job(old_job)
                 )
-                if old_batch_job and not int(old_job.get("post_attempted") or 0):
+                if old_batch_job and classify_post_attempted(old_job.get("post_attempted")) == POST_ATTEMPTED_UNSET:
                     phase_errors.append(
                         f"candidate {candidate_id}: prior-day unposted intent "
                         f"{link_job_id} ignored"
@@ -1749,7 +1763,7 @@ def _dispatch_mall_group(
             job_id = int(unfinished["job"]["id"])
             interrupted_submit = (
                 str(unfinished["job"].get("state") or "") == "SUBMIT_INTENT"
-                and int(unfinished["job"].get("post_attempted") or 0) == 1
+                and classify_post_attempted(unfinished["job"].get("post_attempted")) == POST_ATTEMPTED_BURNED
             )
             if interrupted_submit:
                 store.mark_submit_unknown(
@@ -2217,7 +2231,7 @@ def _dispatch_batch_group(
             if (
                 current is not None
                 and str(current.get("state") or "") == "SUBMIT_INTENT"
-                and int(current.get("post_attempted") or 0) == 1
+                and classify_post_attempted(current.get("post_attempted")) == POST_ATTEMPTED_BURNED
             ):
                 store.mark_submit_unknown(
                     token, job_id, "interrupted after customer-prewarm Batch POST claim"
@@ -2940,7 +2954,7 @@ def _dispatch_exact_leased(
         job_id = int(job.get("id") or 0)
         if (
             str(job.get("state") or "") == "SUBMIT_INTENT"
-            and int(job.get("post_attempted") or 0) == 1
+            and classify_post_attempted(job.get("post_attempted")) == POST_ATTEMPTED_BURNED
         ):
             store.mark_submit_unknown(
                 token, job_id, "interrupted after manual remote submission claim"
@@ -2955,7 +2969,7 @@ def _dispatch_exact_leased(
         )
         if (
             str(job.get("state") or "") == "SUBMIT_INTENT"
-            and int(job.get("post_attempted") or 0) == 1
+            and classify_post_attempted(job.get("post_attempted")) == POST_ATTEMPTED_BURNED
         ):
             summary["outcome"] = "SUBMIT_UNKNOWN"
             summary["remote_job_id"] = job_id
@@ -3022,7 +3036,7 @@ def _dispatch_exact_leased(
                     linked_state in {"SUBMIT_UNKNOWN", "PRIORITY_PENDING"}
                     or (
                         linked_state == "SUBMIT_INTENT"
-                        and int(link_job_row.get("post_attempted") or 0) == 1
+                        and classify_post_attempted(link_job_row.get("post_attempted")) != POST_ATTEMPTED_UNSET
                     )
                 )
                 boost_proven = (
@@ -3150,7 +3164,7 @@ def _dispatch_exact_leased(
             if (
                 current is not None
                 and str(current.get("state") or "") == "SUBMIT_INTENT"
-                and int(current.get("post_attempted") or 0) == 1
+                and classify_post_attempted(current.get("post_attempted")) == POST_ATTEMPTED_BURNED
             ):
                 store.mark_submit_unknown(
                     token, job_id, "interrupted after manual Batch POST claim"

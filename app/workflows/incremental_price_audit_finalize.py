@@ -28,6 +28,7 @@ from app.services.customer_price_semantics import (
     CustomerPriceBusinessState,
     customer_price_business_state,
     decode_business_error,
+    effective_page_price_required,
     sanitize_customer_price_text,
 )
 from app.services.daily_audit_store import (
@@ -56,6 +57,7 @@ from app.services.page_price_semantics import (
     classify_finalize_crawl,
     classify_finalize_remote_jobs,
     crawl_identity,
+    crawl_identity_complete,
     remote_job_is_closed_by_local_fallback,
     valid_no_result_result as _valid_no_result,
     valid_page_price_result,
@@ -1056,7 +1058,7 @@ def build_frozen_audit_artifact(
         for job_id, crawl_rows in crawls_by_remote_job.items()
         if remote_job_is_closed_by_local_fallback(
             crawl_rows,
-            remote_state=str((remote_jobs.get(job_id) or {}).get("state") or ""),
+            remote_job=remote_jobs.get(job_id),
         )
     }
     replacements_by_old = {
@@ -1204,14 +1206,15 @@ def build_frozen_audit_artifact(
         else:
             counts["model_pending"] += 1
 
-        crawl_candidates = crawls_by_key.get(_crawl_key(row), [])
-        required = bool(row.get("__crawl_required", bool(normalize_cell_str(row.get("extLink")))))
-        if required and price_state.key == CUSTOMER_ABSENT_SKIPPED:
-            # WP6: the authoritative customer snapshot proves the document is
-            # absent this round; nothing is required from the mall side.  It is
-            # a recorded business skip (kept in the workbook as NO_ACTION), not
-            # a missing page price.
-            required = False
+        crawl_candidates = (
+            crawls_by_key.get(_crawl_key(row), [])
+            if crawl_identity_complete(row)
+            else []
+        )
+        # WP6 + shared effective-required contract: the authoritative customer
+        # snapshot proves the document is absent this round, so the row is a
+        # recorded business skip (NO_ACTION), not a missing page price.
+        required = effective_page_price_required(row, price_state)
         if not required:
             reason_code = (
                 CUSTOMER_ABSENT_SKIPPED

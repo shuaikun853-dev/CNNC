@@ -947,6 +947,58 @@ def _p0_status() -> dict:
     return {
         "final": {
             "scope": {"basis": "frozen_snapshot", "snapshot_id": 22, "deduplicated": True},
+            "blocker_attribution": {
+                "schema_version": 1,
+                "evidence_complete": True,
+                "scope_basis": "frozen_snapshot",
+                "jobs": [
+                    {
+                        "job_id": 4, "state": "MANUAL_REQUIRED", "job_present": True,
+                        "in_scope": True, "closed_by_success": False,
+                        "outcome": "remote_manual", "role": "overlap_row",
+                        "affected_rows": 1, "blocked_rows": 1,
+                        "blocking_buckets": ["crawl_manual"],
+                        "replacement_new_job_id": None,
+                    },
+                    {
+                        "job_id": 16, "state": "MANUAL_REQUIRED", "job_present": True,
+                        "in_scope": True, "closed_by_success": True,
+                        "outcome": "remote_manual", "role": "closed_by_success",
+                        "affected_rows": 1, "blocked_rows": 0,
+                        "blocking_buckets": [], "replacement_new_job_id": None,
+                    },
+                    {
+                        "job_id": 88, "state": "MANUAL_REQUIRED", "job_present": True,
+                        "in_scope": True, "closed_by_success": True,
+                        "outcome": "remote_manual", "role": "closed_by_success",
+                        "affected_rows": 1, "blocked_rows": 0,
+                        "blocking_buckets": [], "replacement_new_job_id": None,
+                    },
+                    *[
+                        {
+                            "job_id": job_id, "state": "MANUAL_REQUIRED", "job_present": True,
+                            "in_scope": False, "closed_by_success": False,
+                            "outcome": "remote_manual", "role": "proven_out_of_scope",
+                            "affected_rows": 0, "blocked_rows": 0,
+                            "blocking_buckets": [], "replacement_new_job_id": None,
+                        }
+                        for job_id in (77, 80, 83, 112)
+                    ],
+                ],
+                "orphan_job_ids": [],
+                "terminal_crawl_contributions": [
+                    {"crawl_id": 1, "business_rows": 1},
+                    {"crawl_id": 2, "business_rows": 1},
+                ],
+                "manual": {
+                    "blocker_units": 2,
+                    "remote_job_count": 1,
+                    "remote_job_ids": [4],
+                    "affected_rows": 1,
+                    "blocked_rows": 1,
+                    "pending_rows_blocked": 0,
+                },
+            },
             "pending": 2,
             "computed_pending": 2,
             "run_level_pending": 7,
@@ -1137,3 +1189,131 @@ def test_manual_blockers_db_unavailable_falls_back_to_scoped_direct_reasons():
     assert section["scoped_manual_total"] == 2
     # No DB evidence: never invent per-row sub-reasons or out-of-scope rows.
     assert not any(g["scope"] == "excluded_stale_closed" for g in section["groups"])
+
+
+def test_latest_tick_dynamic_reasons_are_replaced_as_a_round_not_accumulated(tmp_path):
+    """B5: five rounds must each expose only their own latest-tick counters."""
+    from app.services.incremental_audit_status import collect_runtime_status
+    from app.workflows.incremental_price_audit import _empty_counters
+
+    paths = runtime_paths("2026-12-21", tmp_path)
+    store = DailyAuditStore(paths.state_path)
+    store.ensure_run("2026-12-21")
+    token = store.acquire_lease("2026-12-21", "dynamic-reason-test", 3600)
+    try:
+        # Other modules' durable values must survive every latest-tick write.
+        store.update_daily_metrics(
+            token,
+            {
+                "matching_contract": {"version": "fixture"},
+                "final_missing_page_price_rows": 2,
+            },
+        )
+        rounds = []
+
+        # 1) old-policy flush reasons plus conditional counters.
+        first = _empty_counters()
+        first.update(
+            {
+                "crawl_submit_flush_events": 2,
+                "crawl_submit_flushed_members": 8,
+                "crawl_submit_flush_reason_low_flow": 1,
+                "crawl_submit_flush_reason_near_cutoff": 1,
+                "model_rate_limited": 3,
+                "harvest_read_jobs": 5,
+                "recovery_probes": 2,
+                "recovery_restarts": 1,
+                "local_fallback": {"pending": 0, "running": 0, "success": 1, "failed": 0},
+                "submit_pass_snapshot_id": 77,
+            }
+        )
+        rounds.append(first)
+
+        # 2) normal same-tick submission: prior dynamic reasons must vanish.
+        second = _empty_counters()
+        second.update(
+            {
+                "crawl_submit_flush_events": 1,
+                "crawl_submit_flushed_members": 12,
+                "crawl_submit_flush_reason_same_tick": 1,
+            }
+        )
+        rounds.append(second)
+
+        # 3) idle tick: no flush reason is allowed to be inherited.
+        rounds.append(_empty_counters())
+
+        # 4) budget insufficient: only the budget reason/stage belongs to this round.
+        fourth = _empty_counters()
+        fourth.update(
+            {
+                "crawl_submit_defer_reason_budget_insufficient": 1,
+                "crawl_submit_deferred_budget_members": 3,
+                "crawl_submit_deferred_budget_passes": 1,
+                "crawl_submit_deferred_budget_intents": 2,
+                "crawl_submit_budget_stop_before_planning": 1,
+            }
+        )
+        rounds.append(fourth)
+
+        # 5) recovery: normal same-tick submission, with budget counters true zero.
+        fifth = _empty_counters()
+        fifth.update(
+            {
+                "crawl_submit_flush_events": 1,
+                "crawl_submit_flushed_members": 2,
+                "crawl_submit_flush_reason_same_tick": 1,
+            }
+        )
+        rounds.append(fifth)
+
+        expectations = [
+            ({"low_flow": 1, "near_cutoff": 1}, "none", True),
+            ({"same_tick": 1}, "none", False),
+            ({}, "none", False),
+            ({}, "budget_insufficient", False),
+            ({"same_tick": 1}, "none", False),
+        ]
+        for index, (counters, expected) in enumerate(zip(rounds, expectations), start=1):
+            store.update_daily_metrics(token, counters)
+            persisted = json.loads(store.get_run("2026-12-21")["metrics_json"])
+            expected_reasons, expected_delayed_code, first_round = expected
+            actual_reason_keys = {
+                key[len("crawl_submit_flush_reason_") :]
+                for key in persisted
+                if key.startswith("crawl_submit_flush_reason_")
+            }
+            assert actual_reason_keys == set(expected_reasons), (index, actual_reason_keys)
+            assert "model_rate_limited" in persisted if first_round else "model_rate_limited" not in persisted
+            assert "harvest_read_jobs" in persisted if first_round else "harvest_read_jobs" not in persisted
+            assert "recovery_probes" in persisted if first_round else "recovery_probes" not in persisted
+            assert "recovery_restarts" in persisted if first_round else "recovery_restarts" not in persisted
+            assert "local_fallback" in persisted if first_round else "local_fallback" not in persisted
+            assert persisted["matching_contract"] == {"version": "fixture"}
+            assert persisted["final_missing_page_price_rows"] == 2
+            assert persisted["submit_pass_snapshot_id"] == 77
+
+            status = collect_runtime_status(business_date="2026-12-21", runtime_root=tmp_path)
+            assert status["metrics"]["crawl_submit_flush_events"] == counters["crawl_submit_flush_events"]
+            performance = build_performance_snapshot(
+                business_date="2026-12-21",
+                runtime_root=tmp_path,
+                status=status,
+                auth_data_dir=tmp_path / "no-auth",
+            )
+            tick = performance["waits"]["latest_tick"]
+            assert performance["waits"]["delayed_submit"]["code"] == expected_delayed_code
+            if expected_reasons:
+                assert {item["code"]: item["count"] for item in tick["flush_reason_detail"]} == expected_reasons
+            else:
+                assert tick["flush_reason_detail"] is None
+            if index in {2, 5}:
+                assert persisted["crawl_submit_budget_stop_before_planning"] == 0
+        current_nested = {"pending": 0, "running": 0, "success": 2, "failed": 0}
+        store.update_daily_metrics(
+            token, {**_empty_counters(), "local_fallback": current_nested}
+        )
+        persisted = json.loads(store.get_run("2026-12-21")["metrics_json"])
+        assert persisted["local_fallback"] == current_nested
+    finally:
+        store.release_lease(token)

@@ -2109,7 +2109,10 @@
     add("人工阻塞：口径", mb.summary || "暂无数据");
     const groups = Array.isArray(mb.groups) ? mb.groups : [];
     groups.filter((g) => g && Number(g.count) > 0).slice(0, 8).forEach((g) => {
-      add(`人工阻塞：${g.label || g.reason_code || "未分类"}（${perfScopeShort(g.scope)}）`, `${perfVal(g.count)} 项`);
+      const impact = g.affected_business_rows !== null && g.affected_business_rows !== undefined && Number.isFinite(Number(g.affected_business_rows))
+        ? `，影响 ${perfVal(g.affected_business_rows)} 条业务行`
+        : "";
+      add(`人工阻塞：${g.label || g.reason_code || "未分类"}（${perfScopeShort(g.scope)}）`, `${perfVal(g.count)} 项${impact}`);
     });
     add("无 Excel：直接原因", eo.available === false ? "暂无数据" : (eo.summary_text || "暂无数据"));
     add("最终 Excel：已生成 / 已收口", eo.available === false || eo.available === undefined ? "暂无数据" : `${eo.has_excel ? "是" : "否"} / ${eo.finalized ? "是" : "否"}`);

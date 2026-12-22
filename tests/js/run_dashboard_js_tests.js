@@ -176,6 +176,48 @@ function test_performance_view_seams() {
   check("perf: manual blocker grouping by reason and scope",
     byLabel["人工阻塞：远端任务已结束但未找到精确 SQL 结果（无价格行）（计入权威收口）"] === "12 项" &&
     byLabel["人工阻塞：远端任务需人工（无错误文本）（范围外，不计入）"] === "4 项");
+  const overlapView = performanceView({
+    manual_blockers: {
+      summary: "冻结快照内人工阻塞 1 条；范围内 MANUAL_REQUIRED 任务 1 个，影响业务行 17 条，其中待采集行被其阻塞 17 条；权威 final.pending=17。",
+      groups: [{
+        label: "远端任务需人工", reason_code: "REMOTE_MANUAL_OTHER", count: 1,
+        scope: "deduplicated_overlap", affected_business_rows: 17,
+      }],
+    },
+  });
+  const overlapLabels = Object.fromEntries(overlapView.rows.map((r) => [r.label, r.value]));
+  check("perf: job86 manual overlap is shown as manual, not out-of-scope",
+    overlapLabels["人工阻塞：远端任务需人工（与采集重叠，只计一次）"] === "1 项，影响 17 条业务行" &&
+    overlapLabels["人工阻塞：口径"].includes("影响业务行 17 条") &&
+    overlapLabels["人工阻塞：口径"].includes("final.pending=17") &&
+    !Object.keys(overlapLabels).some((key) => key.includes("范围外，不计入")));
+  const idleReasonView = performanceView({
+    waits: {
+      latest_tick: {
+        active_aggregation_wait: { available: true, rows: 0, max_ms: 0 },
+        eligible_to_submit_wait: { available: true, rows: 0, max_ms: 0 },
+        oldest_pending_age_seconds: 0, flush_events: 0, flushed_members: 0,
+        flush_reason_detail: null,
+      },
+      delayed_submit: { available: true, text: "最近一次 tick 未因聚合策略或预算不足延迟提交。" },
+    },
+  });
+  const idleLabels = Object.keys(Object.fromEntries(idleReasonView.rows.map((r) => [r.label, r.value])));
+  check("perf: idle latest tick does not inherit or render prior flush reasons",
+    !idleLabels.includes("等待：最近 tick 冲刷原因"));
+  const newReasonView = performanceView({
+    waits: {
+      latest_tick: {
+        active_aggregation_wait: { available: true, rows: 0, max_ms: 0 },
+        eligible_to_submit_wait: { available: true, rows: 2, max_ms: 100 },
+        oldest_pending_age_seconds: 0,
+        flush_reason_detail: [{ label: "同 tick 立即提交（新策略）", count: 1 }],
+      },
+    },
+  });
+  const newReasonLabels = Object.fromEntries(newReasonView.rows.map((r) => [r.label, r.value]));
+  check("perf: latest tick renders only the current flush reason",
+    newReasonLabels["等待：最近 tick 冲刷原因"] === "同 tick 立即提交（新策略）×1");
   check("perf: direct reason no Excel", byLabel["无 Excel：直接原因"] === "13 条必爬行采集终态失败/需人工");
   check("perf: final excel flags", byLabel["最终 Excel：已生成 / 已收口"] === "否 / 否");
   check("perf: unknown queue wait", byLabel["招商局：平均排队等待（秒）"] === "暂无数据");

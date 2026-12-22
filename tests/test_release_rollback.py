@@ -11,6 +11,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -1545,3 +1547,2715 @@ def test_rehearsal_backup_dir_input_and_refusals(tmp_path):
         _run_rehearsal(tmp_path, repo, old, candidate, db, work_dir=repo / "inside")
     assert caught.value.code == "WORK_DIR_INSIDE_CANDIDATE"
     assert not (repo / "inside").exists()
+
+
+# ===========================================================================
+# 2026-12-21 second independent audit: S1-S5 fault injection
+# ===========================================================================
+
+
+def _dashboard_restart_rows(
+    repo: Path,
+    *,
+    task_name: str = "CNNC-Dashboard-ReadOnly",
+    task_path: str = "\\",
+    state: str = "Running",
+    command: str | None = None,
+    arguments: str | None = None,
+    working_directory: str | None = None,
+    duplicate: bool = False,
+    xml_override: str | None = None,
+) -> list[dict]:
+    from xml.sax.saxutils import escape
+
+    guard = repo / "scripts" / "dashboard_service_guard.py"
+    guard.parent.mkdir(parents=True, exist_ok=True)
+    if not guard.exists():
+        guard.write_text("# reviewed test guard; never executed\n", encoding="utf-8")
+    command = command or sys.executable
+    arguments = arguments or (
+        f'-B "{guard}" serve --repo-root "{repo}" --log-root "{repo / "runtime" / "dashboard_service"}"'
+    )
+    working_directory = working_directory or str(repo)
+    xml = (
+        '<?xml version="1.0" encoding="UTF-16"?>'
+        "<Task><Actions><Exec>"
+        f"<Command>{escape(command)}</Command>"
+        f"<Arguments>{escape(arguments)}</Arguments>"
+        f"<WorkingDirectory>{escape(working_directory)}</WorkingDirectory>"
+        "</Exec></Actions></Task>"
+    )
+    if xml_override is not None:
+        xml = xml_override
+    row = {
+        "task_name": task_name,
+        "task_path": task_path,
+        "state": state,
+        "xml": xml,
+    }
+    return [row, row] if duplicate else [row]
+
+
+def _count_reset_calls(monkeypatch) -> list[tuple]:
+    real_git = mrr._git
+    resets: list[tuple] = []
+
+    def tracked_git(repo, *args, **kwargs):
+        if args[:1] == ("reset",):
+            resets.append(tuple(args))
+        return real_git(repo, *args, **kwargs)
+
+    monkeypatch.setattr(mrr, "_git", tracked_git)
+    return resets
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        "CNNC-PriceAudit-Incremental",
+        "CNNC-CustomerPrewarm-Local",
+        "CNNC-Dashboard-ReadOnly' ; Start-ScheduledTask -TaskName 'CNNC-PriceAudit-Incremental",
+        "",
+        "CNNC-Dashboard-HealthCheck",
+    ],
+)
+def test_s1_rollback_rejects_non_whitelist_restart_before_any_side_effect(
+    seeded, monkeypatch, bad_name
+):
+    repo, backup, deployed = seeded["repo"], seeded["backup"], seeded["deployed"]
+    resets = _count_reset_calls(monkeypatch)
+    restarted: list[str] = []
+    monkeypatch.setattr(
+        mrr,
+        "_restart_task_and_probe",
+        lambda *args, **kwargs: restarted.append(str(args[0])) or {"restarted": True},
+    )
+    record = mrr.execute_rollback(
+        backup_dir=backup,
+        prod_root=repo,
+        task_collector=_fake_states,
+        process_collector=lambda: [],
+        restart_dashboard_task=bad_name,
+    )
+    assert record["ok"] is False
+    assert record["executed"] is False
+    assert record["error_code"] == "DASHBOARD_RESTART_NOT_ALLOWED"
+    assert record["task_stop_count"] == 0 and record["task_start_count"] == 0
+    assert resets == [] and restarted == []
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == deployed
+    assert not (backup / "ROLLBACK_EXECUTED.json").exists()
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "wrong_path", "duplicate", "wrong_script", "wrong_repo_arg", "wrong_workdir",
+        "wrong_interpreter", "python_c_wrapper", "missing_log_root", "extra_arg",
+    ],
+)
+def test_s1_restart_requires_live_task_xml_and_repo_identity(seeded, monkeypatch, variant):
+    repo, backup, deployed = seeded["repo"], seeded["backup"], seeded["deployed"]
+    guard = repo / "scripts" / "dashboard_service_guard.py"
+    guard.parent.mkdir(parents=True, exist_ok=True)
+    guard.write_text("# reviewed test guard; never executed\n", encoding="utf-8")
+    base_args = f'-B "{guard}" serve --repo-root "{repo}" --log-root "{repo / "runtime" / "dashboard_service"}"'
+    kwargs: dict = {}
+    if variant == "wrong_path":
+        kwargs["task_path"] = "\\Other\\"
+    elif variant == "duplicate":
+        kwargs["duplicate"] = True
+    elif variant == "wrong_script":
+        kwargs["arguments"] = f'"{repo / "scripts" / "approve_saas_audit_excel.py"}" --execute'
+    elif variant == "wrong_repo_arg":
+        kwargs["arguments"] = f'-B "{guard}" serve --repo-root "{repo.parent}" --log-root "{repo / "runtime" / "dashboard_service"}"'
+    elif variant == "wrong_workdir":
+        kwargs["working_directory"] = str(repo.parent)
+    elif variant == "wrong_interpreter":
+        kwargs["command"] = str(repo / "python.exe")
+    elif variant == "python_c_wrapper":
+        kwargs["arguments"] = (
+            f'-c "print(1)" -B "{guard}" serve --repo-root "{repo}" '
+            f'--log-root "{repo / "runtime" / "dashboard_service"}"'
+        )
+    elif variant == "missing_log_root":
+        kwargs["arguments"] = f'-B "{guard}" serve --repo-root "{repo}"'
+    elif variant == "extra_arg":
+        kwargs["arguments"] = (
+            f'-B "{guard}" serve --repo-root "{repo}" '
+            f'--log-root "{repo / "runtime" / "dashboard_service"}" --unexpected x'
+        )
+    rows = _dashboard_restart_rows(repo, **kwargs)
+    resets = _count_reset_calls(monkeypatch)
+    restarted: list[str] = []
+    monkeypatch.setattr(
+        mrr,
+        "_restart_task_and_probe",
+        lambda *args, **kwargs: restarted.append(str(args[0])) or {"restarted": True},
+    )
+    record = mrr.execute_rollback(
+        backup_dir=backup,
+        prod_root=repo,
+        task_collector=lambda: rows,
+        process_collector=lambda: [],
+        restart_dashboard_task="CNNC-Dashboard-ReadOnly",
+    )
+    assert record["ok"] is False and record["executed"] is False
+    assert record["error_code"] in {
+        "DASHBOARD_TASK_PATH_UNEXPECTED",
+        "DASHBOARD_TASK_IDENTITY_UNVERIFIED",
+        "DASHBOARD_TASK_ACTION_UNEXPECTED",
+        "DASHBOARD_TASK_SCRIPT_OUTSIDE_BOUND_REPO",
+        "DASHBOARD_TASK_REPO_UNEXPECTED",
+        "DASHBOARD_TASK_WORKDIR_UNEXPECTED",
+        "DASHBOARD_TASK_EXECUTABLE_UNEXPECTED",
+        "DASHBOARD_TASK_LOG_ROOT_UNEXPECTED",
+    }
+    assert record["task_stop_count"] == 0 and record["task_start_count"] == 0
+    assert resets == [] and restarted == []
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == deployed
+
+
+def test_s1_reset_failure_never_restarts_task(seeded, monkeypatch):
+    repo, backup, deployed = seeded["repo"], seeded["backup"], seeded["deployed"]
+    guard = repo / "scripts" / "dashboard_service_guard.py"
+    guard.parent.mkdir(parents=True, exist_ok=True)
+    guard.write_text("# reviewed test guard; never executed\n", encoding="utf-8")
+    rows = _dashboard_restart_rows(repo)
+    real_git = mrr._git
+    restarted: list[str] = []
+
+    def failing_git(repo_path, *args, **kwargs):
+        if args[:1] == ("reset",):
+            return subprocess.CompletedProcess(
+                ["git", "reset"], 1, b"", b"simulated reset failure"
+            )
+        return real_git(repo_path, *args, **kwargs)
+
+    monkeypatch.setattr(mrr, "_git", failing_git)
+    monkeypatch.setattr(
+        mrr,
+        "_restart_task_and_probe",
+        lambda *args, **kwargs: restarted.append(str(args[0])) or {"restarted": True, "health_ok": True},
+    )
+    record = mrr.execute_rollback(
+        backup_dir=backup,
+        prod_root=repo,
+        task_collector=lambda: rows,
+        process_collector=lambda: [],
+        restart_dashboard_task="CNNC-Dashboard-ReadOnly",
+    )
+    assert record["ok"] is False and record["executed"] is False
+    assert record["git_returncode"] == 1
+    assert restarted == []
+    assert record["task_stop_count"] == record["task_start_count"] == 0
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == deployed
+
+
+def test_s1_only_fully_validated_rollback_restarts_readonly_dashboard(seeded, monkeypatch):
+    repo, backup, deployed = seeded["repo"], seeded["backup"], seeded["deployed"]
+    guard = repo / "scripts" / "dashboard_service_guard.py"
+    guard.parent.mkdir(parents=True, exist_ok=True)
+    guard.write_text("# reviewed test guard; never executed\n", encoding="utf-8")
+    rows = _dashboard_restart_rows(repo)
+    restarted: list[str] = []
+    monkeypatch.setattr(
+        mrr,
+        "_restart_task_and_probe",
+        lambda name, *args, **kwargs: restarted.append(name)
+        or {"task": name, "restarted": True, "health_ok": True},
+    )
+    record = mrr.execute_rollback(
+        backup_dir=backup,
+        prod_root=repo,
+        task_collector=lambda: rows,
+        process_collector=lambda: [],
+        restart_dashboard_task="CNNC-Dashboard-ReadOnly",
+    )
+    assert record["ok"] is True and record["executed"] is True
+    assert record["verdict"] == "ROLLED_BACK"
+    assert restarted == ["CNNC-Dashboard-ReadOnly"]
+    assert record["task_stop_count"] == record["task_start_count"] == 1
+    assert record["dashboard_task_identity"]["subcommand"] == "serve"
+
+
+def test_s1_dashboard_task_change_after_reset_is_rechecked_before_restart(seeded, monkeypatch):
+    repo, backup, deployed = seeded["repo"], seeded["backup"], seeded["deployed"]
+    guard = repo / "scripts" / "dashboard_service_guard.py"
+    guard.parent.mkdir(parents=True, exist_ok=True)
+    guard.write_text("# reviewed test guard; never executed\n", encoding="utf-8")
+    valid_rows = _dashboard_restart_rows(repo)
+    changed_rows = _dashboard_restart_rows(repo, task_path="\\Unexpected\\")
+    calls = {"n": 0}
+
+    def collector():
+        calls["n"] += 1
+        return changed_rows if calls["n"] >= 4 else valid_rows
+
+    restarted: list[str] = []
+    monkeypatch.setattr(
+        mrr,
+        "_restart_task_and_probe",
+        lambda *args, **kwargs: restarted.append(str(args[0])) or {"restarted": True},
+    )
+    record = mrr.execute_rollback(
+        backup_dir=backup,
+        prod_root=repo,
+        task_collector=collector,
+        process_collector=lambda: [],
+        restart_dashboard_task="CNNC-Dashboard-ReadOnly",
+    )
+    assert calls["n"] >= 4
+    assert record["head_after"] == seeded["base"]
+    assert record["executed"] is True and record["ok"] is False
+    assert record["error_code"] == "DASHBOARD_TASK_CHANGED_BEFORE_RESTART"
+    assert restarted == []
+    assert record["task_stop_count"] == record["task_start_count"] == 0
+    assert record["dashboard_restart"]["skipped"] is True
+
+
+# ---------------------------------------------------------------------------
+# R3 2026-12-22: runtime real identity, full task XML, Unicode lineage
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def junction_links():
+    """Track junctions created in tmp_path and remove only the links."""
+    links: list[Path] = []
+    yield links
+    for link in reversed(links):
+        try:
+            if os.path.isjunction(link):
+                os.rmdir(link)
+        except OSError:
+            pass
+
+
+def _r3_make_junction(link: Path, target: Path, links: list[Path]) -> None:
+    import _winapi
+
+    link.parent.mkdir(parents=True, exist_ok=True)
+    _winapi.CreateJunction(str(target), str(link))
+    links.append(link)
+
+
+def _r3_seed_junction_backup(tmp_path: Path, links: list[Path]):
+    repo, base, deployed = _seed_repo(tmp_path)
+    # This is a disposable test repo: replace its ordinary runtime with a
+    # production-like junction while the SQLite fixture lives outside the repo.
+    shutil.rmtree(repo / "runtime")
+    target_a = tmp_path / "runtime-target-A"
+    live = target_a / "incremental_price_audit" / BUSINESS_DATE / "state.sqlite3"
+    _make_state_db(live)
+    live.with_name("incremental_price_audit.lock").write_bytes(b"0")
+    _r3_make_junction(repo / "runtime", target_a, links)
+    backup, result = _create_backup(tmp_path, repo, base, deployed)
+    return repo, base, deployed, target_a, backup, result
+
+
+def _r3_repoint_runtime_copy(repo: Path, target_a: Path, tmp_path: Path, links: list[Path]) -> Path:
+    target_b = tmp_path / "runtime-target-B"
+    shutil.copytree(target_a / "incremental_price_audit", target_b / "incremental_price_audit")
+    os.rmdir(repo / "runtime")
+    _r3_make_junction(repo / "runtime", target_b, links)
+    return target_b
+
+
+def _r3_assert_refused_execute(monkeypatch, repo: Path, deployed: str, backup: Path, db_paths):
+    before = {str(path): _sha(path) if path.exists() else None for path in db_paths}
+    resets = _count_reset_calls(monkeypatch)
+    restarted: list = []
+    monkeypatch.setattr(
+        mrr,
+        "_restart_task_and_probe",
+        lambda *args, **kwargs: restarted.append(args) or {"restarted": True},
+    )
+    record = mrr.execute_rollback(
+        backup_dir=backup,
+        prod_root=repo,
+        task_collector=_fake_states,
+        process_collector=lambda: [],
+        restart_dashboard_task="CNNC-Dashboard-ReadOnly",
+    )
+    assert record["ok"] is False
+    assert record["executed"] is False
+    assert resets == []
+    assert restarted == []
+    assert record["task_stop_count"] == 0
+    assert record["task_start_count"] == 0
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == deployed
+    assert {str(path): _sha(path) if path.exists() else None for path in db_paths} == before
+    return record
+
+
+def test_r3_stable_runtime_junction_binding_survives_normal_growth_and_execute(
+    tmp_path, junction_links, monkeypatch
+):
+    repo, base, deployed, target_a, backup, result = _r3_seed_junction_backup(
+        tmp_path, junction_links
+    )
+    live = target_a / "incremental_price_audit" / BUSINESS_DATE / "state.sqlite3"
+    binding = result["manifest"]["runtime_binding"]
+    assert binding["schema_version"] == 1
+    assert binding["logical_runtime_root"] == str(repo / "runtime" / "incremental_price_audit")
+    assert binding["resolved_runtime_root"] == os.path.realpath(target_a / "incremental_price_audit")
+    assert binding["resolved_state_db"] == os.path.realpath(live)
+    assert binding["business_date"] == BUSINESS_DATE
+    for key in (
+        "prod_root_identity", "runtime_dir_identity", "date_dir_identity", "state_db_identity"
+    ):
+        assert binding[key]["ok"] is True
+        assert binding[key]["file_id"] and binding[key]["volume_id"]
+    first = _precheck(backup, repo)
+    assert first["ok"] is True, first["failures"]
+    first_sha = _sha(live)
+    connection = sqlite3.connect(str(live))
+    try:
+        connection.execute(
+            "INSERT INTO daily_runs (business_date, state, frozen_snapshot_id) VALUES (?, ?, ?)",
+            (BUSINESS_DATE, "NORMAL_GROWTH", 77),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    assert _sha(live) != first_sha  # normal production growth, same file object
+    grown = _precheck(backup, repo)
+    assert grown["ok"] is True, grown["failures"]
+    grown_sha = _sha(live)
+    resets = _count_reset_calls(monkeypatch)
+    restarted: list = []
+    monkeypatch.setattr(
+        mrr,
+        "_restart_task_and_probe",
+        lambda *args, **kwargs: restarted.append(args) or {"restarted": True},
+    )
+    record = mrr.execute_rollback(
+        backup_dir=backup,
+        prod_root=repo,
+        task_collector=_fake_states,
+        process_collector=lambda: [],
+    )
+    assert record["ok"] is True and record["verdict"] == "ROLLED_BACK", record.get("error_code")
+    assert record["head_after"] == base and len(resets) == 1
+    assert record["database_untouched"] is True and _sha(live) == grown_sha
+    assert record["task_stop_count"] == record["task_start_count"] == 0
+    assert restarted == []
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "repoint_same_bytes_same_date_same_shape",
+        "target_replaced_at_same_canonical_path",
+        "runtime_junction_missing",
+        "identity_unavailable",
+        "nested_database_junction_repointed",
+    ],
+)
+def test_r3_runtime_binding_refuses_changed_unavailable_or_unknown_target(
+    tmp_path, junction_links, monkeypatch, variant
+):
+    repo, base, deployed, target_a, backup, result = _r3_seed_junction_backup(
+        tmp_path, junction_links
+    )
+    live = target_a / "incremental_price_audit" / BUSINESS_DATE / "state.sqlite3"
+    original_sha = _sha(live)
+    db_paths = [live]
+    if variant == "repoint_same_bytes_same_date_same_shape":
+        target_b = _r3_repoint_runtime_copy(repo, target_a, tmp_path, junction_links)
+        live_b = target_b / "incremental_price_audit" / BUSINESS_DATE / "state.sqlite3"
+        assert _sha(live_b) == original_sha
+        assert live_b.parent.name == live.parent.name
+        db_paths.append(live_b)
+    elif variant == "target_replaced_at_same_canonical_path":
+        moved = tmp_path / "runtime-target-A-original"
+        target_a.rename(moved)
+        shutil.copytree(moved, target_a)
+        assert _sha(live) == original_sha
+    elif variant == "runtime_junction_missing":
+        os.rmdir(repo / "runtime")
+    elif variant == "identity_unavailable":
+        monkeypatch.setattr(
+            mrr,
+            "_filesystem_identity",
+            lambda path: {"ok": False, "error": "simulated_identity_probe_unavailable"},
+            raising=False,
+        )
+    elif variant == "nested_database_junction_repointed":
+        date_dir = live.parent
+        moved_date = date_dir.with_name(BUSINESS_DATE + "-original")
+        date_dir.rename(moved_date)
+        target_b_db = tmp_path / "database-target-B"
+        shutil.copytree(moved_date, target_b_db)
+        _r3_make_junction(date_dir, target_b_db, junction_links)
+        live_b = target_b_db / "state.sqlite3"
+        assert _sha(live_b) == original_sha
+        db_paths = [moved_date / "state.sqlite3", live_b]
+    report = _precheck(backup, repo)
+    assert report["ok"] is False
+    assert report["verdict"] == "REFUSED"
+    failed = _failed_names(report)
+    if variant == "identity_unavailable":
+        assert "runtime_root_matches_manifest" in failed
+    elif variant == "nested_database_junction_repointed":
+        assert failed & {
+            "state_db_path_matches_manifest_source",
+            "state_db_identity_matches_backup",
+            "bound_state_db_available",
+        }
+    else:
+        assert "runtime_root_matches_manifest" in failed
+    record = _r3_assert_refused_execute(monkeypatch, repo, deployed, backup, db_paths)
+    assert record["mode"] == "EXECUTE_REFUSED"
+    assert record["precheck"]["ok"] is False
+    if variant == "repoint_same_bytes_same_date_same_shape":
+        binding = report["observations"]["runtime_binding"]
+        assert binding["runtime_root_matches_manifest"] is False
+        assert os.path.normcase(binding["current_manifest_runtime_realpath"]) != os.path.normcase(
+            binding["recorded_runtime_realpath"]
+        )
+
+
+def test_r3_runtime_repoint_after_first_precheck_is_refused_before_reset(
+    tmp_path, junction_links, monkeypatch
+):
+    repo, base, deployed, target_a, backup, _result = _r3_seed_junction_backup(
+        tmp_path, junction_links
+    )
+    live = target_a / "incremental_price_audit" / BUSINESS_DATE / "state.sqlite3"
+    real_precheck = mrr.run_precheck
+    calls = {"n": 0}
+
+    def repoint_after_first(**kwargs):
+        result = real_precheck(**kwargs)
+        calls["n"] += 1
+        if calls["n"] == 1:
+            assert result["ok"] is True
+            b = tmp_path / "runtime-target-B"
+            shutil.copytree(
+                target_a / "incremental_price_audit", b / "incremental_price_audit"
+            )
+            os.rmdir(repo / "runtime")
+            _r3_make_junction(repo / "runtime", b, junction_links)
+        return result
+
+    monkeypatch.setattr(mrr, "run_precheck", repoint_after_first)
+    resets = _count_reset_calls(monkeypatch)
+    restarted: list = []
+    valid_task_rows = _dashboard_restart_rows(repo)
+    monkeypatch.setattr(
+        mrr,
+        "_restart_task_and_probe",
+        lambda *args, **kwargs: restarted.append(args) or {"restarted": True},
+    )
+    before = _sha(live)
+    record = mrr.execute_rollback(
+        backup_dir=backup,
+        prod_root=repo,
+        task_collector=lambda: valid_task_rows,
+        process_collector=lambda: [],
+        restart_dashboard_task="CNNC-Dashboard-ReadOnly",
+    )
+    assert calls["n"] >= 1
+    assert record["ok"] is False and record["executed"] is False
+    assert resets == [] and restarted == []
+    assert record["task_stop_count"] == record["task_start_count"] == 0
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == deployed
+    assert _sha(live) == before
+
+
+def test_r3_legacy_manifest_without_runtime_identity_is_integrity_only(
+    seeded, monkeypatch
+):
+    repo, backup, deployed = seeded["repo"], seeded["backup"], seeded["deployed"]
+    _tamper_manifest(backup, lambda document: document.pop("runtime_binding", None))
+    verified = mrr.verify_backup(backup)
+    assert verified["ok"] is True, verified["failures"]
+    report = _precheck(backup, repo)
+    assert report["ok"] is False
+    assert "runtime_identity_recorded" in _failed_names(report)
+    live = repo / "runtime" / "incremental_price_audit" / BUSINESS_DATE / "state.sqlite3"
+    record = _r3_assert_refused_execute(monkeypatch, repo, deployed, backup, [live])
+    assert record["executed"] is False
+
+
+def _r3_task_xml(repo: Path, variant: str) -> str:
+    raw = _dashboard_restart_rows(repo)[0]["xml"]
+    base = re.sub(r"^\s*<\?xml[^>]*\?>", "", raw, count=1)
+    namespace = '<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">'
+    exec_node = re.search(r"<Exec>.*?</Exec>", base, re.S).group(0)
+    actions_node = re.search(r"<Actions>.*?</Actions>", base, re.S).group(0)
+    command_node = re.search(r"<Command>.*?</Command>", base, re.S).group(0)
+    arguments_node = re.search(r"<Arguments>.*?</Arguments>", base, re.S).group(0)
+    workdir_node = re.search(r"<WorkingDirectory>.*?</WorkingDirectory>", base, re.S).group(0)
+    if variant == "valid":
+        return base
+    if variant == "valid_namespace":
+        return base.replace("<Task>", namespace, 1).replace("<Actions>", '<Actions Context="Author">', 1)
+    if variant == "comhandler":
+        return base.replace("</Actions>", "<ComHandler><ClassId>{00000000-0000-0000-0000-000000000000}</ClassId></ComHandler></Actions>")
+    if variant == "unknown_action":
+        return base.replace("</Actions>", "<FutureAction><Payload>harmless-test</Payload></FutureAction></Actions>")
+    if variant == "multiple_exec":
+        return base.replace(exec_node, exec_node + exec_node, 1)
+    if variant == "multiple_actions":
+        return base.replace("</Task>", actions_node + "</Task>", 1)
+    if variant == "multiple_actions_with_unknown":
+        return base.replace("</Task>", "<Actions><FutureAction/></Actions></Task>", 1)
+    if variant == "empty_actions":
+        return base.replace(actions_node, "<Actions></Actions>", 1)
+    if variant == "missing_workdir":
+        return base.replace(workdir_node, "", 1)
+    if variant == "empty_workdir":
+        return base.replace(workdir_node, "<WorkingDirectory>   </WorkingDirectory>", 1)
+    if variant == "wrong_workdir":
+        return base.replace(workdir_node, f"<WorkingDirectory>{repo.parent}</WorkingDirectory>", 1)
+    if variant == "duplicate_command":
+        return base.replace(command_node, command_node + command_node, 1)
+    if variant == "duplicate_arguments":
+        return base.replace(arguments_node, arguments_node + arguments_node, 1)
+    if variant == "duplicate_workdir":
+        return base.replace(workdir_node, workdir_node + workdir_node, 1)
+    if variant == "unknown_exec_child":
+        return base.replace(arguments_node, arguments_node + "<Sleep>1</Sleep>", 1)
+    if variant == "namespace_mismatch_exec":
+        return base.replace("<Exec>", '<x:Exec xmlns:x="urn:cnnc-test:unexpected">', 1).replace("</Exec>", "</x:Exec>", 1)
+    if variant == "extra_argument":
+        return base.replace(arguments_node, arguments_node.replace("</Arguments>", ' --unexpected harmless' + "</Arguments>"), 1)
+    raise AssertionError(f"unknown task XML variant: {variant}")
+
+
+@pytest.mark.parametrize("variant", ["valid", "valid_namespace"])
+def test_r3_dashboard_full_definition_accepts_only_normal_named_actions(tmp_path, variant):
+    repo, _base, _deployed = _seed_repo(tmp_path)
+    rows = _dashboard_restart_rows(repo, xml_override=_r3_task_xml(repo, variant))
+    identity = mrr._validate_dashboard_task_identity(
+        rows, task_name="CNNC-Dashboard-ReadOnly", prod_root=repo
+    )
+    assert identity["task_name"] == "CNNC-Dashboard-ReadOnly"
+    assert identity["task_path"] == "\\"
+    assert identity["action_count"] == 1
+    assert identity["actions_container_count"] == 1
+    assert len(identity["definition_sha256"]) == 64
+    assert identity["working_directory"] == str(repo.resolve())
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "comhandler", "unknown_action", "multiple_exec", "multiple_actions",
+        "multiple_actions_with_unknown",
+        "empty_actions", "missing_workdir", "empty_workdir", "wrong_workdir",
+        "duplicate_command", "duplicate_arguments", "duplicate_workdir",
+        "unknown_exec_child", "namespace_mismatch_exec", "extra_argument",
+    ],
+)
+def test_r3_dashboard_full_definition_rejects_extra_or_ambiguous_actions(tmp_path, variant):
+    repo, _base, _deployed = _seed_repo(tmp_path)
+    rows = _dashboard_restart_rows(repo, xml_override=_r3_task_xml(repo, variant))
+    with pytest.raises(mrr.RollbackRefusal) as caught:
+        mrr._validate_dashboard_task_identity(
+            rows, task_name="CNNC-Dashboard-ReadOnly", prod_root=repo
+        )
+    assert caught.value.code.startswith("DASHBOARD_TASK_")
+
+
+@pytest.mark.parametrize("variant", ["comhandler", "missing_workdir", "duplicate_command"])
+def test_r3_invalid_full_task_definition_refused_before_any_rollback_side_effect(
+    seeded, monkeypatch, variant
+):
+    repo, backup, deployed = seeded["repo"], seeded["backup"], seeded["deployed"]
+    rows = _dashboard_restart_rows(repo, xml_override=_r3_task_xml(repo, variant))
+    resets = _count_reset_calls(monkeypatch)
+    restarted: list = []
+    monkeypatch.setattr(
+        mrr,
+        "_restart_task_and_probe",
+        lambda *args, **kwargs: restarted.append(args) or {"restarted": True},
+    )
+    record = mrr.execute_rollback(
+        backup_dir=backup,
+        prod_root=repo,
+        task_collector=lambda: rows,
+        process_collector=lambda: [],
+        restart_dashboard_task="CNNC-Dashboard-ReadOnly",
+    )
+    assert record["ok"] is False and record["executed"] is False
+    assert record["error_code"].startswith("DASHBOARD_TASK_")
+    assert record["task_stop_count"] == record["task_start_count"] == 0
+    assert resets == [] and restarted == []
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == deployed
+    assert not (backup / "ROLLBACK_EXECUTED.json").exists()
+
+
+@pytest.mark.parametrize("after_variant", ["comhandler", "missing_workdir", "extra_argument"])
+def test_r3_task_definition_change_after_reset_blocks_restart_and_reports_incomplete(
+    seeded, monkeypatch, after_variant
+):
+    repo, backup, deployed = seeded["repo"], seeded["backup"], seeded["deployed"]
+    valid_rows = _dashboard_restart_rows(repo)
+    changed_rows = _dashboard_restart_rows(
+        repo, xml_override=_r3_task_xml(repo, after_variant)
+    )
+    calls = {"n": 0}
+
+    def collector():
+        calls["n"] += 1
+        return changed_rows if calls["n"] >= 4 else valid_rows
+
+    restarted: list = []
+    monkeypatch.setattr(
+        mrr,
+        "_restart_task_and_probe",
+        lambda *args, **kwargs: restarted.append(args) or {"restarted": True},
+    )
+    record = mrr.execute_rollback(
+        backup_dir=backup,
+        prod_root=repo,
+        task_collector=collector,
+        process_collector=lambda: [],
+        restart_dashboard_task="CNNC-Dashboard-ReadOnly",
+    )
+    assert calls["n"] >= 4
+    assert record["executed"] is True
+    assert record["head_after"] == seeded["base"]
+    assert record["ok"] is False and record["verdict"] == "ROLLBACK_INCOMPLETE"
+    assert record["error_code"] == "DASHBOARD_TASK_CHANGED_BEFORE_RESTART"
+    assert record["task_recheck_failure_code"].startswith("DASHBOARD_TASK_")
+    assert record["task_stop_count"] == record["task_start_count"] == 0
+    assert restarted == []
+    assert record["dashboard_restart"]["skipped"] is True
+
+
+@pytest.mark.parametrize("quotepath", ["true", "false"])
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "english_sensitive_to_unicode_plain",
+        "unicode_sensitive_to_ascii_plain",
+        "unicode_sensitive_to_unicode_plain",
+        "case_variant_sensitive_to_unicode_plain",
+        "copy_keeps_source",
+        "copy_then_delete_source",
+        "multi_commit_rename_chain",
+    ],
+)
+def test_r3_git_machine_paths_cover_unicode_rename_copy_and_history(
+    tmp_path, quotepath, variant
+):
+    repo = tmp_path / "unicode-history"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "rollback-test@example.invalid")
+    _git(repo, "config", "user.name", "Rollback Test")
+    _git(repo, "config", "commit.gpgsign", "false")
+    # Local-only configuration in the disposable repo; never touch global Git.
+    _git(repo, "config", "core.quotepath", quotepath)
+    paths = {
+        "english_sensitive_to_unicode_plain": (
+            "data/latest_saas.curl", "docs/说明 样本.txt"
+        ),
+        "unicode_sensitive_to_ascii_plain": (
+            "资料/登录态.curl", "docs/neutral.txt"
+        ),
+        "unicode_sensitive_to_unicode_plain": (
+            "资料/凭证.curl", "文档/最终 结果.txt"
+        ),
+        "case_variant_sensitive_to_unicode_plain": (
+            "DATA/Latest_SaaS.CURL", "docs/说明大写.txt"
+        ),
+        "copy_keeps_source": ("data/latest_saas.curl", "说明/副本 保留源.txt"),
+        "copy_then_delete_source": ("data/latest_saas.curl", "说明/副本 删除源.txt"),
+        "multi_commit_rename_chain": ("data/latest_saas.curl", "资料/最终 名称.log"),
+    }
+    old_path, final_path = paths[variant]
+    old_file = repo / old_path
+    old_file.parent.mkdir(parents=True, exist_ok=True)
+    payload = b"HARMLESS_R3_UNICODE_MARKER_5d3a\n"
+    old_file.write_bytes(payload)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "sensitive-named harmless fixture")
+    old_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    if variant == "copy_keeps_source":
+        target = repo / final_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(old_file.read_bytes())
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-m", "copy to ordinary unicode path, source remains")
+    elif variant == "copy_then_delete_source":
+        target = repo / final_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(old_file.read_bytes())
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-m", "copy to ordinary path")
+        old_file.unlink()
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-m", "delete original sensitive path")
+    elif variant == "multi_commit_rename_chain":
+        first = repo / "docs" / "说明 样本.txt"
+        first.parent.mkdir(parents=True, exist_ok=True)
+        _git(repo, "mv", old_path, "docs/说明 样本.txt")
+        _git(repo, "commit", "-m", "rename to unicode plain intermediate")
+        (repo / "资料").mkdir(parents=True, exist_ok=True)
+        _git(repo, "mv", "docs/说明 样本.txt", "资料/最终 名称.log")
+        _git(repo, "commit", "-m", "rename again to unicode plain final")
+    else:
+        target = repo / final_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _git(repo, "mv", old_path, final_path)
+        _git(repo, "commit", "-m", "rename sensitive path to ordinary unicode path")
+    new_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    # Prove the test really exercises Git's default quoted output rather than
+    # a permissive global quoting configuration.
+    if quotepath == "true":
+        display = _git(repo, "diff", "--name-status", old_sha, new_sha).stdout
+        assert "\\350" in display or "\\345" in display or "\\350" in display or "\\346" in display or "\\347" in display
+    destinations = mrr._sensitive_rename_destinations(repo, old_sha, new_sha)
+    history = mrr._sensitive_renamed_paths_in_history(repo, new_sha)
+    assert final_path in destinations
+    assert final_path in history
+    if variant == "multi_commit_rename_chain":
+        assert "docs/说明 样本.txt" in history
+    # A harmless ordinary Unicode path is not excluded by the sensitive policy.
+    assert not mrr._is_secret_path(final_path)
+
+
+def test_r3_unicode_chain_excluded_from_candidate_rollback_archive_and_overlay(tmp_path):
+    repo, old, original_candidate = _seed_rehearsal_repo(tmp_path)
+    _git(repo, "config", "core.quotepath", "true")
+    _git(repo, "checkout", old)
+    marker = "HARMLESS_R3_UNICODE_CHAIN_SECRET_6e4b"
+    overlay_marker = "HARMLESS_R3_UNICODE_OVERLAY_SECRET_7f5c"
+    (repo / "data").mkdir(exist_ok=True)
+    (repo / "data" / "latest_saas.curl").write_text(f"Cookie={marker}\n", encoding="utf-8")
+    (repo / "data" / "second.curl").write_text(f"Cookie={overlay_marker}\n", encoding="utf-8")
+    _git(repo, "add", "-f", "data/latest_saas.curl", "data/second.curl")
+    _git(repo, "commit", "-m", "old fixture with harmless credential-like markers")
+    (repo / "docs").mkdir(exist_ok=True)
+    _git(repo, "mv", "data/latest_saas.curl", "docs/说明 样本.txt")
+    _git(repo, "commit", "-m", "rename to unicode plain intermediary")
+    (repo / "资料").mkdir(exist_ok=True)
+    final_rel = "资料/最终 名称.log"
+    _git(repo, "mv", "docs/说明 样本.txt", final_rel)
+    _git(repo, "commit", "-m", "rename to final unicode plain path")
+    rollback_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    _git(repo, "cherry-pick", original_candidate)
+    candidate = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    dirty_rel = "未暂存/改名 说明.txt"
+    (repo / "未暂存").mkdir(exist_ok=True)
+    os.replace(repo / "data" / "second.curl", repo / dirty_rel)
+    db = _seed_rehearsal_db(tmp_path)
+    report = _run_rehearsal(
+        tmp_path,
+        repo,
+        rollback_sha,
+        candidate,
+        db,
+        work_dir=tmp_path / "rehearsal-unicode",
+        allow_dirty_candidate=True,
+    )
+    assert report["ok"] is True, report["failures"]
+    _assert_no_secret_anywhere(Path(report["work_dir"]), (marker, overlay_marker))
+    assert final_rel in report["candidate"]["sensitive_rename_exclusions"]
+    assert final_rel in report["rollback"]["sensitive_rename_exclusions"]
+    tree = Path(report["work_dir"])
+    for name in ("candidate-tree", "rollback-tree"):
+        assert not (tree / name / final_rel).exists()
+        assert not (tree / name / dirty_rel).exists()
+        assert not (tree / name / "data" / "second.curl").exists()
+    overlay = {item["path"]: item for item in report["candidate"]["overlay"]}
+    assert overlay[dirty_rel]["action"] == "excluded_sensitive"
+    assert report["rollback"]["archive_excluded_sensitive"]
+
+
+def test_r3_ordinary_unicode_files_are_preserved_in_archive_staged_backup_and_overlay(
+    tmp_path,
+):
+    repo, old, candidate = _seed_rehearsal_repo(tmp_path)
+    normal_committed = repo / "docs" / "普通 中文说明.txt"
+    normal_committed.parent.mkdir(exist_ok=True)
+    normal_committed.write_text("HARMLESS_UNICODE_NORMAL=1\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "ordinary unicode documentation")
+    candidate = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    normal_untracked = repo / "docs" / "追加 中文说明.txt"
+    normal_untracked.write_text("HARMLESS_UNICODE_UNTRACKED=2\n", encoding="utf-8")
+    db = _seed_rehearsal_db(tmp_path)
+    report = _run_rehearsal(
+        tmp_path,
+        repo,
+        old,
+        candidate,
+        db,
+        work_dir=tmp_path / "rehearsal-unicode-normal",
+        allow_dirty_candidate=True,
+    )
+    assert report["ok"] is True, report["failures"]
+    tree = Path(report["work_dir"]) / "candidate-tree"
+    assert (tree / "docs" / "普通 中文说明.txt").read_text(encoding="utf-8") == "HARMLESS_UNICODE_NORMAL=1\n"
+    assert (tree / "docs" / "追加 中文说明.txt").read_text(encoding="utf-8") == "HARMLESS_UNICODE_UNTRACKED=2\n"
+    overlay = {item["path"]: item for item in report["candidate"]["overlay"]}
+    assert overlay["docs/追加 中文说明.txt"]["action"] == "copied"
+
+
+def test_r3_unicode_sensitive_rename_excluded_but_ordinary_staged_file_preserved_in_backup(
+    tmp_path,
+):
+    repo, base, deployed = _seed_repo(tmp_path)
+    (repo / "docs").mkdir(exist_ok=True)
+    _git(repo, "mv", "data/model.env", "docs/说明 样本.txt")
+    ordinary = repo / "docs" / "普通 新增说明.txt"
+    ordinary.write_text("HARMLESS_STAGED_UNICODE=3\n", encoding="utf-8")
+    _git(repo, "add", "docs/普通 新增说明.txt")
+    backup, _result = _create_backup(tmp_path, repo, base, deployed)
+    secret_marker = b"super-secret-model-key"
+    for path in backup.rglob("*"):
+        if path.is_file():
+            assert secret_marker not in path.read_bytes(), path
+    copied = backup / "modified-working-files" / "docs" / "普通 新增说明.txt"
+    assert copied.read_text(encoding="utf-8") == "HARMLESS_STAGED_UNICODE=3\n"
+    assert "HARMLESS_STAGED_UNICODE=3".encode("utf-8") in (backup / "git-diff.patch").read_bytes()
+    manifest = json.loads((backup / "RELEASE_MANIFEST.json").read_text(encoding="utf-8"))
+    assert manifest["git"]["modified_tracked"]["docs/普通 新增说明.txt"]["backed_up"] is True
+    assert not (backup / "modified-working-files" / "docs" / "说明 样本.txt").exists()
+
+
+@pytest.mark.parametrize(
+    "pid,command,expected",
+    [
+        (500, 'python "{prod}\\scripts\\manage_release_rollback.py" precheck --backup-dir E:\\evidence\\rollback', False),
+        (501, 'python "{prod}\\scripts\\dashboard_service_guard.py" serve --repo-root "{prod}"', False),
+        (502, 'python "{prod}\\scripts\\approve_saas_audit_excel.py" --file preview.xlsx', False),
+        (503, 'python "{prod}\\scripts\\approve_saas_audit_excel.py" --execute --file x.xlsx', True),
+        (504, 'python "{prod}\\scripts\\manage_release_rollback.py" precheck --backup-dir E:\\evidence\\rollback; python "{prod}\\scripts\\approve_saas_audit_excel.py" --execute --file x.xlsx', True),
+        (505, 'python "{prod}\\scripts\\approve_saas_audit_excel.py" --execute --file x.xlsx; python "{prod}\\scripts\\manage_release_rollback.py" precheck --backup-dir E:\\evidence\\rollback', True),
+        (506, 'python {prod}\\scripts\\dashboard_service_guard.py serve --repo-root {prod}; python "{prod}\\scripts\\reject_saas_audit_excel.py" --execute --file y.xlsx', True),
+        (507, 'python "{prod}\\scripts\\reject_saas_audit_excel.py" --execute --file y.xlsx; python {prod}\\scripts\\dashboard_service_guard.py serve --repo-root {prod}', True),
+        (508, 'python "{prod}\\scripts\\incremental_price_audit.py" status; python "{prod}\\scripts\\incremental_price_audit.py" lock-status', False),
+        (509, 'python "{prod}\\scripts\\incremental_price_audit.py" status; python "{prod}\\scripts\\approve_saas_audit_excel.py" --execute --file x.xlsx', True),
+        (510, 'python "{prod}\\scripts\\approve_saas_audit_excel.py" --execute --file x.xlsx; python "{prod}\\scripts\\incremental_price_audit.py" status', True),
+        (511, 'python -m scripts.approve_saas_audit_excel --execute --file x.xlsx --repo "{prod}"', True),
+        (512, 'python "E:\\another-repo\\scripts\\approve_saas_audit_excel.py" --execute --file x.xlsx', False),
+        (513, 'python -m pytest tests/test_approve_saas_audit_excel.py tests/test_release_rollback.py', False),
+        (514, 'python "{prod}\\scripts\\approve_saas_audit_excel.py" --help', False),
+        (515, 'python "{prod}\\scripts\\approve_saas_audit_excel.py" --preview --file preview.xlsx', False),
+        (516, 'python "{prod}\\scripts\\approve_saas_audit_excel.py" --exe --file x.xlsx', True),
+        (517, 'python "{prod}\\scripts\\manage_release_rollback.py" precheck; python "{prod}\\scripts\\incremental_price_audit.py" status; python "{prod}\\scripts\\reject_saas_audit_excel.py" --execute; python "{prod}\\scripts\\cnnc_auth_refresh.py" --status', True),
+        (518, 'python "{prod}\\scripts\\approve_saas_audit_excel.py" --execute --file x.xlsx; python "{prod}\\scripts\\reject_saas_audit_excel.py" --execute --file y.xlsx', True),
+        (519, 'python "{prod}\\scripts\\dashboard_service_guard.py" serve --repo-root "{prod}"; python "{prod}\\scripts\\incremental_price_audit.py" status', False),
+    ],
+)
+def test_r3_writer_candidates_allow_readonly_only_when_whole_command_is_readonly(pid, command, expected):
+    prod = Path(r"E:\fixture\cnnc-prod")
+    runtime = prod / "runtime" / "incremental_price_audit"
+    rows = [{
+        "pid": pid,
+        "ppid": 1,
+        "name": "powershell.exe" if ";" in command else "python.exe",
+        "command_line": command.format(prod=prod),
+    }]
+    writers = mrr.writer_process_candidates(rows, prod_root=prod, runtime_root=runtime)
+    assert {item["pid"] for item in writers} == ({pid} if expected else set())
+
+
+def test_r3_mixed_writer_wrapper_is_detected_before_and_after_child_appears():
+    prod = Path(r"E:\fixture\cnnc-prod")
+    runtime = prod / "runtime" / "incremental_price_audit"
+    wrapper = {
+        "pid": 530,
+        "ppid": 1,
+        "name": "powershell.exe",
+        "command_line": (
+            f'powershell -NoProfile -Command "python {prod}\\scripts\\dashboard_service_guard.py serve; '
+            f'python -m scripts.reject_saas_audit_excel --execute --file y.xlsx"'
+        ),
+    }
+    child = {"pid": 531, "ppid": 530, "name": "node.exe", "command_line": "node helper.js"}
+    before = mrr.writer_process_candidates([wrapper], prod_root=prod, runtime_root=runtime)
+    assert [item["pid"] for item in before] == [530]
+    after = mrr.writer_process_candidates([wrapper, child], prod_root=prod, runtime_root=runtime)
+    assert {item["pid"] for item in after} == {530, 531}
+    child_record = next(item for item in after if item["pid"] == 531)
+    assert child_record["matched_by"] == "descendant_of:530"
+
+
+def test_r3_mixed_readonly_writer_process_blocks_real_precheck(seeded):
+    repo, backup = seeded["repo"], seeded["backup"]
+    prod = repo.resolve()
+    rows = [{
+        "pid": 10420,
+        "ppid": 1,
+        "name": "powershell.exe",
+        "command_line": (
+            f'python "{prod}\\scripts\\manage_release_rollback.py" precheck --backup-dir E:\\evidence\\rollback; '
+            f'python "{prod}\\scripts\\approve_saas_audit_excel.py" --execute --file x.xlsx'
+        ),
+    }]
+    report = _precheck(backup, repo, process_collector=lambda: rows)
+    assert report["ok"] is False
+    assert "no_writer_process" in _failed_names(report)
+
+
+def test_s2_second_backup_verify_failure_refuses_before_reset(seeded, monkeypatch):
+    repo, backup, deployed = seeded["repo"], seeded["backup"], seeded["deployed"]
+    real_verify = mrr.verify_backup
+    calls = {"n": 0}
+
+    def flaky_verify(path):
+        calls["n"] += 1
+        result = real_verify(path)
+        if calls["n"] == 2:
+            result = dict(result)
+            result["ok"] = False
+            result["failures"] = [{"name": "simulated_second_verify_failure"}]
+        return result
+
+    resets = _count_reset_calls(monkeypatch)
+    monkeypatch.setattr(mrr, "verify_backup", flaky_verify)
+    record = mrr.execute_rollback(
+        backup_dir=backup,
+        prod_root=repo,
+        task_collector=_fake_states,
+        process_collector=lambda: [],
+    )
+    assert calls["n"] >= 2
+    assert record["ok"] is False and record["executed"] is False
+    assert record["error_code"] == "BACKUP_CHANGED_BEFORE_RESET"
+    assert resets == []
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == deployed
+
+
+def test_s2_backup_mutation_between_guard_stages_refuses_before_reset(seeded, monkeypatch):
+    repo, backup, deployed = seeded["repo"], seeded["backup"], seeded["deployed"]
+    real_precheck = mrr.run_precheck
+    calls = {"n": 0}
+
+    def mutating_precheck(**kwargs):
+        result = real_precheck(**kwargs)
+        calls["n"] += 1
+        if calls["n"] == 1:
+            with (backup / "git-log.txt").open("ab") as handle:
+                handle.write(b"tampered after first precheck\n")
+        return result
+
+    resets = _count_reset_calls(monkeypatch)
+    monkeypatch.setattr(mrr, "run_precheck", mutating_precheck)
+    record = mrr.execute_rollback(
+        backup_dir=backup,
+        prod_root=repo,
+        task_collector=_fake_states,
+        process_collector=lambda: [],
+    )
+    assert record["ok"] is False and record["executed"] is False
+    assert record["error_code"] == "BACKUP_CHANGED_BEFORE_RESET"
+    assert resets == []
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == deployed
+
+
+def test_s2_resealed_manifest_with_new_checksum_cannot_switch_verified_object(seeded, monkeypatch):
+    repo, backup, deployed = seeded["repo"], seeded["backup"], seeded["deployed"]
+    real_precheck = mrr.run_precheck
+    calls = {"n": 0}
+
+    def resealing_precheck(**kwargs):
+        result = real_precheck(**kwargs)
+        calls["n"] += 1
+        if calls["n"] == 1:
+            _tamper_manifest(backup, lambda doc: doc.update({"created_at": doc["created_at"] + "+resealed"}))
+        return result
+
+    resets = _count_reset_calls(monkeypatch)
+    monkeypatch.setattr(mrr, "run_precheck", resealing_precheck)
+    record = mrr.execute_rollback(
+        backup_dir=backup,
+        prod_root=repo,
+        task_collector=_fake_states,
+        process_collector=lambda: [],
+    )
+    assert mrr.verify_backup(backup)["ok"] is True  # attacker re-sealed consistently
+    assert record["ok"] is False and record["executed"] is False
+    assert record["first_manifest_sha256"] != record["second_manifest_sha256"]
+    assert record["error_code"] == "BACKUP_CHANGED_BEFORE_RESET"
+    assert resets == []
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == deployed
+
+
+def test_s2_resealed_manifest_cannot_switch_to_a_different_ancestor_target(tmp_path, monkeypatch):
+    work = tmp_path / "target-switch"
+    work.mkdir()
+    repo, base, deployed = _seed_repo(work)
+    # Build a real older ancestor/root with plumbing, then repoint main to a
+    # new candidate commit whose parent is the re-created base commit.
+    base_tree = _git(repo, "rev-parse", f"{base}^{{tree}}").stdout.strip()
+    deployed_tree = _git(repo, "rev-parse", f"{deployed}^{{tree}}").stdout.strip()
+    old_root = _git(repo, "commit-tree", base_tree, "-m", "older-root").stdout.strip()
+    new_base = _git(repo, "commit-tree", base_tree, "-p", old_root, "-m", "new-base").stdout.strip()
+    new_deployed = _git(repo, "commit-tree", deployed_tree, "-p", new_base, "-m", "new-candidate").stdout.strip()
+    _git(repo, "update-ref", "refs/heads/main", new_deployed, deployed)
+    backup, _result = _create_backup(work, repo, new_base, new_deployed)
+    real_precheck = mrr.run_precheck
+    calls = {"n": 0}
+
+    def switching_precheck(**kwargs):
+        result = real_precheck(**kwargs)
+        calls["n"] += 1
+        if calls["n"] == 1:
+            _tamper_manifest(
+                backup,
+                lambda doc: doc.update(
+                    {
+                        "rollback_target_sha": old_root,
+                        "rollback_target_requested": old_root,
+                        "rollback_target_tree": base_tree,
+                        "rollback_target_subject": "older-root",
+                    }
+                ),
+            )
+        return result
+
+    resets = _count_reset_calls(monkeypatch)
+    monkeypatch.setattr(mrr, "run_precheck", switching_precheck)
+    record = mrr.execute_rollback(
+        backup_dir=backup,
+        prod_root=repo,
+        task_collector=_fake_states,
+        process_collector=lambda: [],
+    )
+    # The attacker's manifest is internally valid and re-sealed; only binding
+    # to the first verified manifest SHA prevents switching to the older root.
+    assert mrr.verify_backup(backup)["ok"] is True
+    assert record["ok"] is False and record["executed"] is False
+    assert record["error_code"] == "BACKUP_CHANGED_BEFORE_RESET"
+    assert resets == []
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == new_deployed
+
+
+def test_s2_branch_change_or_new_writer_after_first_precheck_refuses_before_reset(
+    seeded, monkeypatch
+):
+    repo, backup, deployed = seeded["repo"], seeded["backup"], seeded["deployed"]
+    real_precheck = mrr.run_precheck
+    branch_calls = {"n": 0}
+
+    def branch_mutating_precheck(**kwargs):
+        result = real_precheck(**kwargs)
+        branch_calls["n"] += 1
+        if branch_calls["n"] == 1:
+            _git(repo, "checkout", "-b", "unexpected-same-sha-branch")
+        return result
+
+    resets = _count_reset_calls(monkeypatch)
+    monkeypatch.setattr(mrr, "run_precheck", branch_mutating_precheck)
+    record = mrr.execute_rollback(
+        backup_dir=backup,
+        prod_root=repo,
+        task_collector=_fake_states,
+        process_collector=lambda: [],
+    )
+    assert record["ok"] is False and record["executed"] is False
+    assert record["error_code"] == "PRECONDITION_CHANGED_BEFORE_RESET"
+    assert "branch_matches_manifest" in record["failed_preconditions"]
+    assert resets == []
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == deployed
+
+
+def test_s2_writer_appearing_on_final_recheck_refuses_before_reset(seeded, monkeypatch):
+    repo, backup, deployed = seeded["repo"], seeded["backup"], seeded["deployed"]
+    processes = {"n": 0}
+
+    def collector():
+        processes["n"] += 1
+        if processes["n"] == 1:
+            return []
+        return [
+            {
+                "pid": 424242,
+                "ppid": 1,
+                "name": "python.exe",
+                "command_line": f'python "{repo}\\scripts\\approve_saas_audit_excel.py" --execute',
+            }
+        ]
+
+    resets = _count_reset_calls(monkeypatch)
+    record = mrr.execute_rollback(
+        backup_dir=backup,
+        prod_root=repo,
+        task_collector=_fake_states,
+        process_collector=collector,
+    )
+    assert processes["n"] >= 2
+    assert record["ok"] is False and record["executed"] is False
+    assert record["error_code"] == "PRECONDITION_CHANGED_BEFORE_RESET"
+    assert "no_writer_process" in record["failed_preconditions"]
+    assert resets == []
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == deployed
+
+
+def test_s2_missing_backup_on_second_stage_refuses_before_reset(seeded, monkeypatch):
+    repo, backup, deployed = seeded["repo"], seeded["backup"], seeded["deployed"]
+    real_precheck = mrr.run_precheck
+    calls = {"n": 0}
+
+    def removing_precheck(**kwargs):
+        result = real_precheck(**kwargs)
+        calls["n"] += 1
+        if calls["n"] == 1:
+            backup.rename(backup.with_name(backup.name + "-moved"))
+        return result
+
+    resets = _count_reset_calls(monkeypatch)
+    monkeypatch.setattr(mrr, "run_precheck", removing_precheck)
+    record = mrr.execute_rollback(
+        backup_dir=backup,
+        prod_root=repo,
+        task_collector=_fake_states,
+        process_collector=lambda: [],
+    )
+    assert record["ok"] is False and record["executed"] is False
+    assert record["error_code"] == "BACKUP_CHANGED_BEFORE_RESET"
+    assert resets == []
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == deployed
+
+
+def test_s3_empty_decoy_runtime_is_refused_and_real_locks_db_still_bound(seeded, tmp_path):
+    repo, backup = seeded["repo"], seeded["backup"]
+    decoy = tmp_path / "empty-runtime"
+    decoy.mkdir()
+    probed: list[Path] = []
+    report = _precheck(
+        backup,
+        repo,
+        runtime_root=decoy,
+        lock_probe=lambda root: probed.append(Path(root)) or [],
+    )
+    assert report["ok"] is False
+    names = _failed_names(report)
+    assert "runtime_root_matches_manifest" in names
+    # It probes/reports the authentic manifest-bound runtime, never the decoy.
+    assert probed and all(path.resolve() == (repo / "runtime" / "incremental_price_audit").resolve() for path in probed)
+    assert report["runtime_root"] == str((repo / "runtime" / "incremental_price_audit").resolve())
+    assert report["observations"]["live_state_db"].endswith(str(BUSINESS_DATE) + "\\state.sqlite3")
+    assert report["observations"]["live_state_db_family_before"]["ok"] is True
+    assert report["observations"]["live_state_db_family_after"]["ok"] is True
+
+
+def test_s3_unreadable_lock_is_unknown_and_blocks_precheck(seeded, monkeypatch):
+    repo, backup = seeded["repo"], seeded["backup"]
+    lock_path = repo / "runtime" / "incremental_price_audit" / BUSINESS_DATE / "incremental_price_audit.lock"
+    lock_path.write_bytes(b"0")
+    original_open = Path.open
+
+    def guarded_open(self, mode="r", *args, **kwargs):
+        if Path(self) == lock_path and "b" in mode and "+" in mode:
+            raise PermissionError("simulated inaccessible writer lock")
+        return original_open(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", guarded_open)
+    report = _precheck(backup, repo)
+    assert report["ok"] is False
+    assert "no_active_writer_lock" in _failed_names(report)
+    locks = report["observations"]["locks"]
+    assert locks["active"] == []
+    assert len(locks["unknown"]) == 1
+    assert "PermissionError" in locks["unknown"][0]["error"]
+    # The historic 2026-12-18 stale lock is confirmed free; the unreadable
+    # active-day lock remains unknown and therefore blocks.
+    assert locks["confirmed_free"] == 1
+
+
+def test_s3_wal_only_commit_during_precheck_changes_family_fingerprint(seeded):
+    repo, backup = seeded["repo"], seeded["backup"]
+    live_db = repo / "runtime" / "incremental_price_audit" / BUSINESS_DATE / "state.sqlite3"
+    connection = sqlite3.connect(str(live_db))
+    try:
+        assert connection.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
+        connection.execute("PRAGMA wal_autocheckpoint=0")
+        connection.execute(
+            "INSERT INTO daily_runs (business_date, state, frozen_snapshot_id) VALUES (?, ?, ?)",
+            (BUSINESS_DATE, "WAL_ONLY_WRITE", 99),
+        )
+        connection.commit()
+        main_before = _sha(live_db)
+
+        committed = {"done": False}
+
+        def commit_in_wal():
+            if not committed["done"]:
+                connection.execute(
+                    "INSERT INTO daily_runs (business_date, state, frozen_snapshot_id) VALUES (?, ?, ?)",
+                    (BUSINESS_DATE, "WAL_ONLY_WRITE_2", 100),
+                )
+                connection.commit()
+                committed["done"] = True
+            return []
+
+        report = _precheck(backup, repo, process_collector=commit_in_wal)
+        main_after_precheck = _sha(live_db)
+    finally:
+        connection.close()
+    assert committed["done"] is True
+    assert main_after_precheck == main_before  # main file alone was deceptive
+    assert report["ok"] is False
+    assert "live_state_db_unchanged_during_precheck" in _failed_names(report)
+    before = report["observations"]["live_state_db_family_before"]
+    after = report["observations"]["live_state_db_family_after"]
+    assert before["ok"] is True and after["ok"] is True
+    assert before["files"]["main"]["sha256"] == after["files"]["main"]["sha256"]
+    assert before["files"]["wal"]["sha256"] != after["files"]["wal"]["sha256"]
+    assert before["family_sha256"] != after["family_sha256"]
+
+
+def test_s3_missing_bound_db_does_not_fall_back_to_another_date(seeded):
+    repo, backup = seeded["repo"], seeded["backup"]
+    runtime = repo / "runtime" / "incremental_price_audit"
+    (runtime / BUSINESS_DATE / "state.sqlite3").unlink()
+    _make_state_db(runtime / "2099-01-01" / "state.sqlite3", business_date="2099-01-01")
+    report = _precheck(backup, repo)
+    assert report["ok"] is False
+    assert "bound_state_db_available" in _failed_names(report)
+    assert BUSINESS_DATE in report["observations"]["live_state_db"]
+    assert "2099-01-01" not in report["observations"]["live_state_db"]
+
+
+def test_s3_resealed_business_date_swap_is_rejected_against_sqlite_metadata(seeded):
+    _repo, backup = seeded["repo"], seeded["backup"]
+
+    def change_date(document):
+        document["business_date"] = "2026-12-18"
+        document["sqlite"]["business_date"] = "2026-12-18"
+
+    _tamper_manifest(backup, change_date)
+    result = mrr.verify_backup(backup)
+    assert result["ok"] is False
+    names = {item["name"] for item in result["failures"]}
+    assert "sqlite_business_date_consistent" in names
+
+
+def test_s3_reparse_directory_that_could_hide_a_lock_is_unknown(tmp_path, monkeypatch):
+    runtime = tmp_path / "runtime"
+    hidden = runtime / "linked_gate"
+    hidden.mkdir(parents=True)
+    (hidden / "provider_quota.lock").write_bytes(b"0")
+    real_is_symlink = Path.is_symlink
+
+    def simulated_reparse(self):
+        if self == hidden:
+            return True
+        return real_is_symlink(self)
+
+    monkeypatch.setattr(Path, "is_symlink", simulated_reparse)
+    locks = mrr.probe_runtime_locks(runtime)
+    assert len(locks) == 1
+    assert locks[0]["status"] == "unknown"
+    assert "link/reparse" in locks[0]["error"]
+    assert locks[0]["active"] is False
+
+
+def test_s4_writer_detection_covers_approval_auth_wrappers_modules_and_children():
+    prod = Path(r"E:\fixture\cnnc-prod")
+    runtime = prod / "runtime" / "incremental_price_audit"
+    rows = [
+        {"pid": 401, "ppid": 1, "name": "python.exe",
+         "command_line": f'python "{prod}\\scripts\\approve_saas_audit_excel.py" --execute --file x.xlsx'},
+        {"pid": 402, "ppid": 1, "name": "python.exe",
+         "command_line": "C:\\Python314\\python.exe scripts\\reject_saas_audit_excel.py --execute --file y.xlsx"},
+        {"pid": 403, "ppid": 1, "name": "python.exe",
+         "command_line": "python -m scripts.approve_saas_audit_excel --execute --file z.xlsx"},
+        {"pid": 404, "ppid": 1, "name": "python.exe",
+         "command_line": f'python "{prod}\\scripts\\approve_saas_audit_excel.py" --file preview-only.xlsx'},
+        {"pid": 405, "ppid": 1, "name": "python.exe",
+         "command_line": "python scripts\\incremental_price_audit.py status --business-date 2026-12-21"},
+        {"pid": 406, "ppid": 1, "name": "python.exe",
+         "command_line": "python -m scripts.incremental_price_audit status"},
+        {"pid": 407, "ppid": 1, "name": "python.exe",
+         "command_line": "python -m pytest tests/test_approve_saas_audit_excel.py tests/test_release_rollback.py"},
+        {"pid": 408, "ppid": 1, "name": "powershell.exe",
+         "command_line": f'powershell -NoProfile -File "{prod}\\scripts\\run_incremental_price_audit_scheduled.ps1"'},
+        {"pid": 409, "ppid": 1, "name": "python.exe",
+         "command_line": f'python "{prod}\\scripts\\cnnc_auth_refresh.py" --run'},
+        {"pid": 410, "ppid": 1, "name": "python.exe",
+         "command_line": "python E:\\another-repo\\scripts\\approve_saas_audit_excel.py --execute"},
+        {"pid": 411, "ppid": 1, "name": "python.exe",
+         "command_line": f'python "{prod}\\scripts\\approve_saas_audit_excel.py" "--execute" --file q.xlsx'},
+        {"pid": 412, "ppid": 1, "name": "python.exe",
+         "command_line": "python scripts\\reject_saas_audit_excel.py --exec --file r.xlsx"},
+        {"pid": 413, "ppid": 1, "name": "python.exe",
+         "command_line": "python scripts\\incremental_price_audit.py doctor"},
+        {"pid": 414, "ppid": 1, "name": "python.exe",
+         "command_line": "python scripts\\cnnc_auth_refresh.py --status"},
+        {"pid": 415, "ppid": 1, "name": "python.exe",
+         "command_line": "python scripts\\cnnc_auth_refresh.py --selftest"},
+        {"pid": 416, "ppid": 1, "name": "python.exe",
+         "command_line": "python scripts\\cnnc_auth_refresh.py --scheduled-refresh-curl --preview"},
+        {"pid": 417, "ppid": 1, "name": "python.exe",
+         "command_line": "python scripts\\cnnc_auth_refresh.py --scheduled-refresh-curl"},
+        {"pid": 418, "ppid": 1, "name": "python.exe",
+         "command_line": "python scripts\\approve_saas_audit_excel.py --exe --file s.xlsx"},
+        {"pid": 419, "ppid": 1, "name": "powershell.exe",
+         "command_line": "python scripts\\incremental_price_audit.py status; python scripts\\approve_saas_audit_excel.py --execute --file t.xlsx"},
+        {"pid": 421, "ppid": 1, "name": "powershell.exe",
+         "command_line": "python scripts\\incremental_price_audit.py status; python scripts\\incremental_price_audit.py lock-status"},
+        {"pid": 420, "ppid": 401, "name": "node.exe", "command_line": "node helper.js"},
+    ]
+    writers = mrr.writer_process_candidates(rows, prod_root=prod, runtime_root=runtime)
+    assert {item["pid"] for item in writers} == {401, 402, 403, 408, 409, 411, 412, 417, 418, 419, 420}
+    child = next(item for item in writers if item["pid"] == 420)
+    assert child["matched_by"] == "descendant_of:401"
+
+
+def test_s5_rehearsal_excludes_committed_dirty_and_untracked_sensitive_files(tmp_path):
+    repo, old, candidate = _seed_rehearsal_repo(tmp_path)
+    db = _seed_rehearsal_db(tmp_path)
+    marker_committed = "CNNC_TEST_ONLY_COMMITTED_SECRET_MARKER_7f31"
+    marker_dirty = "CNNC_TEST_ONLY_DIRTY_SECRET_MARKER_8a42"
+    marker_untracked = "CNNC_TEST_ONLY_UNTRACKED_SECRET_MARKER_9b53"
+    (repo / "data").mkdir(exist_ok=True)
+    (repo / "data" / "model.env").write_text(f"KEY={marker_committed}\n", encoding="utf-8")
+    (repo / "data" / "auth_state.json").write_text(f'{{"token":"{marker_committed}"}}\n', encoding="utf-8")
+    (repo / "data" / "cnnc_auth_storage_state.json").write_text(
+        f'{{"cookies":["{marker_committed}"]}}\n', encoding="utf-8"
+    )
+    (repo / "data" / "latest.curl").write_text(f"Cookie: {marker_committed}\n", encoding="utf-8")
+    _git(repo, "add", "-f", "data/model.env", "data/auth_state.json", "data/cnnc_auth_storage_state.json", "data/latest.curl")
+    _git(repo, "commit", "-m", "fixture secret-like files")
+    candidate = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    # Dirty tracked sensitive file, untracked sensitive file, and a normal code
+    # modification that must still be overlaid for a meaningful rehearsal.
+    (repo / "data" / "model.env").write_text(f"KEY={marker_dirty}\n", encoding="utf-8")
+    (repo / "data" / "cnnc_auth_storage_state.json").write_text(
+        f'{{"cookies":["{marker_dirty}"]}}\n', encoding="utf-8"
+    )
+    (repo / "data" / "untracked.curl").write_text(f"Cookie: {marker_untracked}\n", encoding="utf-8")
+    (repo / "app" / "services" / "new_feature.py").write_text("FEATURE = 'overlay-ok'\n", encoding="utf-8")
+    # Two additional rename/copy bypass shapes: a plain-name file with the
+    # exact bytes of a sensitive tracked file, and a filesystem rename that
+    # was never staged (git exposes delete + untracked, with no orig_path).
+    plain_copy = repo / "app" / "services" / "plain_copy.txt"
+    plain_copy.write_text((repo / "data" / "model.env").read_text(encoding="utf-8"), encoding="utf-8")
+    unstaged_renamed = repo / "app" / "services" / "renamed_not_staged.txt"
+    os.replace(repo / "data" / "latest.curl", unstaged_renamed)
+    report = _run_rehearsal(
+        tmp_path,
+        repo,
+        old,
+        candidate,
+        db,
+        work_dir=tmp_path / "rehearsal-sensitive",
+        allow_dirty_candidate=True,
+    )
+    assert report["ok"] is True, report["failures"]
+    marker_values = (marker_committed, marker_dirty, marker_untracked)
+    _assert_no_secret_anywhere(Path(report["work_dir"]), marker_values)
+    overlay = {item["path"]: item for item in report["candidate"]["overlay"]}
+    assert overlay["data/model.env"]["action"] == "excluded_sensitive"
+    assert overlay["data/cnnc_auth_storage_state.json"]["action"] == "excluded_sensitive"
+    assert overlay["data/untracked.curl"]["action"] == "excluded_sensitive"
+    assert overlay["app/services/plain_copy.txt"]["action"] == "excluded_sensitive"
+    assert overlay["app/services/renamed_not_staged.txt"]["action"] == "excluded_sensitive"
+    assert overlay["app/services/new_feature.py"]["action"] == "copied"
+    assert set(report["candidate"]["sensitive_copy_exclusions"]) >= {
+        "app/services/plain_copy.txt", "app/services/renamed_not_staged.txt"
+    }
+    candidate_tree = Path(report["work_dir"]) / "candidate-tree"
+    assert not (candidate_tree / "data" / "model.env").exists()
+    assert not (candidate_tree / "data" / "auth_state.json").exists()
+    assert not (candidate_tree / "data" / "cnnc_auth_storage_state.json").exists()
+    assert not (candidate_tree / "data" / "latest.curl").exists()
+    assert not (candidate_tree / "app" / "services" / "plain_copy.txt").exists()
+    assert not (candidate_tree / "app" / "services" / "renamed_not_staged.txt").exists()
+    assert "overlay-ok" in (candidate_tree / "app" / "services" / "new_feature.py").read_text(encoding="utf-8")
+
+
+def test_s5_config_symlink_to_sensitive_target_is_not_followed_into_backup(tmp_path, monkeypatch):
+    repo, base, deployed = _seed_repo(tmp_path)
+    config_target = repo / "config" / "public.json"
+    config_target.parent.mkdir(parents=True, exist_ok=True)
+    config_target.write_text('{"note":"super-secret-cookie"}\n', encoding="utf-8")
+    assert config_target.is_file()
+    real_policy = mrr._path_has_reparse_component
+
+    def simulated_link(root, relative):
+        rel = Path(relative).as_posix()
+        if rel in {"config/public.json", "data/model.env"} and Path(root) == repo.resolve():
+            return True
+        return real_policy(root, relative)
+
+    monkeypatch.setattr(mrr, "_path_has_reparse_component", simulated_link)
+    backup, _result = _create_backup(tmp_path, repo, base, deployed)
+    marker = b"super-secret-cookie"
+    for path in backup.rglob("*"):
+        if path.is_file():
+            assert marker not in path.read_bytes(), path
+    assert not (backup / "config" / "public.json").exists()
+    fingerprints = json.loads((backup / "config-fingerprints.json").read_text(encoding="utf-8"))
+    assert "data/model.env" not in fingerprints["fingerprints"]
+
+
+def test_s5_overlay_refuses_reparse_source_and_target(tmp_path, monkeypatch):
+    candidate = tmp_path / "candidate"
+    tree = tmp_path / "tree"
+    (candidate / "app").mkdir(parents=True)
+    (tree / "app").mkdir(parents=True)
+    (candidate / "app" / "safe.py").write_text("SAFE = 1\n", encoding="utf-8")
+    (candidate / "app" / "linked.py").write_text("SECRET = 'never-copy'\n", encoding="utf-8")
+    (tree / "app" / "safe.py").write_text("SAFE = 0\n", encoding="utf-8")
+    (tree / "app" / "target-link.py").write_text("TARGET = 0\n", encoding="utf-8")
+    entries = [
+        {"code": "M", "path": "app/safe.py"},
+        {"code": "M", "path": "app/linked.py"},
+        {"code": "M", "path": "app/target-link.py"},
+    ]
+    monkeypatch.setattr(mrr, "_status_entries", lambda _root: entries)
+    real_policy = mrr._path_has_reparse_component
+
+    def simulated_reparse(root, relative):
+        rel = Path(relative).as_posix()
+        if (Path(root) == candidate and rel == "app/linked.py") or (
+            Path(root) == tree and rel == "app/target-link.py"
+        ):
+            return True
+        return real_policy(root, relative)
+
+    monkeypatch.setattr(mrr, "_path_has_reparse_component", simulated_reparse)
+    overlay = mrr._overlay_candidate_dirty(candidate, tree)
+    actions = {item["path"]: item["action"] for item in overlay}
+    assert actions["app/safe.py"] == "copied"
+    assert actions["app/linked.py"] == "excluded_unsafe_link"
+    assert actions["app/target-link.py"] == "excluded_unsafe_link"
+    assert not (tree / "app" / "linked.py").exists()
+    assert (tree / "app" / "target-link.py").read_text(encoding="utf-8") == "TARGET = 0\n"
+
+
+def test_s5_auth_storage_state_and_plain_rename_never_enter_backup(tmp_path):
+    repo, base, deployed = _seed_repo(tmp_path)
+    assert mrr._is_secret_path("data/cnnc_auth_storage_state.json")
+    assert mrr._is_secret_path("data/Model.Env.BAK")
+    assert mrr._is_secret_path("data/storageState.json")
+    # Rename an existing tracked credential-bearing file to an innocuous path.
+    # It remains sensitive by orig_path and by its blob hash from HEAD.
+    plain = repo / "docs" / "renamed_plain.json"
+    plain.parent.mkdir(parents=True, exist_ok=True)
+    _git(repo, "mv", "-f", "data/model.env", "docs/renamed_plain.json")
+    backup, _result = _create_backup(tmp_path, repo, base, deployed)
+    markers = (b"super-secret-model-key",)
+    for path in backup.rglob("*"):
+        if path.is_file():
+            payload = path.read_bytes()
+            for marker in markers:
+                assert marker not in payload, path
+    assert not (backup / "modified-working-files" / "docs" / "renamed_plain.json").exists()
+    assert not (backup / "config" / "docs" / "renamed_plain.json").exists()
+
+
+def test_s5_staged_new_safe_file_is_backed_up_and_in_diff(tmp_path):
+    repo, base, deployed = _seed_repo(tmp_path)
+    staged = repo / "app" / "staged_feature.py"
+    staged.write_text("STAGED_SAFE_MARKER = 1\n", encoding="utf-8")
+    _git(repo, "add", "app/staged_feature.py")
+    backup, _result = _create_backup(tmp_path, repo, base, deployed)
+    copied = backup / "modified-working-files" / "app" / "staged_feature.py"
+    assert copied.is_file()
+    assert "STAGED_SAFE_MARKER = 1" in copied.read_text(encoding="utf-8")
+    assert b"STAGED_SAFE_MARKER = 1" in (backup / "git-diff.patch").read_bytes()
+    manifest = json.loads((backup / "RELEASE_MANIFEST.json").read_text(encoding="utf-8"))
+    record = manifest["git"]["modified_tracked"]["app/staged_feature.py"]
+    assert record["backed_up"] is True
+
+
+def test_s5_safe_name_file_copying_sensitive_bytes_is_fingerprint_only_in_backup(tmp_path):
+    repo, base, deployed = _seed_repo(tmp_path)
+    copied = repo / "app" / "service.py"
+    copied.write_bytes((repo / "data" / "model.env").read_bytes())
+    assert b"super-secret-model-key" in copied.read_bytes()
+    backup, _result = _create_backup(tmp_path, repo, base, deployed)
+    for path in backup.rglob("*"):
+        if path.is_file():
+            assert b"super-secret-model-key" not in path.read_bytes(), path
+    assert not (backup / "modified-working-files" / "app" / "service.py").exists()
+
+
+def test_s5_committed_rename_from_sensitive_name_is_excluded_from_rehearsal_archives(tmp_path):
+    repo, old, candidate = _seed_rehearsal_repo(tmp_path)
+    marker = "CNNC_TEST_ONLY_COMMITTED_RENAME_SECRET_3"
+    _git(repo, "checkout", old)
+    (repo / "data").mkdir(exist_ok=True)
+    (repo / "data" / "auth_state.json").write_text(f'{{"token":"{marker}"}}\n', encoding="utf-8")
+    _git(repo, "add", "-f", "data/auth_state.json")
+    _git(repo, "commit", "-m", "old tree with a tracked credential-like file")
+    old_with_secret = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    _git(repo, "cherry-pick", candidate)
+    copied_plain = repo / "app" / "services" / "copied_state.json"
+    copied_plain.write_text((repo / "data" / "auth_state.json").read_text(encoding="utf-8"), encoding="utf-8")
+    _git(repo, "add", "app/services/copied_state.json")
+    _git(repo, "commit", "-m", "copy the credential-like content under a plain name")
+    _git(repo, "mv", "data/auth_state.json", "app/services/renamed_state.json")
+    _git(repo, "commit", "-m", "hide the credential-like file behind a plain name")
+    renamed_candidate = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    db = _seed_rehearsal_db(tmp_path)
+    report = _run_rehearsal(
+        tmp_path,
+        repo,
+        old_with_secret,
+        renamed_candidate,
+        db,
+        work_dir=tmp_path / "rehearsal-renamed-secret",
+    )
+    assert report["ok"] is True, report["failures"]
+    assert report["candidate"]["sensitive_rename_exclusions"] == [
+        "app/services/copied_state.json", "app/services/renamed_state.json"
+    ]
+    _assert_no_secret_anywhere(Path(report["work_dir"]), (marker,))
+    assert not (Path(report["work_dir"]) / "candidate-tree" / "app" / "services" / "renamed_state.json").exists()
+    assert not (Path(report["work_dir"]) / "candidate-tree" / "app" / "services" / "copied_state.json").exists()
+
+
+def test_s5_gitignored_sensitive_source_cannot_bypass_as_copy_in_rehearsal(tmp_path):
+    repo, old, candidate = _seed_rehearsal_repo(tmp_path)
+    marker = "CNNC_TEST_ONLY_IGNORED_SOURCE_SECRET_4"
+    (repo / ".gitignore").write_text("data/\n", encoding="utf-8")
+    (repo / "data").mkdir(exist_ok=True)
+    ignored_source = repo / "data" / "model.env"
+    ignored_source.write_text(f"API_KEY={marker}\n", encoding="utf-8")
+    committed_copy = repo / "app" / "services" / "committed_ignored_copy.txt"
+    committed_copy.write_bytes(ignored_source.read_bytes())
+    _git(repo, "add", ".gitignore", "app/services/committed_ignored_copy.txt")
+    _git(repo, "commit", "-m", "commit a benign-named copy of an ignored credential-like source")
+    candidate = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    # The sensitive source is gitignored and therefore absent from status.
+    assert all(entry["path"] != "data/model.env" for entry in mrr._status_entries(repo))
+    untracked_copy = repo / "app" / "services" / "untracked_ignored_copy.txt"
+    untracked_copy.write_bytes(ignored_source.read_bytes())
+    db = _seed_rehearsal_db(tmp_path)
+    report = _run_rehearsal(
+        tmp_path,
+        repo,
+        old,
+        candidate,
+        db,
+        work_dir=tmp_path / "rehearsal-ignored-source",
+        allow_dirty_candidate=True,
+    )
+    assert report["ok"] is True, report["failures"]
+    _assert_no_secret_anywhere(Path(report["work_dir"]), (marker,))
+    tree = Path(report["work_dir"]) / "candidate-tree"
+    assert not (tree / "app" / "services" / "committed_ignored_copy.txt").exists()
+    assert not (tree / "app" / "services" / "untracked_ignored_copy.txt").exists()
+    assert "app/services/committed_ignored_copy.txt" in report["candidate"]["archive_excluded_sensitive"]
+    overlay = {item["path"]: item for item in report["candidate"]["overlay"]}
+    assert overlay["app/services/untracked_ignored_copy.txt"]["action"] == "excluded_sensitive"
+    assert "app/services/untracked_ignored_copy.txt" in report["candidate"]["sensitive_copy_exclusions"]
+
+
+def test_s1_db_validation_failure_after_reset_skips_task_restart(seeded, monkeypatch):
+    repo, backup = seeded["repo"], seeded["backup"]
+    guard = repo / "scripts" / "dashboard_service_guard.py"
+    guard.parent.mkdir(parents=True, exist_ok=True)
+    guard.write_text("# reviewed test guard; never executed\n", encoding="utf-8")
+    rows = _dashboard_restart_rows(repo)
+    restarted: list[str] = []
+    monkeypatch.setattr(
+        mrr,
+        "_restart_task_and_probe",
+        lambda *args, **kwargs: restarted.append(str(args[0])) or {"restarted": True},
+    )
+    real_fingerprint = mrr._sqlite_family_snapshot
+    reset_done = {"value": False}
+    real_git = mrr._git
+
+    def marking_git(repo_path, *args, **kwargs):
+        result = real_git(repo_path, *args, **kwargs)
+        if args[:1] == ("reset",):
+            reset_done["value"] = True
+        return result
+
+    def failing_post_fingerprint(path):
+        if reset_done["value"]:
+            return {"ok": False, "error": "simulated_unreadable_after_reset", "files": {}}
+        return real_fingerprint(path)
+
+    monkeypatch.setattr(mrr, "_git", marking_git)
+    monkeypatch.setattr(mrr, "_sqlite_family_snapshot", failing_post_fingerprint)
+    record = mrr.execute_rollback(
+        backup_dir=backup,
+        prod_root=repo,
+        task_collector=lambda: rows,
+        process_collector=lambda: [],
+        restart_dashboard_task="CNNC-Dashboard-ReadOnly",
+    )
+    assert reset_done["value"] is True
+    assert record["database_untouched"] is False
+    assert record["ok"] is False and record["verdict"] == "ROLLBACK_INCOMPLETE"
+    assert restarted == []
+    assert record["task_stop_count"] == record["task_start_count"] == 0
+    assert record["dashboard_restart"]["skipped"] is True
+
+
+def test_s1_local_file_preservation_failure_after_reset_skips_task_restart(tmp_path, monkeypatch):
+    repo, base, deployed = _seed_repo(tmp_path)
+    local = repo / "tests" / "test_smoke.py"
+    local.write_text("def test_smoke():\n    assert True\n\n# local preserved change\n", encoding="utf-8")
+    backup, _result = _create_backup(tmp_path, repo, base, deployed)
+    guard = repo / "scripts" / "dashboard_service_guard.py"
+    guard.parent.mkdir(parents=True, exist_ok=True)
+    guard.write_text("# reviewed test guard; never executed\n", encoding="utf-8")
+    rows = _dashboard_restart_rows(repo)
+    restarted: list[str] = []
+    monkeypatch.setattr(
+        mrr,
+        "_restart_task_and_probe",
+        lambda *args, **kwargs: restarted.append(str(args[0])) or {"restarted": True},
+    )
+    real_git = mrr._git
+
+    def corrupt_local_after_reset(repo_path, *args, **kwargs):
+        result = real_git(repo_path, *args, **kwargs)
+        if args[:1] == ("reset",):
+            local.write_text(local.read_text(encoding="utf-8") + "# unexpectedly lost\n", encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(mrr, "_git", corrupt_local_after_reset)
+    record = mrr.execute_rollback(
+        backup_dir=backup,
+        prod_root=repo,
+        task_collector=lambda: rows,
+        process_collector=lambda: [],
+        restart_dashboard_task="CNNC-Dashboard-ReadOnly",
+    )
+    assert record["head_after"] == base
+    assert record["local_modifications_preserved"] is False
+    assert record["ok"] is False and record["verdict"] == "ROLLBACK_INCOMPLETE"
+    assert restarted == []
+    assert record["task_stop_count"] == record["task_start_count"] == 0
+    assert record["dashboard_restart"]["skipped"] is True
+
+
+# ---------------------------------------------------------------------------
+# R4 2026-12-22: F2 history-sensitive outputs, F3 logical default binding,
+# F4 per-invocation writer ownership
+# ---------------------------------------------------------------------------
+
+_R4_F4_A = "python scripts/approve_saas_audit_excel.py --execute --file x.xlsx"
+_R4_F4_B = 'python "E:/other/scripts/incremental_price_audit.py" status'
+
+
+def _r4_writer_rows(command: str, pid: int = 801) -> list[dict]:
+    return [{
+        "pid": pid,
+        "ppid": 1,
+        "name": "powershell.exe" if any(sep in command for sep in (";", "&&", "||", "\n")) else "python.exe",
+        "command_line": command,
+    }]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        _R4_F4_A,
+        f"{_R4_F4_A} ; {_R4_F4_B}",
+        f"{_R4_F4_B} ; {_R4_F4_A}",
+        f"{_R4_F4_A} && {_R4_F4_B}",
+        f"{_R4_F4_B} && {_R4_F4_A}",
+        f"{_R4_F4_A} || {_R4_F4_B}",
+        f"{_R4_F4_B} || {_R4_F4_A}",
+        f"{_R4_F4_A} | {_R4_F4_B}",
+        f"{_R4_F4_B} | {_R4_F4_A}",
+        f"{_R4_F4_A}\n{_R4_F4_B}",
+        f"{_R4_F4_B}\n{_R4_F4_A}",
+        f'python "scripts/with space/approve_saas_audit_excel.py" --execute --file "x y.xlsx"; {_R4_F4_B}',
+        f"{_R4_F4_A}; python \"E:/other/scripts/approve_saas_audit_excel.py\" --help",
+        f"python \"E:/other/scripts/approve_saas_audit_excel.py\" --preview --file p.xlsx; {_R4_F4_A}",
+        f"python -m scripts.approve_saas_audit_excel --execute --file x.xlsx; {_R4_F4_B}",
+        f"{_R4_F4_B}; python -m scripts.reject_saas_audit_excel --exec --file y.xlsx",
+        f"python scripts/reject_saas_audit_excel.py --exe --file x.xlsx; {_R4_F4_B}",
+        "python scripts/approve_saas_audit_excel.py --execute --file E:/other/scripts/incremental_price_audit.py",
+        'python scripts/approve_saas_audit_excel.py --execute --file "E:/other/scripts/approve_saas_audit_excel.py"',
+        f'powershell -NoProfile -Command \'{_R4_F4_A}; {_R4_F4_B}\'',
+        f'powershell -NoProfile -Command \'{_R4_F4_B}; {_R4_F4_A}\'',
+        'cmd.exe /c "python scripts\\approve_saas_audit_excel.py --execute --file x.xlsx && python E:\\other\\scripts\\incremental_price_audit.py status"',
+        'cmd.exe /c "python E:\\other\\scripts\\incremental_price_audit.py status & python scripts\\approve_saas_audit_excel.py --execute --file x.xlsx"',
+        'python "E:/other/scripts/approve_saas_audit_excel.py" --execute --file x.xlsx; python scripts/approve_saas_audit_excel.py --execute --file y.xlsx',
+    ],
+)
+def test_r4_f4_each_invocation_binds_its_own_entry_and_ownership(command):
+    prod = Path(r"E:\fixture\cnnc-prod")
+    runtime = prod / "runtime" / "incremental_price_audit"
+    writers = mrr.writer_process_candidates(
+        _r4_writer_rows(command), prod_root=prod, runtime_root=runtime
+    )
+    assert {item["pid"] for item in writers} == {801}, command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        _R4_F4_B,
+        'python "E:/other/scripts/approve_saas_audit_excel.py" --execute --file x.xlsx',
+        f'python "E:/other/scripts/approve_saas_audit_excel.py" --execute --file x.xlsx; {_R4_F4_B}',
+        'python "E:/other/scripts/approve_saas_audit_excel.py" --preview --file p.xlsx; python "E:/other/scripts/incremental_price_audit.py" status',
+        f'python "E:/other/scripts/approve_saas_audit_excel.py" --execute --file "E:/other/scripts/incremental_price_audit.py"',
+        'python "E:/other/scripts/approve_saas_audit_excel.py" --execute --file "x; y.xlsx"',
+        f'{_R4_F4_B} --note "x; python scripts/approve_saas_audit_excel.py --execute --file y.xlsx"',
+        'python "E:/other/scripts/incremental_price_audit.py" status --note "x && python scripts/reject_saas_audit_excel.py --execute --file y.xlsx"',
+        f'powershell -NoProfile -Command \'{_R4_F4_B}\'',
+        'cmd.exe /c "python E:\\other\\scripts\\incremental_price_audit.py status"',
+        'python "E:/other/scripts/approve_saas_audit_excel.py" --help',
+        'python "E:/other/scripts/incremental_price_audit.py" lock-status --help',
+    ],
+)
+def test_r4_f4_readonly_and_proven_external_writes_remain_allowed(command):
+    prod = Path(r"E:\fixture\cnnc-prod")
+    runtime = prod / "runtime" / "incremental_price_audit"
+    writers = mrr.writer_process_candidates(
+        _r4_writer_rows(command), prod_root=prod, runtime_root=runtime
+    )
+    assert writers == [], command
+
+
+def test_r4_f4_mixed_wrapper_marks_descendant_after_child_appears():
+    prod = Path(r"E:\fixture\cnnc-prod")
+    runtime = prod / "runtime" / "incremental_price_audit"
+    wrapper = {
+        "pid": 811,
+        "ppid": 1,
+        "name": "powershell.exe",
+        "command_line": f"powershell -NoProfile -Command '{_R4_F4_A}; {_R4_F4_B}'",
+    }
+    child = {"pid": 812, "ppid": 811, "name": "node.exe", "command_line": "node helper.js"}
+    before = mrr.writer_process_candidates([wrapper], prod_root=prod, runtime_root=runtime)
+    assert [item["pid"] for item in before] == [811]
+    after = mrr.writer_process_candidates([wrapper, child], prod_root=prod, runtime_root=runtime)
+    assert {item["pid"] for item in after} == {811, 812}
+    child_record = next(item for item in after if item["pid"] == 812)
+    assert child_record["matched_by"] == "descendant_of:811"
+
+
+def test_r4_f4_mixed_relative_writer_blocks_precheck_and_execute_without_side_effects(
+    seeded, monkeypatch
+):
+    repo, backup, deployed = seeded["repo"], seeded["backup"], seeded["deployed"]
+    blocked_rows = _r4_writer_rows(f"{_R4_F4_B} ; {_R4_F4_A}", pid=10430)
+    report = _precheck(backup, repo, process_collector=lambda: blocked_rows)
+    assert report["ok"] is False
+    assert "no_writer_process" in _failed_names(report)
+    for allowed in (
+        _R4_F4_B,
+        'python "E:/other/scripts/approve_saas_audit_excel.py" --execute --file x.xlsx',
+        'python "E:/other/scripts/approve_saas_audit_excel.py" --help',
+    ):
+        allowed_report = _precheck(
+            backup,
+            repo,
+            process_collector=lambda allowed=allowed: _r4_writer_rows(allowed, pid=10431),
+        )
+        assert allowed_report["ok"] is True, (allowed, allowed_report["failures"])
+    resets = _count_reset_calls(monkeypatch)
+    restarted: list[tuple] = []
+    monkeypatch.setattr(
+        mrr,
+        "_restart_task_and_probe",
+        lambda *args, **kwargs: restarted.append(args) or {"restarted": True},
+    )
+    live = repo / "runtime" / "incremental_price_audit" / BUSINESS_DATE / "state.sqlite3"
+    before = _sha(live)
+    record = mrr.execute_rollback(
+        backup_dir=backup,
+        prod_root=repo,
+        task_collector=_fake_states,
+        process_collector=lambda: blocked_rows,
+    )
+    assert record["ok"] is False and record["executed"] is False
+    assert resets == [] and restarted == []
+    assert record["task_stop_count"] == record["task_start_count"] == 0
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == deployed
+    assert _sha(live) == before
+    assert not (backup / "ROLLBACK_EXECUTED.json").exists()
+
+
+def test_r4_f4_mixed_writer_appearing_at_final_recheck_refuses_before_reset(
+    seeded, monkeypatch
+):
+    repo, backup, deployed = seeded["repo"], seeded["backup"], seeded["deployed"]
+    blocked_rows = _r4_writer_rows(f"{_R4_F4_A}; {_R4_F4_B}", pid=10432)
+    calls = {"n": 0}
+
+    def collector():
+        calls["n"] += 1
+        return [] if calls["n"] == 1 else blocked_rows
+
+    resets = _count_reset_calls(monkeypatch)
+    restarted: list[tuple] = []
+    monkeypatch.setattr(
+        mrr,
+        "_restart_task_and_probe",
+        lambda *args, **kwargs: restarted.append(args) or {"restarted": True},
+    )
+    record = mrr.execute_rollback(
+        backup_dir=backup,
+        prod_root=repo,
+        task_collector=_fake_states,
+        process_collector=collector,
+    )
+    assert calls["n"] >= 2
+    assert record["ok"] is False and record["executed"] is False
+    assert record["task_stop_count"] == record["task_start_count"] == 0
+    assert resets == [] and restarted == []
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == deployed
+
+
+@pytest.mark.parametrize("quotepath", ["true", "false"])
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "rename_unstaged_edit",
+        "rename_staged_then_edit",
+        "multi_rename_then_edit",
+        "copy_keep_source_then_edit",
+        "copy_delete_source_then_edit",
+        "staged_copy_then_edit",
+        "case_variant_rename_then_edit",
+        "rename_into_config_then_edit",
+    ],
+)
+def test_r4_f2_history_and_copy_lineage_excluded_from_all_backup_artifacts(
+    tmp_path, quotepath, variant
+):
+    holder = tmp_path / "holder"
+    holder.mkdir()
+    repo, base, _orig = _seed_repo(holder)
+    _git(repo, "config", "core.quotepath", quotepath)
+    marker = f"HARMLESS_R4_F2_SECRET_{variant.upper()}_91E4"
+    comment = f"HARMLESS_R4_F2_COMMENT_{variant.upper()}_72F0"
+    source_rel = "data/latest_saas.curl"
+    if variant == "case_variant_rename_then_edit":
+        source_rel = "SENSITIVE/R4_Case_Credential_TOKEN.JSON"
+        (repo / "SENSITIVE").mkdir(exist_ok=True)
+    (repo / source_rel).write_text(f"Cookie={marker}\n", encoding="utf-8")
+    _git(repo, "add", "-f", source_rel)
+    _git(repo, "commit", "-m", "R4 harmless unique marker at sensitive path")
+    (repo / "docs").mkdir(exist_ok=True)
+    normal_committed_rel = "docs/普通 中文说明.txt"
+    (repo / normal_committed_rel).write_text(
+        "HARMLESS_R4_ORDINARY_COMMITTED=1\n", encoding="utf-8"
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "R4 ordinary chinese file")
+    sensitive_dest: str | None = None
+    if variant == "rename_unstaged_edit":
+        sensitive_dest = "docs/说明 样本.txt"
+        _git(repo, "mv", source_rel, sensitive_dest)
+        _git(repo, "commit", "-m", "R4 rename to unicode plain")
+        path = repo / sensitive_dest
+        path.write_text(path.read_text(encoding="utf-8") + comment + "\n", encoding="utf-8")
+    elif variant == "rename_staged_then_edit":
+        sensitive_dest = "docs/说明 样本.txt"
+        _git(repo, "mv", source_rel, sensitive_dest)
+        _git(repo, "commit", "-m", "R4 rename to unicode plain")
+        path = repo / sensitive_dest
+        path.write_text(path.read_text(encoding="utf-8") + comment + "-staged\n", encoding="utf-8")
+        _git(repo, "add", sensitive_dest)
+        path.write_text(path.read_text(encoding="utf-8") + comment + "-unstaged\n", encoding="utf-8")
+    elif variant == "multi_rename_then_edit":
+        mid = "docs/说明 中间.txt"
+        _git(repo, "mv", source_rel, mid)
+        _git(repo, "commit", "-m", "R4 first unicode rename")
+        sensitive_dest = "资料/最终 名称.log"
+        (repo / "资料").mkdir(exist_ok=True)
+        _git(repo, "mv", mid, sensitive_dest)
+        _git(repo, "commit", "-m", "R4 second unicode rename")
+        path = repo / sensitive_dest
+        path.write_text(path.read_text(encoding="utf-8") + comment + "\n", encoding="utf-8")
+    elif variant == "copy_keep_source_then_edit":
+        sensitive_dest = "docs/复制 保留源.txt"
+        shutil.copyfile(repo / source_rel, repo / sensitive_dest)
+        _git(repo, "add", sensitive_dest)
+        _git(repo, "commit", "-m", "R4 committed copy keeps source")
+        path = repo / sensitive_dest
+        path.write_text(path.read_text(encoding="utf-8") + comment + "\n", encoding="utf-8")
+    elif variant == "copy_delete_source_then_edit":
+        sensitive_dest = "资料/复制 删除源.log"
+        (repo / "资料").mkdir(exist_ok=True)
+        shutil.copyfile(repo / source_rel, repo / sensitive_dest)
+        _git(repo, "add", sensitive_dest)
+        _git(repo, "commit", "-m", "R4 committed copy before deleting source")
+        _git(repo, "rm", source_rel)
+        _git(repo, "commit", "-m", "R4 delete original sensitive source")
+        path = repo / sensitive_dest
+        path.write_text(path.read_text(encoding="utf-8") + comment + "\n", encoding="utf-8")
+    elif variant == "staged_copy_then_edit":
+        sensitive_dest = "docs/暂存 复制说明.txt"
+        shutil.copyfile(repo / source_rel, repo / sensitive_dest)
+        _git(repo, "add", sensitive_dest)
+        path = repo / sensitive_dest
+        path.write_text(path.read_text(encoding="utf-8") + comment + "-unstaged\n", encoding="utf-8")
+    elif variant == "case_variant_rename_then_edit":
+        sensitive_dest = "docs/大小写 样本.txt"
+        _git(repo, "mv", source_rel, sensitive_dest)
+        _git(repo, "commit", "-m", "R4 rename case-variant sensitive path")
+        path = repo / sensitive_dest
+        path.write_text(path.read_text(encoding="utf-8") + comment + "\n", encoding="utf-8")
+    elif variant == "rename_into_config_then_edit":
+        sensitive_dest = "config/r4-renamed-config.json"
+        _git(repo, "mv", source_rel, sensitive_dest)
+        _git(repo, "commit", "-m", "R4 rename into config copy policy")
+        path = repo / sensitive_dest
+        path.write_text(path.read_text(encoding="utf-8") + comment + "\n", encoding="utf-8")
+    else:  # pragma: no cover - parameter guard
+        raise AssertionError(variant)
+    deployed = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    ordinary_added_rel = "docs/普通 追加 中文说明.txt"
+    (repo / ordinary_added_rel).write_text(
+        "HARMLESS_R4_ORDINARY_STAGED=2\n", encoding="utf-8"
+    )
+    _git(repo, "add", ordinary_added_rel)
+    (repo / "app" / "service.py").write_text(
+        (repo / "app" / "service.py").read_text(encoding="utf-8") + "# harmless ordinary edit R4\n",
+        encoding="utf-8",
+    )
+    (repo / normal_committed_rel).write_text(
+        (repo / normal_committed_rel).read_text(encoding="utf-8")
+        + "# harmless ordinary unicode edit R4\n",
+        encoding="utf-8",
+    )
+    backup, result = _create_backup(tmp_path, repo, base, deployed)
+    assert result["verification"]["ok"] is True
+    _assert_no_secret_anywhere(backup, (marker, comment))
+    patch_bytes = (backup / "git-diff.patch").read_bytes()
+    assert marker.encode("utf-8") not in patch_bytes
+    assert comment.encode("utf-8") not in patch_bytes
+    assert not (backup / "modified-working-files" / sensitive_dest).exists()
+    assert not (backup / "config" / sensitive_dest).exists()
+    manifest = json.loads((backup / mrr.MANIFEST_NAME).read_text(encoding="utf-8"))
+    record = manifest["git"]["modified_tracked"].get(sensitive_dest)
+    assert record is not None, sensitive_dest
+    assert record["backed_up"] is False
+    assert record.get("excluded_sensitive") or record.get("excluded_sensitive_copy")
+    assert sensitive_dest in manifest["git"]["diff_excluded_sensitive"]
+    assert (backup / "modified-working-files" / ordinary_added_rel).read_text(
+        encoding="utf-8"
+    ) == "HARMLESS_R4_ORDINARY_STAGED=2\n"
+    assert "harmless ordinary edit R4" in (
+        backup / "modified-working-files" / "app" / "service.py"
+    ).read_text(encoding="utf-8")
+    assert "harmless ordinary unicode edit R4" in (
+        backup / "modified-working-files" / normal_committed_rel
+    ).read_text(encoding="utf-8")
+    assert b"HARMLESS_R4_ORDINARY_STAGED=2" in patch_bytes
+    normal_config_rel = manifest["config"]["fingerprints"]["config/same_product_match.json"]["copy_rel"]
+    assert (backup / normal_config_rel).read_text(encoding="utf-8") == json.dumps(
+        {"schema_version": 1}
+    ) + "\n"
+    if variant in {"rename_unstaged_edit", "staged_copy_then_edit"}:
+        clone = tmp_path / "patch-checkout"
+        cloned = subprocess.run(
+            ["git", "clone", "--quiet", "--no-hardlinks", str(repo), str(clone)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=_git_env(),
+        )
+        assert cloned.returncode == 0, cloned.stderr
+        _git(clone, "apply", "--binary", str(backup / "git-diff.patch"))
+        assert (clone / ordinary_added_rel).read_text(
+            encoding="utf-8"
+        ) == "HARMLESS_R4_ORDINARY_STAGED=2\n"
+        assert "harmless ordinary edit R4" in (clone / "app" / "service.py").read_text(
+            encoding="utf-8"
+        )
+        assert "harmless ordinary unicode edit R4" in (
+            clone / normal_committed_rel
+        ).read_text(encoding="utf-8")
+        if variant == "staged_copy_then_edit":
+            assert not (clone / sensitive_dest).exists()
+
+
+@pytest.mark.parametrize("target", ["backup", "rehearsal"])
+def test_r4_f2_unparseable_history_refuses_before_creating_affected_output(
+    tmp_path, monkeypatch, target
+):
+    real_git = mrr._git
+
+    def broken_history(repo_arg, *args, **kwargs):
+        if args[:1] == ("log",) and "--name-status" in args and "-z" in args:
+            return subprocess.CompletedProcess(
+                args, 0, b"R100\x00truncated-only-one\x00", b""
+            )
+        return real_git(repo_arg, *args, **kwargs)
+
+    monkeypatch.setattr(mrr, "_git", broken_history)
+    if target == "backup":
+        repo, base, deployed = _seed_repo(tmp_path)
+        with pytest.raises(mrr.RollbackError):
+            _create_backup(tmp_path, repo, base, deployed)
+        assert not (tmp_path / "backup").exists()
+    else:
+        repo, old, candidate = _seed_rehearsal_repo(tmp_path)
+        db = _seed_rehearsal_db(tmp_path)
+        work = tmp_path / "rehearsal-bad-history"
+        with pytest.raises(mrr.RollbackError):
+            _run_rehearsal(tmp_path, repo, old, candidate, db, work_dir=work)
+        assert not work.exists()
+
+
+def test_r4_f2_diff_generation_failure_refuses_before_backup(tmp_path, monkeypatch):
+    repo, base, deployed = _seed_repo(tmp_path)
+    real_git = mrr._git
+
+    def broken_diff(repo_arg, *args, **kwargs):
+        if args[:1] == ("diff",):
+            return subprocess.CompletedProcess(args, 128, b"", b"simulated diff failure")
+        return real_git(repo_arg, *args, **kwargs)
+
+    monkeypatch.setattr(mrr, "_git", broken_diff)
+    (repo / "app" / "service.py").write_text("VALUE = 99\n", encoding="utf-8")
+    with pytest.raises(mrr.RollbackError):
+        _create_backup(tmp_path, repo, base, deployed)
+    assert not (tmp_path / "backup").exists()
+
+
+def test_r4_f2_history_rename_modified_does_not_reenter_rehearsal_overlay(tmp_path):
+    repo, old, original_candidate = _seed_rehearsal_repo(tmp_path)
+    _git(repo, "config", "core.quotepath", "true")
+    _git(repo, "checkout", old)
+    marker = "HARMLESS_R4_F2_HISTORY_EDIT_SECRET_7B2D"
+    overlay_marker = "HARMLESS_R4_F2_OVERLAY_SECRET_5E18"
+    comment = "HARMLESS_R4_F2_HISTORY_EDIT_COMMENT_3C4A"
+    (repo / "data").mkdir(exist_ok=True)
+    (repo / "data" / "latest_saas.curl").write_text(f"Cookie={marker}\n", encoding="utf-8")
+    (repo / "data" / "second.curl").write_text(
+        f"Cookie={overlay_marker}\n", encoding="utf-8"
+    )
+    _git(repo, "add", "-f", "data/latest_saas.curl", "data/second.curl")
+    _git(repo, "commit", "-m", "old fixture with harmless marker files")
+    (repo / "docs").mkdir(exist_ok=True)
+    _git(repo, "mv", "data/latest_saas.curl", "docs/说明 样本.txt")
+    _git(repo, "commit", "-m", "rename to unicode plain intermediary")
+    (repo / "资料").mkdir(exist_ok=True)
+    final_rel = "资料/最终 名称.log"
+    _git(repo, "mv", "docs/说明 样本.txt", final_rel)
+    _git(repo, "commit", "-m", "rename to final unicode plain path")
+    rollback_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    _git(repo, "cherry-pick", original_candidate)
+    candidate = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    dirty_rel = "未暂存/改名 说明.txt"
+    (repo / "未暂存").mkdir(exist_ok=True)
+    os.replace(repo / "data" / "second.curl", repo / dirty_rel)
+    # The R4 minimal repro: only append a harmless comment after the rename
+    # history has been committed; the historical path must stay excluded.
+    with (repo / final_rel).open("a", encoding="utf-8") as stream:
+        stream.write(comment + "\n")
+    db = _seed_rehearsal_db(tmp_path)
+    report = _run_rehearsal(
+        tmp_path,
+        repo,
+        rollback_sha,
+        candidate,
+        db,
+        work_dir=tmp_path / "rehearsal-unicode-edit",
+        allow_dirty_candidate=True,
+    )
+    assert report["ok"] is True, report["failures"]
+    _assert_no_secret_anywhere(
+        Path(report["work_dir"]), (marker, overlay_marker, comment)
+    )
+    assert final_rel in report["candidate"]["sensitive_rename_exclusions"]
+    assert final_rel in report["rollback"]["sensitive_rename_exclusions"]
+    tree = Path(report["work_dir"])
+    for name in ("candidate-tree", "rollback-tree"):
+        assert not (tree / name / final_rel).exists()
+        assert not (tree / name / dirty_rel).exists()
+        assert not (tree / name / "data" / "second.curl").exists()
+    overlay = {item["path"]: item for item in report["candidate"]["overlay"]}
+    assert overlay[final_rel]["action"] == "excluded_sensitive"
+    assert report["rollback"]["archive_excluded_sensitive"]
+
+
+def test_r4_f2_staged_copy_then_edited_is_excluded_from_rehearsal_overlay(tmp_path):
+    repo, old, candidate = _seed_rehearsal_repo(tmp_path)
+    marker = "HARMLESS_R4_F2_STAGED_COPY_SECRET_4D61"
+    comment = "HARMLESS_R4_F2_STAGED_COPY_COMMENT_2A75"
+    source_rel = "data/latest_saas.curl"
+    dest_rel = "docs/暂存 复制 说明.txt"
+    (repo / "data").mkdir(exist_ok=True)
+    (repo / "docs").mkdir(exist_ok=True)
+    source = repo / source_rel
+    source.write_text(f"Cookie={marker}\n", encoding="utf-8")
+    dest = repo / dest_rel
+    shutil.copyfile(source, dest)
+    _git(repo, "add", dest_rel)
+    with dest.open("a", encoding="utf-8") as stream:
+        stream.write(comment + "\n")
+    db = _seed_rehearsal_db(tmp_path)
+    report = _run_rehearsal(
+        tmp_path,
+        repo,
+        old,
+        candidate,
+        db,
+        work_dir=tmp_path / "rehearsal-staged-copy-edit",
+        allow_dirty_candidate=True,
+    )
+    assert report["ok"] is True, report["failures"]
+    _assert_no_secret_anywhere(Path(report["work_dir"]), (marker, comment))
+    tree = Path(report["work_dir"]) / "candidate-tree"
+    assert not (tree / dest_rel).exists()
+    assert not (tree / source_rel).exists()
+    overlay = {item["path"]: item for item in report["candidate"]["overlay"]}
+    assert overlay[dest_rel]["action"] == "excluded_sensitive"
+    assert dest_rel in report["candidate"]["sensitive_copy_exclusions"]
+
+
+def _r4_make_alias_backup(
+    tmp_path: Path,
+    links: list[Path],
+    *,
+    ancestor: bool = False,
+    alias_name: str = "prod-alias",
+):
+    holder = tmp_path / "container-a"
+    holder.mkdir()
+    repo_a, base, deployed = _seed_repo(holder)
+    alias = tmp_path / alias_name
+    _r3_make_junction(alias, holder if ancestor else repo_a, links)
+    logical_prod = alias / "prod" if ancestor else alias
+    backup, result = _create_backup(tmp_path, logical_prod, base, deployed)
+    return {
+        "repo_a": repo_a,
+        "holder": holder,
+        "alias": alias,
+        "ancestor": ancestor,
+        "logical_prod": logical_prod,
+        "backup": backup,
+        "result": result,
+        "base": base,
+        "deployed": deployed,
+    }
+
+
+def _r4_copy_alias_target_and_retarget(info: dict, tmp_path: Path, links: list[Path]) -> None:
+    alias = info["alias"]
+    if info["ancestor"]:
+        holder_b = tmp_path / "container-b"
+        shutil.copytree(info["holder"], holder_b)
+        os.rmdir(alias)
+        _r3_make_junction(alias, holder_b, links)
+        info["target_b"] = holder_b / "prod"
+        info["live_b"] = holder_b / "prod" / "runtime" / "incremental_price_audit" / BUSINESS_DATE / "state.sqlite3"
+    else:
+        repo_b = tmp_path / "repo-b"
+        shutil.copytree(info["repo_a"], repo_b)
+        os.rmdir(alias)
+        _r3_make_junction(alias, repo_b, links)
+        info["target_b"] = repo_b
+        info["live_b"] = repo_b / "runtime" / "incremental_price_audit" / BUSINESS_DATE / "state.sqlite3"
+    info["retargeted"] = True
+
+
+def _r4_live_a(info: dict) -> Path:
+    return info["repo_a"] / "runtime" / "incremental_price_audit" / BUSINESS_DATE / "state.sqlite3"
+
+
+def test_r4_f3_stable_prod_alias_default_precheck_and_execute_survive_growth(
+    tmp_path, junction_links, monkeypatch
+):
+    info = _r4_make_alias_backup(tmp_path, junction_links)
+    binding = info["result"]["manifest"]["runtime_binding"]
+    assert os.path.normcase(binding["logical_prod_root"]) == os.path.normcase(
+        str(info["logical_prod"])
+    )
+    assert os.path.normcase(binding["logical_runtime_root"]) == os.path.normcase(
+        str(info["logical_prod"] / "runtime" / "incremental_price_audit")
+    )
+    baseline = mrr.run_precheck(
+        backup_dir=info["backup"],
+        task_collector=_fake_states,
+        process_collector=lambda: [],
+    )
+    assert baseline["ok"] is True, baseline["failures"]
+    explicit = mrr.run_precheck(
+        backup_dir=info["backup"],
+        prod_root=info["logical_prod"],
+        runtime_root=binding["logical_runtime_root"],
+        task_collector=_fake_states,
+        process_collector=lambda: [],
+    )
+    assert explicit["ok"] is True, explicit["failures"]
+    live = _r4_live_a(info)
+    before_growth = _sha(live)
+    connection = sqlite3.connect(str(live))
+    try:
+        connection.execute(
+            "INSERT INTO daily_runs (business_date, state, frozen_snapshot_id) VALUES (?, ?, ?)",
+            (BUSINESS_DATE, "R4_NORMAL_GROWTH", 91),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    assert _sha(live) != before_growth
+    grown = mrr.run_precheck(
+        backup_dir=info["backup"],
+        task_collector=_fake_states,
+        process_collector=lambda: [],
+    )
+    assert grown["ok"] is True, grown["failures"]
+    grown_sha = _sha(live)
+    resets = _count_reset_calls(monkeypatch)
+    restarted: list[tuple] = []
+    monkeypatch.setattr(
+        mrr,
+        "_restart_task_and_probe",
+        lambda *args, **kwargs: restarted.append(args) or {"restarted": True},
+    )
+    record = mrr.execute_rollback(
+        backup_dir=info["backup"],
+        task_collector=_fake_states,
+        process_collector=lambda: [],
+    )
+    assert record["ok"] is True and record["verdict"] == "ROLLED_BACK", record.get("error_code")
+    assert record["head_after"] == info["base"] and len(resets) == 1
+    assert record["database_untouched"] is True and _sha(live) == grown_sha
+    assert record["task_stop_count"] == record["task_start_count"] == 0
+    assert restarted == []
+
+
+@pytest.mark.parametrize("ancestor", [False, True])
+def test_r4_f3_alias_retarget_refused_from_default_and_explicit_old_physical_entry(
+    tmp_path, junction_links, monkeypatch, ancestor
+):
+    info = _r4_make_alias_backup(tmp_path, junction_links, ancestor=ancestor)
+    binding = info["result"]["manifest"]["runtime_binding"]
+    baseline = mrr.run_precheck(
+        backup_dir=info["backup"],
+        task_collector=_fake_states,
+        process_collector=lambda: [],
+    )
+    assert baseline["ok"] is True, baseline["failures"]
+    _r4_copy_alias_target_and_retarget(info, tmp_path, junction_links)
+    live_a, live_b = _r4_live_a(info), info["live_b"]
+    before_a, before_b = _sha(live_a), _sha(live_b)
+    default_report = mrr.run_precheck(
+        backup_dir=info["backup"],
+        task_collector=_fake_states,
+        process_collector=lambda: [],
+    )
+    assert default_report["ok"] is False
+    assert _failed_names(default_report) & {
+        "prod_root_matches_manifest", "runtime_root_matches_manifest",
+        "state_db_path_matches_manifest_source", "state_db_identity_matches_backup",
+        "date_dir_identity_matches_backup",
+    }
+    for kwargs in (
+        {"prod_root": info["logical_prod"]},
+        {"prod_root": info["repo_a"]},
+        {
+            "prod_root": info["logical_prod"],
+            "runtime_root": binding["logical_runtime_root"],
+        },
+        {
+            "prod_root": info["repo_a"],
+            "runtime_root": binding["resolved_runtime_root"],
+        },
+    ):
+        report = mrr.run_precheck(
+            backup_dir=info["backup"],
+            task_collector=_fake_states,
+            process_collector=lambda: [],
+            **kwargs,
+        )
+        assert report["ok"] is False, kwargs
+    resets = _count_reset_calls(monkeypatch)
+    restarted: list[tuple] = []
+    monkeypatch.setattr(
+        mrr,
+        "_restart_task_and_probe",
+        lambda *args, **kwargs: restarted.append(args) or {"restarted": True},
+    )
+    for kwargs in ({}, {"prod_root": info["repo_a"]}, {"prod_root": info["logical_prod"]}):
+        record = mrr.execute_rollback(
+            backup_dir=info["backup"],
+            task_collector=_fake_states,
+            process_collector=lambda: [],
+            **kwargs,
+        )
+        assert record["ok"] is False and record["executed"] is False, kwargs
+        assert record["task_stop_count"] == record["task_start_count"] == 0
+        assert resets == [] and restarted == []
+        assert _git(info["repo_a"], "rev-parse", "HEAD").stdout.strip() == info["deployed"]
+        assert _git(info["target_b"], "rev-parse", "HEAD").stdout.strip() == info["deployed"]
+        assert _sha(live_a) == before_a and _sha(live_b) == before_b
+        assert not (info["backup"] / "ROLLBACK_EXECUTED.json").exists()
+
+
+def test_r4_f3_runtime_junction_retarget_refused_with_default_paths(
+    tmp_path, junction_links, monkeypatch
+):
+    repo, base, deployed, target_a, backup, result = _r3_seed_junction_backup(
+        tmp_path, junction_links
+    )
+    baseline = mrr.run_precheck(
+        backup_dir=backup, task_collector=_fake_states, process_collector=lambda: []
+    )
+    assert baseline["ok"] is True, baseline["failures"]
+    live_a = target_a / "incremental_price_audit" / BUSINESS_DATE / "state.sqlite3"
+    target_b = _r3_repoint_runtime_copy(repo, target_a, tmp_path, junction_links)
+    live_b = target_b / "incremental_price_audit" / BUSINESS_DATE / "state.sqlite3"
+    before_a, before_b = _sha(live_a), _sha(live_b)
+    default_report = mrr.run_precheck(
+        backup_dir=backup, task_collector=_fake_states, process_collector=lambda: []
+    )
+    assert default_report["ok"] is False
+    assert "runtime_root_matches_manifest" in _failed_names(default_report)
+    record = _r3_assert_refused_execute(
+        monkeypatch, repo, deployed, backup, [live_a, live_b]
+    )
+    assert record["executed"] is False
+    assert _sha(live_a) == before_a and _sha(live_b) == before_b
+
+
+def test_r4_f3_same_path_replaced_prod_object_refused_without_default_args(
+    tmp_path, monkeypatch
+):
+    holder = tmp_path / "holder"
+    holder.mkdir()
+    repo, base, deployed = _seed_repo(holder)
+    backup, result = _create_backup(tmp_path, repo, base, deployed)
+    assert mrr.run_precheck(
+        backup_dir=backup, task_collector=_fake_states, process_collector=lambda: []
+    )["ok"] is True
+    moved = tmp_path / "prod-original-moved"
+    repo.rename(moved)
+    shutil.copytree(moved, repo)
+    live = repo / "runtime" / "incremental_price_audit" / BUSINESS_DATE / "state.sqlite3"
+    before = _sha(live)
+    report = mrr.run_precheck(
+        backup_dir=backup, task_collector=_fake_states, process_collector=lambda: []
+    )
+    assert report["ok"] is False
+    assert _failed_names(report) & {
+        "prod_root_matches_manifest", "runtime_root_matches_manifest"
+    }
+    resets = _count_reset_calls(monkeypatch)
+    restarted: list[tuple] = []
+    monkeypatch.setattr(
+        mrr,
+        "_restart_task_and_probe",
+        lambda *args, **kwargs: restarted.append(args) or {"restarted": True},
+    )
+    record = mrr.execute_rollback(
+        backup_dir=backup,
+        task_collector=_fake_states,
+        process_collector=lambda: [],
+    )
+    assert record["ok"] is False and record["executed"] is False
+    assert resets == [] and restarted == []
+    assert record["task_stop_count"] == record["task_start_count"] == 0
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == deployed
+    assert _sha(live) == before
+
+
+def test_r4_f3_dangling_alias_and_missing_logical_field_refused_safely(
+    tmp_path, junction_links, monkeypatch
+):
+    info = _r4_make_alias_backup(tmp_path, junction_links)
+    moved = tmp_path / "target-a-moved"
+    info["repo_a"].rename(moved)
+    report = mrr.run_precheck(
+        backup_dir=info["backup"],
+        task_collector=_fake_states,
+        process_collector=lambda: [],
+    )
+    assert report["ok"] is False
+    assert report["verdict"] == "REFUSED"
+    # Missing logical provenance is refused even if the remaining fields parse.
+    seeded_repo, base, deployed = _seed_repo(tmp_path / "second")
+    backup, _result = _create_backup(tmp_path / "second", seeded_repo, base, deployed)
+    _tamper_manifest(
+        backup, lambda document: document["runtime_binding"].pop("logical_prod_root", None)
+    )
+    report2 = _precheck(backup, seeded_repo)
+    assert report2["ok"] is False
+    assert "runtime_identity_recorded" in _failed_names(report2)
+
+
+def test_r4_f3_alias_retarget_after_first_precheck_refused_before_reset(
+    tmp_path, junction_links, monkeypatch
+):
+    info = _r4_make_alias_backup(tmp_path, junction_links)
+    real_precheck = mrr.run_precheck
+    calls = {"n": 0}
+
+    def retarget_after_first(**kwargs):
+        result = real_precheck(**kwargs)
+        calls["n"] += 1
+        if calls["n"] == 1:
+            assert result["ok"] is True, result["failures"]
+            _r4_copy_alias_target_and_retarget(info, tmp_path, junction_links)
+        return result
+
+    monkeypatch.setattr(mrr, "run_precheck", retarget_after_first)
+    resets = _count_reset_calls(monkeypatch)
+    restarted: list[tuple] = []
+    monkeypatch.setattr(
+        mrr,
+        "_restart_task_and_probe",
+        lambda *args, **kwargs: restarted.append(args) or {"restarted": True},
+    )
+    live_a = _r4_live_a(info)
+    before = _sha(live_a)
+    record = mrr.execute_rollback(
+        backup_dir=info["backup"],
+        task_collector=_fake_states,
+        process_collector=lambda: [],
+    )
+    assert calls["n"] >= 1
+    assert record["ok"] is False and record["executed"] is False
+    assert resets == [] and restarted == []
+    assert record["task_stop_count"] == record["task_start_count"] == 0
+    assert _git(info["repo_a"], "rev-parse", "HEAD").stdout.strip() == info["deployed"]
+    assert _sha(live_a) == before
+    assert not (info["backup"] / "ROLLBACK_EXECUTED.json").exists()
+
+
+def test_r4_f3_alias_retarget_after_final_precheck_refused_before_reset(
+    tmp_path, junction_links, monkeypatch
+):
+    info = _r4_make_alias_backup(tmp_path, junction_links)
+    real_precheck = mrr.run_precheck
+    calls = {"n": 0}
+
+    def retarget_after_final(**kwargs):
+        result = real_precheck(**kwargs)
+        calls["n"] += 1
+        if calls["n"] == 2:
+            assert result["ok"] is True, result["failures"]
+            _r4_copy_alias_target_and_retarget(info, tmp_path, junction_links)
+        return result
+
+    monkeypatch.setattr(mrr, "run_precheck", retarget_after_final)
+    resets = _count_reset_calls(monkeypatch)
+    restarted: list[tuple] = []
+    monkeypatch.setattr(
+        mrr,
+        "_restart_task_and_probe",
+        lambda *args, **kwargs: restarted.append(args) or {"restarted": True},
+    )
+    live_a = _r4_live_a(info)
+    before = _sha(live_a)
+    record = mrr.execute_rollback(
+        backup_dir=info["backup"],
+        task_collector=_fake_states,
+        process_collector=lambda: [],
+    )
+    assert calls["n"] == 2
+    assert record["ok"] is False and record["executed"] is False
+    assert resets == [] and restarted == []
+    assert record["task_stop_count"] == record["task_start_count"] == 0
+    assert _git(info["repo_a"], "rev-parse", "HEAD").stdout.strip() == info["deployed"]
+    assert _sha(live_a) == before
+    assert not (info["backup"] / "ROLLBACK_EXECUTED.json").exists()
+
+
+def test_r4_f3_alias_retarget_after_reset_blocks_task_restart_and_reports_incomplete(
+    tmp_path, junction_links, monkeypatch
+):
+    info = _r4_make_alias_backup(tmp_path, junction_links)
+    rows = _dashboard_restart_rows(info["repo_a"])
+    real_git = mrr._git
+    state = {"resets": 0, "retargeted": False}
+
+    def retarget_after_reset(repo_arg, *args, **kwargs):
+        proc = real_git(repo_arg, *args, **kwargs)
+        if args[:1] == ("reset",):
+            state["resets"] += 1
+            if proc.returncode == 0 and not state["retargeted"]:
+                state["retargeted"] = True
+                _r4_copy_alias_target_and_retarget(info, tmp_path, junction_links)
+        return proc
+
+    monkeypatch.setattr(mrr, "_git", retarget_after_reset)
+    restarted: list[tuple] = []
+    monkeypatch.setattr(
+        mrr,
+        "_restart_task_and_probe",
+        lambda *args, **kwargs: restarted.append(args) or {"restarted": True},
+    )
+    live_a = _r4_live_a(info)
+    before = _sha(live_a)
+    record = mrr.execute_rollback(
+        backup_dir=info["backup"],
+        task_collector=lambda: rows,
+        process_collector=lambda: [],
+        restart_dashboard_task="CNNC-Dashboard-ReadOnly",
+    )
+    assert state["resets"] == 1 and state["retargeted"] is True
+    assert record["executed"] is True
+    assert record["head_after"] == info["base"]
+    assert record["ok"] is False and record["verdict"] == "ROLLBACK_INCOMPLETE"
+    assert record["task_stop_count"] == record["task_start_count"] == 0
+    assert restarted == []
+    assert record["dashboard_restart"]["skipped"] is True
+    assert _sha(live_a) == before
+
+
+# ---------------------------------------------------------------------------
+# R4 follow-up audit finding (F4 x F3): an absolute writer entry spelled
+# through the logical production alias is still a production writer, even
+# though precheck passes the resolved physical root as its ownership root.
+# These are synthetic process strings only; nothing is executed by a shell.
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "alias_name,spelling",
+    [
+        ("deployment-alias", "exact"),
+        ("deployment-alias", "upper"),
+        ("Deployment Alias 空格", "exact"),
+        ("Deployment Alias 空格", "forward_case_slashes"),
+    ],
+)
+def test_r4_f4_alias_absolute_writer_entry_bound_from_physical_and_logical_roots(
+    tmp_path, junction_links, monkeypatch, alias_name, spelling
+):
+    info = _r4_make_alias_backup(tmp_path, junction_links, alias_name=alias_name)
+    alias = info["logical_prod"]
+    base = str(alias)
+    if spelling == "upper":
+        base = base.upper()
+    elif spelling == "forward_case_slashes":
+        base = base.replace("\\", "/").upper()
+    command = (
+        f'python "{base}/scripts/approve_saas_audit_excel.py" '
+        "--execute --input-xlsx x.xlsx"
+    )
+    rows = _r4_writer_rows(command, pid=6410)
+    runtime_root = info["repo_a"] / "runtime" / "incremental_price_audit"
+    writers = mrr.writer_process_candidates(
+        rows, prod_root=info["repo_a"], runtime_root=runtime_root
+    )
+    assert {item["pid"] for item in writers} == {6410}, command
+    default_report = mrr.run_precheck(
+        backup_dir=info["backup"],
+        task_collector=_fake_states,
+        process_collector=lambda: rows,
+    )
+    assert default_report["ok"] is False, command
+    assert "no_writer_process" in _failed_names(default_report)
+    assert {
+        item["pid"]
+        for item in default_report["observations"]["processes"]["writer_candidates"]
+    } == {6410}
+    for prod_arg in (alias, info["repo_a"]):
+        explicit_report = mrr.run_precheck(
+            backup_dir=info["backup"],
+            prod_root=prod_arg,
+            task_collector=_fake_states,
+            process_collector=lambda: rows,
+        )
+        assert explicit_report["ok"] is False, (command, prod_arg)
+        assert "no_writer_process" in _failed_names(explicit_report)
+        assert {
+            item["pid"]
+            for item in explicit_report["observations"]["processes"]["writer_candidates"]
+        } == {6410}
+    # A different alias/junction to the same physical production objects is
+    # still production; an unrelated absolute repository and pure read-only
+    # invocations are not misclassified.
+    same_target_alias = tmp_path / "another-alias-to-same-prod"
+    _r3_make_junction(same_target_alias, info["repo_a"], junction_links)
+    same_target_rows = _r4_writer_rows(
+        f'python "{same_target_alias}/scripts/approve_saas_audit_excel.py" '
+        "--execute --input-xlsx x.xlsx",
+        pid=6413,
+    )
+    same_target_report = mrr.run_precheck(
+        backup_dir=info["backup"],
+        task_collector=_fake_states,
+        process_collector=lambda: same_target_rows,
+    )
+    assert same_target_report["ok"] is False
+    assert "no_writer_process" in _failed_names(same_target_report)
+    other_repo = tmp_path / "other repo"
+    other_script = other_repo / "scripts" / "approve_saas_audit_excel.py"
+    other_script.parent.mkdir(parents=True)
+    other_script.write_text("# harmless external-repo fixture\n", encoding="utf-8")
+    sibling_script = (
+        info["repo_a"].with_name("prod-other")
+        / "scripts"
+        / "approve_saas_audit_excel.py"
+    )
+    sibling_script.parent.mkdir(parents=True)
+    sibling_script.write_text("# harmless sibling-repo fixture\n", encoding="utf-8")
+    for allowed in (
+        f'python "{other_script}" --execute --input-xlsx x.xlsx',
+        f'python "{sibling_script}" --execute --input-xlsx x.xlsx',
+        f'python "{base}/scripts/incremental_price_audit.py" status',
+        f'python "{base}/scripts/incremental_price_audit.py" lock-status',
+    ):
+        allowed_report = mrr.run_precheck(
+            backup_dir=info["backup"],
+            task_collector=_fake_states,
+            process_collector=lambda allowed=allowed: _r4_writer_rows(allowed, pid=6411),
+        )
+        assert allowed_report["ok"] is True, (allowed, allowed_report["failures"])
+    resets = _count_reset_calls(monkeypatch)
+    restarted: list[tuple] = []
+    monkeypatch.setattr(
+        mrr,
+        "_restart_task_and_probe",
+        lambda *args, **kwargs: restarted.append(args) or {"restarted": True},
+    )
+    live_a = _r4_live_a(info)
+    before = _sha(live_a)
+    for kwargs in ({}, {"prod_root": alias}, {"prod_root": info["repo_a"]}):
+        record = mrr.execute_rollback(
+            backup_dir=info["backup"],
+            task_collector=_fake_states,
+            process_collector=lambda: rows,
+            **kwargs,
+        )
+        assert record["ok"] is False and record["executed"] is False, kwargs
+        assert "no_writer_process" in {
+            item["name"] for item in record["precheck"]["failures"]
+        }
+        assert record["task_stop_count"] == record["task_start_count"] == 0
+        assert resets == [] and restarted == []
+        assert _git(info["repo_a"], "rev-parse", "HEAD").stdout.strip() == info["deployed"]
+        assert _sha(live_a) == before
+        assert not (info["backup"] / "ROLLBACK_EXECUTED.json").exists()
+
+
+def test_r4_f4_alias_absolute_writer_on_final_recheck_refuses_before_reset(
+    tmp_path, junction_links, monkeypatch
+):
+    info = _r4_make_alias_backup(tmp_path, junction_links, alias_name="deployment-alias")
+    command = (
+        f'python "{info["logical_prod"]}/scripts/approve_saas_audit_excel.py" '
+        "--execute --input-xlsx x.xlsx"
+    )
+    blocked_rows = _r4_writer_rows(command, pid=6412)
+    calls = {"n": 0}
+
+    def collector():
+        calls["n"] += 1
+        return [] if calls["n"] == 1 else blocked_rows
+
+    resets = _count_reset_calls(monkeypatch)
+    restarted: list[tuple] = []
+    monkeypatch.setattr(
+        mrr,
+        "_restart_task_and_probe",
+        lambda *args, **kwargs: restarted.append(args) or {"restarted": True},
+    )
+    live_a = _r4_live_a(info)
+    before = _sha(live_a)
+    record = mrr.execute_rollback(
+        backup_dir=info["backup"],
+        task_collector=_fake_states,
+        process_collector=collector,
+    )
+    assert calls["n"] >= 2
+    assert record["ok"] is False and record["executed"] is False
+    assert resets == [] and restarted == []
+    assert record["task_stop_count"] == record["task_start_count"] == 0
+    assert _git(info["repo_a"], "rev-parse", "HEAD").stdout.strip() == info["deployed"]
+    assert _sha(live_a) == before
+    assert not (info["backup"] / "ROLLBACK_EXECUTED.json").exists()
