@@ -16,7 +16,7 @@ from scripts import cnnc_auth_refresh as refresh
 ROOT = Path(__file__).resolve().parents[1]
 CALENDAR = ROOT / "scripts" / "cnnc_workday_calendar.json"
 NAMES = ("latest_cnnc_query.curl", "detail_request.curl", "cnnc_biaozhun.curl")
-TOKEN = "AT-2-TEST456"
+TOKEN = "AT-20261010-scheduletoken01234567"
 
 
 def _scheduled(**kwargs):

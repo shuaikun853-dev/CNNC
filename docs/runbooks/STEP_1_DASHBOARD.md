@@ -29,7 +29,7 @@
   - 只绑定 `127.0.0.1:8765`,不监听其他网卡,不提供远程访问。
 - **写边界(新增,仅本机受控 operator actions)**:
   - Dashboard 主状态读取仍为只读;**仅**以下明确 operator actions 允许本机受控写:
-    manual closeout(立即收口)、bounded force-closeout(强制收口)、exact re-export(重新导出)、explicit rebuild(重建任务)。
+    manual closeout(立即收口)、force-closeout(强制收口；完整性门禁 + 业务缺价例外)、exact re-export(重新导出)、explicit rebuild(重建任务)。
   - **页面轮询本身不会产生任何业务写**;所有业务写都要求用户在页面上明确点击按钮。
   - POST 路由全部要求:Host/Origin 本机校验 + `X-Dashboard-Action-Token`(进程启动时
     生成,页面经 `/dashboard/api/operator-context` 获取)+ 严格 JSON schema
@@ -140,6 +140,8 @@ powershell.exe -NoProfile -File scripts\register_dashboard_recovery.ps1 -RepoRoo
 |---|---|
 | 监听地址 | 仅 `127.0.0.1:8765`(本机回环) |
 | 状态来源 | 主看板:`runtime/incremental_price_audit/<业务日>/daily_status.json`、`state.sqlite3`(只读);SaaS Flow 面板:生产 DB 只读诊断(见"SaaS 首次采集链路"节) |
+
+`attributes_binary_v1` 下，若 Detail 已确认客户侧本轮缺席，且该行未建立 MODEL 工作，数据准备卡从模型分母扣除该行并显示“模型跳过”。已存在的 MODEL 工作照常显示其真实状态。
 | Scheduler 区 | 对现有审计计划任务做 PowerShell Get-ScheduledTask/Get-ScheduledTaskInfo 只读查询(10 秒超时、30 秒缓存) |
 | 刷新方式 | 前端按指纹条件轮询(ETag/304);页面不可见时暂停轮询 |
 
@@ -165,7 +167,7 @@ powershell.exe -NoProfile -File scripts\register_dashboard_recovery.ps1 -RepoRoo
 | 重新导出 | 任务 Drawer | 对当前已有任务再次执行 wait/export/harvest | 绝不创建新任务;执行前强制 progress 预检(TERMINAL 立即导出/ACTIVE 有界探测并如实提示/UNKNOWN 拒绝并返回 `REMOTE_PROGRESS_UNKNOWN`);此前导出 0 条不阻止再次执行。普通 `MANUAL_REQUIRED` 仍 fail closed;历史版本若因 `PriorityScopeSafetyError` 产生非重试型 `PRIORITY_UNCONFIRMED`，并被压成 `MANUAL_REQUIRED + error_text=highest priority was not confirmed + result_json NULL/空`，只有 durable CREATED/ENABLED/PRIORITY_UNCONFIRMED 三者精确同一 remote identity、该 unconfirmed 事件 `reason=PriorityScopeSafetyError` 且 `retryable` 字段存在并严格为 JSON boolean `false`，同时 live probe 六计数严格满足 `REMOTE_TERMINAL + total=finished=immutable request count + pending=running=failed=waiting_db=0` 时，才允许对原任务执行一次 wait-export-only 收割;计数缺失/规模不一致/任一远端失败都 fail closed;若且仅若该 collapsed MANUAL 任务还被 customer prewarm 库以同业务日、同 remote_job_id、`producer=customer-prewarm-zhaoshang` 的完整当前 candidate 组 1:1 证明（mall+lookup URL 集合与 immutable requests 完全一致，且每个 candidate 最新 linkage 同源），人工 re-export 才改用既有 `prewarm_payload` provenance；缺 link/错 producer/多余或缺失 candidate/普通 prewarm 任务仍走 STEP1 latest/frozen 并 fail closed。该例外不证明 priority 成功、不允许 ACTIVE、不调用 create/prioritize/stop |
 | 重建任务 | 任务 Drawer(二次确认) | 停用旧任务→迁移未完成采集→创建 replacement | 新 taskName==新 batchNumber(自动生成,≠旧值,`cnnc_current_opt_<商城>_<14位数字>` 形态);旧任务 ACTIVE 时必须先 disable 并确认(否则 `OLD_TASK_STILL_ACTIVE`/`OLD_TASK_STOP_UNCONFIRMED`);SUCCESS/终态采集行绝不迁移;旧任务转 SUPERSEDED 不再阻塞 finalize,证据全部保留;同一动作幂等,绝不双发 create |
 | 立即收口 | 最终收口卡 | 正常生产 closeout(非 force-finalize) | 完全复用 `run_runtime_command("closeout", invocation="manual")`:ProcessLock 冲突→`ALREADY_RUNNING`,已出表→`ALREADY_FINALIZED`,阻塞未清→`BLOCKED`(绝不绕过 blocker);页面显示"收口中…"并轮询结果,不阻塞 HTTP |
-| 强制收口 | 最终收口卡(二次确认) | 按冻结快照生成正式最终表,接受不超过 30 条最终业务行缺少页面价格 | 页面与执行前都按同一 final projection 重算 `missing_page_price_rows`:冻结业务行与当日 customer-prewarm 失败行先按 `documentId+互联网链接` 投影/去重,已有 frozen identity 原位标记失败,只有缺席 identity 才追加;价格为 0 不算缺价,NO_RESULT/未完成/人工采集行算缺价。请求携带用户确认时看到的精确数量,数量变化或 >30 即拒绝。只放宽采集/远端未决状态,Detail、模型、客户价和无效价格证据仍阻塞;不新建、不重试、不修改招商局任务,原 durable 状态完整保留 |
+| 强制收口 | 最终收口卡(二次确认) | 按冻结快照生成正式最终表;取消旧的 30 条缺价硬编码上限，改由完整性状态机判定:四计数(`remote_incomplete`/`unresolved_remote_tasks`/`unaccounted_input_rows`/`missing_price_rows`)阈值默认全 0,远端/未入账类永不可例外;缺价 >0 时必须由操作员提供业务批准的缺价例外清单(`exception_path`)并锁定预览 SHA-256 与条数,否则 API 返回 409 `EXCEPTION_REQUIRED`/`EXCEPTION_SHA_REQUIRED`;普通 finalize 与 force-finalize 共用同一评估逻辑 | 页面与执行前都按同一 final projection 重算 `missing_page_price_rows`:冻结业务行与当日 customer-prewarm 失败行先按 `documentId+互联网链接` 投影/去重,已有 frozen identity 原位标记失败,只有缺席 identity 才追加;价格为 0 不算缺价,NO_RESULT/未完成/人工采集行算缺价。请求携带用户确认时看到的精确数量,数量变化即 409 `STALE_MISSING_PRICE_COUNT` 拒绝。只放宽采集/远端未决状态,Detail、模型、客户价和无效价格证据仍阻塞;不新建、不重试、不修改招商局任务,原 durable 状态完整保留 |
 
 最终收口卡的“未爬到价格”是**同一状态生成最终表后**无有效页面价格的业务行数,由
 `frozen_missing_page_price_rows` 与 day-scoped failed-link projection 统一生成;已 finalized 日优先读取
@@ -233,3 +235,21 @@ CLI 等价命令(与页面按钮走同一实现,供脚本/应急):
 | 操作按钮全部禁用并提示"操作台不可用" | `/dashboard/api/operator-context` 获取令牌失败 | 刷新页面;确认服务来自本仓库(令牌随服务进程生成) |
 | 操作返回 403(INVALID_ACTION_TOKEN) | 页面令牌与服务进程不一致(服务重启过) | 刷新页面重新获取令牌 |
 | 操作返回 409(STALE_ACTION) | 打开页面期间任务状态已被调度器推进 | 刷新页面后重新点击 |
+
+## v1.3（2026-12-21）本地离线开发版：先看这一节
+
+- **文件身份先行**：`app/services/cnnc_file_identity.py` 统一识别 `legacy_final`（仅 `record_results`）、`progress_snapshot`（仅 `当前结果` + `_cnnc_file_identity`）和 `formal_final_v2`（仅 `record_results_v2` + 标记）。后两者永不附带 `record_results`，审批/驳回加载器在读取 cURL/认证前拒绝；旧表行为与颜色精确规则未变。新版正式表审批制度未授权，双向拒绝，不由开发补定选行规则。
+- **立即出表**：普通 `POST /dashboard/api/actions/closeout` 已退役，只返回 409 `CLOSEOUT_UI_UPDATE_REQUIRED`，绝不静默拉起长收口。页面新主按钮 `#instant-export-btn` 调独立受控 `POST /dashboard/api/instant-exports`（必须带 `snapshot_requested:true`、当天业务日、幂等键），同步 200 返回受控下载 URL；202 不算成功。服务 `app/services/instant_audit_export.py` 只读 SQLite 同一提交点，优先冻结集合，否则最新完整可信快照；捕获后释放连接再渲染。文件先 tmp、重开校验、摘要；在跨进程发布闸门内创建 `PREPARED` 事务 → 无覆盖链接工作簿与登记 → `COMMITTED` 暂记 → 每次复核同一单调截止时间 → 启动 stdlib-only `app/services/instant_publish_watchdog.py` 并等其持有 `.delivery-watch.lock` → 最后原子 `CONFIRMED` → 再复核 → 向 watchdog 发 `OK` 并等其退出；只有 `CONFIRMED`（或无标记旧快照）可读。超时/失败/父进程在发 OK 前崩溃时，写 `ABORTED`、仅撤本次新建且可核归属的 inode（watchdog 持锁下写 ABORTED 并隔离 staging，父进程存活时只撤本次 inode）。未确认/已 `ABORTED` 候选对发现、同键复用、最新快照及下载均不可见，不后台迟发。后续 writer 持有 export 锁时把崩溃 provisional/aborted 事务的公开登记、工作簿、staging .tmp 移入 `runtime/<date>/quarantine/instant_exports/`，不删不覆盖；GET 不清理不写。快照不可审批；只有“已完成且最终 NOT_SAME”的完成行 F 格实填 `FFFFEB9C`。
+- **交付下载**：`GET /dashboard/api/deliveries/formal/<opaque-id>?date=YYYY-MM-DD` 或 `/snapshot/<export_id>?date=...`。正式表必须同时满足 `daily_runs.state=FINALIZED`、冻结 ID、`final_manifest_hash` 重算一致、侧车 `workbook_sha256` 与实际文件一致；快照按自身登记校验身份标记与文件哈希。下载重新打开真实路径读字节并复核哈希，不接受任意路径；同大小文件替换会使缓存失效。
+- **实时事实与客户增长**：`GET /dashboard/api/live?date=YYYY-MM-DD` 纯本地、`no-store`、无外部探测。扩展导入/旧 LAG/远端进度保持独立。客户增长看 `growth_watch`（上海 17:00–18:00），只接受当天、已证明完整、客户时区明确且非未来的可信观察；同刻冲突→未知，重复同证据去重，迟到按客户观察时刻重排。计时锚点是严格新高的客户观察时刻，确认时长=最新可信观察−锚点，满 900 秒 STALLED；最新观察年龄严格大于 600 秒 UNKNOWN；17:00 不清零，18:00 撤色 OUTSIDE。文案只写“未观察到客户数新高”，不得写成“新增客户 ID 零”。前端 `createLiveSyncController` 可见约 3 秒轮询，隐藏暂停，恢复可见/获焦/联网/唤醒合并补取一次；旧日期/乱序响应不覆盖，失败保留最后值并标“已过期、无法判断”。`revision` 排除请求时间与持续跳动的秒数，涵盖业务日、状态/时效边界、writer、交接与文件校验变化。
+- **人工重登录**：`POST /dashboard/api/cnnc-auth/login` 新开/前置/重开由 `app/services/cnnc_login_coordinator.py` 管理，按会话与认证域隔离；元数据只有随机 attempt_id、generation、租约、控制序号和结果类别，不含凭证。双击/双页签返回同一任务；WAITING_USER 重复点击只请求前置同一窗口；明确 `POST .../login/restart` 必须带当前 attempt_id、generation、幂等键，提交中拒绝。专用 worker `scripts/cnnc_auth_login_worker.py` 使用本任务新空 Profile 窗口，成功保留窗口；旧代际心跳/发布/失败回写被拒绝。状态：STARTING、WAITING_USER、VERIFYING、COMMITTING、SUCCEEDED、FAILED、CANCELLED、PARTIAL、OUTCOME_UNKNOWN。状态已写但 cURL 同步失败为 PARTIAL，不自动重试/回滚；崩溃先只读对账，无权威证据为 OUTCOME_UNKNOWN。旧 `--login-and-recover` CLI 只转协调者异步回执，不再阻塞等人工。
+- **锁顺序**：维护锁（`AUTH_MAINTENANCE_LOCK_PATH`，仅实际提交/互斥维护短暂持有）→ provider 状态锁（`CnncAuthProvider._locked()`）→ 登录任务元数据锁（`LoginCoordinator` 短锁）。等待用户期间不持维护锁、provider 锁或 writer 锁。provider 锁内再次核对凭证版本/任务代际；迟到失败/旧任务不能写入。cURL 同步和预热恢复均带代际核对。
+- **Windows 提醒**：`LoginReminderCoordinator` 只在 `dashboard_service_guard.serve` 生命周期启动单一交互所有者。`cnnc_auth_evidence.py` 仅把“已持久化旧凭证 + 终态认证拒绝”判为 confirmed_invalid、有效凭证且已验证才 verified_healthy；缺凭证、bootstrap、未知、单次 401、网络、WAF、刷新中、仅同步失败均为 indeterminate。先持久 claim，再由 `scripts/cnnc_login_reminder_dialog.ps1` 的独立窗口写 SHOWN 回执；未展示且启动失败最多 3 次，显示结果不明/回执丢失保守标 UNKNOWN 不重弹。稍后/关闭同一事件不再弹；只有后续 verified_healthy 结束事件，恢复后再失效才是新事件。按钮“去重新登录”先复核事件版本与解锁状态，再走 A 同一 `start_or_attach`；已有登录任务抑制提醒，失败留在页面。
+- **仍待人工验收**：真实原生对话框在真实 Windows 桌面的显示/焦点/锁屏行为、真实 Chrome 手工登录与控窗、真实发布切换均未在本离线任务中运行或发布。
+- fix01 复用登录窗口时以窗口回执判断前置是否成功。手工登录请求可核对已失联任务，只有当前发布版本与全部配置的 cURL 同步证据一致才返回已核实。未能确定写入结果时保留人工核对状态。快速点击的提醒动作本身可以证明已展示，单纯校验失败不触发登录弹窗。
+- 增长观察窗口外仍显示最近客户数，较新采样不完整时不判停滞。SaaS Flow 按服务端剩余缓存时间安排刷新，其他面板不依赖其成功。
+- fix02 的同步成功必须逐文件核对本次实际同步后的内容摘要，而不只是“文件里有新 AT”；缺文件、非凭据内容变化、摘要缺失或凭证版本在发布后变化均不得报 `SUCCEEDED`，状态已写则进入可核对的部分/提交态。失联任务的显式 POST 对账与孤儿收尾都复查活跃 worker 锁，活跃时只读等待，核实成功直接返回已成功任务且不再次启动浏览器，未知结果保持人工核对。GET 状态/实时接口不调用对账或启动逻辑。
+- 18 点交接在上述完成态失效或末次机会结束场景下只读展示人工处理提示；不把 `DONE` 缓存当作永久有效证明。客户增长证据的分页编号也必须连续唯一，缺页/重复页不进入“可信观察”；较新失败/部分/过期显示未知，窗外保留最近可信数和时间。SaaS Flow 返回的 `next_refresh_ms` 按缓存剩余寿命消费，例如年龄 57 秒、TTL 60 秒时约 3 秒后刷新；live 三秒轮询对断网重连、隐藏恢复、跨日和不同页签保持隔离。
+- **fix03 交付缓存与权威复核**：`verify_final_delivery` 的 15 秒缓存只保存已核验的文件字节事实（工作簿/清单签名、NTFS ChangeTime、摘要）；每次调用都重读当前登记并复核租户/池作用域、业务日、FINALIZED、冻结编号、`metrics.frozen_snapshot_id`、展示用 attention/mode、可信路径及清单绑定。普通 Dashboard 可复用未变文件事实；closeout 认领/完成判定和下载必须 `fresh=True` 重新读文件，快照下载同样强制重读。登记或文件失效时热/冷结论一致、不可下载；正确登记恢复即自愈，不得用旧缓存宣告 DONE 或触发自动重做。
+- **fix03 快照发布可见性**：`instant_exports/delivery_tx/<export_id>.json` 是隐藏的提交状态（`PREPARED/COMMITTED/CONFIRMED/ABORTED`），`instant_exports/.delivery-gate.lock` 与 `.delivery-watch.lock` 是跨进程闸门/watchdog 锁；登记读取、同键复用、最新快照、看板与下载都先校验两锁与状态并兼容无标记旧快照。`PREPARED`/暂记 `COMMITTED`/`ABORTED` 均不可下载；父进程在最终 `CONFIRMED` 写入后、后置复核/发 OK 前崩溃，watchdog 见 stdin EOF 会在仍持 watch 锁时写 `ABORTED` 并隔离，因此不能被新进程接受。失败记录不遮挡此前合法版本，后续 writer 会把残留移入隔离区；GET 不清理不写。超时返回 504 `EXPORT_TIMEOUT`，不得声称能强制中断已经提交到内核的磁盘 I/O。
+- **fix03 认证同步期望证据**：cURL 同步在替换前从已校验、实际准备写出的字节预计算每个目标摘要；无须替换的合法模板在计划阶段固定原始字节并校验目标凭据字段，不再在替换后重读充作期望。权威证据随 state 保存为 `<state_path>.curl_sync_evidence.json`（只含版本/token 摘要、任务、目标集合与各目标 SHA-256，不含 token 正文），失联手工 POST 只认真实发布版本、任务代际和完整目标集合均匹配的本次证据；旧 `.bak_*`、最新文件时间或“文件含新 token”均不能证明成功。发布/回滚均改为“原子移走当前目标→读移走 inode 核实仍为预期字节→备份/准备恢复字节→用 `os.link` 原子无覆盖发布或还原”；目标已被外部新建时不再覆盖，外部更新字节保留，失败侧隔离保留供人工核对。证据缺失/损坏/过期或准备期发现外部写入时保持 PARTIAL/人工待核，不自动重放或新开浏览器；GET 零写入。

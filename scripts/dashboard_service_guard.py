@@ -341,7 +341,27 @@ def serve(config: Config) -> int:
             logger.info('SERVICE_STARTING pid=%s origin=%s', os.getpid(), ORIGIN)
             import uvicorn
 
-            uvicorn.run('app.main:app', host='127.0.0.1', port=8765, log_config=None, access_log=False)
+            reminder_service = None
+            try:
+                # Explicit interactive serve lifecycle only: import/watchdog/GET/
+                # scheduled probes never reach this block and start no dialog.
+                from app.services.cnnc_login_reminder import start_login_reminder_service
+
+                reminder_service = start_login_reminder_service()
+                logger.info(
+                    'LOGIN_REMINDER_%s',
+                    'STARTED' if reminder_service is not None else 'OWNER_ALREADY_ACTIVE',
+                )
+            except Exception:  # noqa: BLE001 - reminder failure never blocks dashboard
+                logger.exception('LOGIN_REMINDER_START_FAILED')
+            try:
+                uvicorn.run('app.main:app', host='127.0.0.1', port=8765, log_config=None, access_log=False)
+            finally:
+                if reminder_service is not None:
+                    try:
+                        reminder_service.stop()
+                    except Exception:  # noqa: BLE001
+                        logger.exception('LOGIN_REMINDER_STOP_FAILED')
     except BaseException:
         code = 1
         logger.exception('SERVICE_EXCEPTION')

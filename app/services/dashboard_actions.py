@@ -18,7 +18,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable, Mapping
 
 from app.services.dashboard_manual_ops import (
     REBUILD_SUCCESS_OUTCOMES,
@@ -107,13 +107,22 @@ def _parse_last_json_line(text: str) -> dict | None:
 
 def _closeout_result_code(parsed: dict | None, exit_code: int | None, stdout: str) -> str:
     raw = str((parsed or {}).get("outcome") or "")
+    state = str((parsed or {}).get("state") or "")
     publication = (parsed or {}).get("publication")
     blocked = (parsed or {}).get("publication_blocked")
     if publication is not None:
         return "FINALIZED"
     if raw == "FORCE_FINALIZED" and bool((parsed or {}).get("finalized")):
+        if state == "COMPLETE_WITH_EXCEPTIONS":
+            return "FINALIZED_WITH_EXCEPTIONS"
+        if state == "COMPLETE_LEGACY_UNVERIFIED":
+            return "LEGACY_FINAL"
         return "FINALIZED"
     if raw == "ALREADY_FINALIZED":
+        if state == "COMPLETE_WITH_EXCEPTIONS":
+            return "FINALIZED_WITH_EXCEPTIONS"
+        if state == "COMPLETE_LEGACY_UNVERIFIED":
+            return "LEGACY_FINAL"
         return "ALREADY_FINALIZED"
     if raw == "ALREADY_RUNNING" or "SKIPPED_ALREADY_RUNNING" in (stdout or ""):
         return "ALREADY_RUNNING"
@@ -121,7 +130,7 @@ def _closeout_result_code(parsed: dict | None, exit_code: int | None, stdout: st
         return "BLOCKED"
     if raw == "CLOSEOUT_DEADLINE":
         return "DEADLINE"
-    if raw.startswith("FORCE_FINALIZE_"):
+    if raw.startswith("FORCE_FINALIZE_") or raw.isupper():
         return "BLOCKED"
     return "FAILED"
 
@@ -180,6 +189,7 @@ class DashboardActionRunner:
         action_id: str | None = None,
         max_incomplete: int | None = None,
         expected_missing_page_price_rows: int | None = None,
+        integrity_options: Mapping[str, Any] | None = None,
     ) -> ActionHandle:
         if action_type not in ACTION_TYPES:
             raise DashboardActionError(
@@ -220,6 +230,7 @@ class DashboardActionRunner:
             action_id=resolved_action_id,
             max_incomplete=max_incomplete,
             expected_missing_page_price_rows=expected_missing_page_price_rows,
+            integrity_options=integrity_options,
         )
         run_dir = self._runtime_root / business_date
         # Durable intent precedes the subprocess: a crash between the two
@@ -332,6 +343,7 @@ class DashboardActionRunner:
         action_id: str,
         max_incomplete: int | None,
         expected_missing_page_price_rows: int | None,
+        integrity_options: Mapping[str, Any] | None = None,
     ) -> list[str]:
         script = str(self._repo_root / _AUDIT_SCRIPT)
         common = [
@@ -350,19 +362,56 @@ class DashboardActionRunner:
                 "manual",
             ]
         if action_type == "force-closeout":
-            return [
+            options = dict(integrity_options or {})
+            argv = [
                 *common,
                 "force-finalize",
                 "--business-date",
                 business_date,
                 "--runtime-root",
                 str(self._runtime_root),
-                "--max-incomplete",
-                str(int(max_incomplete if max_incomplete is not None else 20)),
-                "--accept-unresolved-crawl",
                 "--expected-missing-page-price-rows",
                 str(int(expected_missing_page_price_rows or 0)),
+                "--max-incomplete",
+                str(int(options.get("max_incomplete", 10) or 10)),
             ]
+            for key in (
+                "max_remote_incomplete",
+                "max_unresolved_remote_tasks",
+                "max_unaccounted_input_rows",
+                "max_missing_price_rows",
+            ):
+                value = int(options.get(key, 0) or 0)
+                argv.extend([f"--{key.replace('_', '-')}", str(value)])
+            exception_path = str(options.get("exception_path") or "").strip()
+            if exception_path:
+                resolved = Path(exception_path)
+                # Locality gate (spec §4.4): the operator-locked exception must
+                # be a local absolute file — never a relative path (resolves
+                # against an unrelated CWD) and never a network/UNC share.
+                if exception_path.startswith(("\\\\", "//")) or not resolved.is_absolute():
+                    raise DashboardActionError(
+                        "missing-price exception file must be a local absolute path",
+                        code="EXCEPTION_FILE_UNSAFE",
+                    )
+                if (resolved.drive or "").upper().startswith("C:"):
+                    raise DashboardActionError(
+                        "missing-price exception file must not live on the C: drive",
+                        code="EXCEPTION_FILE_UNSAFE",
+                    )
+                if not resolved.is_file():
+                    raise DashboardActionError(
+                        f"missing-price exception file does not exist: {exception_path}",
+                        code="EXCEPTION_FILE_NOT_FOUND",
+                    )
+                argv.extend(["--missing-price-exception", str(resolved)])
+            expected_sha = str(options.get("expected_exception_sha256") or "").strip()
+            if expected_sha:
+                argv.extend(["--expected-exception-sha256", expected_sha])
+            expected_count = options.get("expected_exception_count")
+            if expected_count is not None:
+                argv.extend(["--expected-exception-count", str(int(expected_count))])
+            return argv
         command = "reexport-existing-remote" if action_type == "re-export" else "rebuild-remote-task"
         default_timeout = 180.0 if action_type == "re-export" else 120.0
         return [

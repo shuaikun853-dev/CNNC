@@ -39,7 +39,10 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import hmac
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -47,9 +50,12 @@ import time
 from datetime import date, datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Mapping
 from urllib.parse import urlparse
 from uuid import uuid4
 from zoneinfo import ZoneInfo
+
+logger = logging.getLogger(__name__)
 
 try:
     from scripts import cnnc_auth_core as core
@@ -98,8 +104,8 @@ def _force_utf8_stdio():
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:
-            pass
+        except Exception:  # noqa: BLE001 - non-console streams keep their encoding
+            logger.debug("cnnc auth refresh stdio reconfigure failed")
 
 
 def _handle_auth_error(exc: core.CnncAuthError) -> int:
@@ -161,7 +167,7 @@ def cmd_ensure() -> int:
     """运维预检：确保凭证可用（必要时刷新），成功打印状态 JSON。"""
     provider = _default_provider()
     try:
-        provider.ensure_valid()
+        provider.ensure_valid(allow_browser_refresh=False)
     except core.CnncAuthError as exc:
         return _handle_auth_error(exc)
     print(json.dumps(provider.get_status(), ensure_ascii=False))
@@ -174,28 +180,50 @@ LOGIN_TIMEOUT_SECONDS = 15 * 60
 _BROWSER_SCRIPT = Path(__file__).resolve().parent / "cnnc_auth_browser.py"
 
 
-def _default_login_runner() -> int:
-    """阻塞运行浏览器 login 子进程并返回其退出码。
+def _default_login_runner(persistent: bool = False):
+    """阻塞运行浏览器 login 子进程，返回 ``(exit_code, token)``。
 
-    仅在 --login-and-recover 模式下执行：本进程本身是 Dashboard 拉起的
-    detached 后台进程，阻塞等待人工完成滑块/短信是有意行为。超时映射为
-    browser login 超时退出码 3，走失败落盘路径。
+    ``cmd_login`` 成功时 stdout 打印 ``AT=<token>`` 单行；父进程 capture
+    stdout 后只把 token 放内存，绝不写日志/文件。超时映射为退出码 3。
+    ``persistent=True`` 时浏览器使用门户专用 Profile，捕获后保持打开。
     """
+    command = [sys.executable, str(_BROWSER_SCRIPT), "login"]
+    if persistent:
+        command.append("--persistent")
     try:
         completed = subprocess.run(
-            [sys.executable, str(_BROWSER_SCRIPT), "login"],
+            command,
             timeout=LOGIN_TIMEOUT_SECONDS + 60.0,
             check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
         )
     except subprocess.TimeoutExpired:
-        return 3
-    return int(completed.returncode)
+        return 3, ""
+    token = ""
+    for line in (completed.stdout or "").splitlines():
+        line = line.strip()
+        if line.startswith("AT="):
+            token = line[3:].strip()
+            break
+    return int(completed.returncode), token
 
 
-def _login_failed_mutator(rc: int):
-    """构造 login 失败落盘 mutator：只写失败元数据，绝不触碰 access_token。"""
+def _login_failed_mutator(
+    rc: int, *, observed_signature: core.CredentialSignature | None = None
+):
+    """构造 login 失败落盘 mutator：只写失败元数据，绝不触碰 access_token。
+
+    若登录期间其他线程/进程已成功发布新凭证，旧登录失败不得覆盖新成功状态。
+    """
 
     def mutator(state: dict) -> None:
+        if observed_signature is not None and core._credential_superseded(
+            observed_signature, state
+        ):
+            return
         state["last_status"] = core.CnncAuthStatus.LOGIN_RECOVERY_FAILED
         state["last_error"] = "login exit=%d" % rc
         state["last_failure_at"] = datetime.now(timezone.utc).isoformat()
@@ -203,7 +231,9 @@ def _login_failed_mutator(rc: int):
     return mutator
 
 
-def _verify_curl_sync(at: str, curl_files) -> tuple[list[str], list[str]]:
+def _verify_curl_sync(
+    at: str, curl_files, *, expected_digests: Mapping[str, str] | None = None
+) -> tuple[list[str], list[str]]:
     """手动恢复严格后置条件：逐个核验期望 cURL 文件（2026-09-10）。
 
     对每个期望文件检查：存在、load_curl_command 可解析、内容含新 AT（与
@@ -212,17 +242,40 @@ def _verify_curl_sync(at: str, curl_files) -> tuple[list[str], list[str]]:
     的宽松语义。
 
     返回 (synced_names, failed_names)；名字只含文件名，绝不含路径或 AT。
+
+    提供 ``expected_digests`` 时必须覆盖精确的期望目标集合；内容比对以调用方
+    在写入前冻结的完整摘要为准，同时保留“必须出现新 AT”的后置语义。
     """
+    targets = tuple(Path(path) for path in (curl_files or ()))
+    expected_paths = [str(target) for target in targets]
+    if expected_digests is not None:
+        if not isinstance(expected_digests, Mapping):
+            return [], [target.name for target in targets]
+        if (
+            len(expected_digests) != len(expected_paths)
+            or set(expected_digests) != set(expected_paths)
+        ):
+            return [], [target.name for target in targets]
     synced: list[str] = []
     failed: list[str] = []
-    for path in curl_files or ():
-        name = Path(path).name
+    for target in targets:
+        name = target.name
         try:
-            target = Path(path)
-            text = target.read_text(encoding="utf-8", errors="replace")
+            raw = target.read_bytes()
+            text = raw.decode("utf-8", errors="replace")
             load_curl_command(target)
             if not at or at not in text:
                 raise ValueError("new AT not injected")
+            if expected_digests is not None:
+                expected = expected_digests.get(str(target))
+                if (
+                    not isinstance(expected, str)
+                    or len(expected) != 64
+                    or not hmac.compare_digest(
+                        hashlib.sha256(raw).hexdigest(), expected
+                    )
+                ):
+                    raise ValueError("cURL content differs from the completed sync")
         except Exception:  # noqa: BLE001 — 读取/解析/缺失一律按未同步
             failed.append(name)
         else:
@@ -297,7 +350,8 @@ def _write_curl_refresh_result(path, outcome, *, at="", curl_expected=0,
 
 
 def run_login_and_recover(login_runner=None, provider=None, result_path=None,
-                          lock_path=None, prewarm_pause_path=None) -> int:
+                          lock_path=None, prewarm_pause_path=None,
+                          persistent: bool = False) -> int:
     """登录后自动恢复（review Finding 3）：login 成功 → force 刷新 → 发布
     → 期望 cURL 同步严格后置核验（2026-09-10）。
 
@@ -346,14 +400,36 @@ def run_login_and_recover(login_runner=None, provider=None, result_path=None,
             prewarm_pause_path = DEFAULT_PAUSE_PATH
         provider = provider if provider is not None else _default_provider()
         login_runner = (login_runner if login_runner is not None
-                        else _default_login_runner)
+                        else (lambda: _default_login_runner(persistent=persistent)))
         result_path = (Path(result_path) if result_path is not None
                        else LOGIN_RECOVERY_RESULT_PATH)
-        rc = int(login_runner())
+        observed_signature = None
+        state_reader = getattr(provider, "_state_read", None)
+        if callable(state_reader):
+            try:
+                loaded = state_reader()
+                observed_signature = core._credential_signature(
+                    loaded.state if loaded.condition == core.STATE_OK else None
+                )
+            except Exception:  # noqa: BLE001 — duck-type/legacy provider seam
+                observed_signature = core._credential_signature(None)
+        login_result = login_runner()
+        legacy_runner = not isinstance(login_result, tuple)
+        if not legacy_runner:
+            rc, token = int(login_result[0]), str(login_result[1] or "").strip()
+        else:  # 兼容既有注入实现：只返回退出码，走旧 refresh 路径
+            rc, token = int(login_result), ""
+        if rc == 0 and not token and not legacy_runner:
+            # 新登录 runner 成功退出但未交接 token：按失败处理，绝不写状态。
+            rc = 3
         if rc != 0:
             try:
-                provider.mutate_state(_login_failed_mutator(rc))
-            except OSError:
+                provider.mutate_state(
+                    _login_failed_mutator(
+                        rc, observed_signature=observed_signature
+                    )
+                )
+            except (OSError, core.CnncAuthError):
                 pass  # 状态落盘尽力而为，不改变返回码语义
             _write_recovery_result(result_path, "LOGIN_RECOVERY_FAILED")
             print(
@@ -363,7 +439,19 @@ def run_login_and_recover(login_runner=None, provider=None, result_path=None,
             )
             return 1
         try:
-            at = provider.refresh(force=True)  # force：人工登录显式重试，绕过 SSO 冷却
+            if token:
+                # New portal: login captured a token; verify, publish and sync.
+                # A cURL sync failure is a PARTIAL SUCCESS (token live) and must
+                # not be reported as a login/verification failure.
+                try:
+                    at = provider.publish_manual_token(token, source="manual-portal")
+                except core.CnncAuthError as exc:
+                    if exc.status != core.CnncAuthStatus.CURL_SYNC_FAILED:
+                        raise
+                    at = token
+            else:
+                # 兼容注入的旧 login_runner（测试/历史 seam）。
+                at = provider.refresh(force=True)
         except core.CnncAuthError as exc:
             # 失败状态/审计已由 provider 落盘，这里只提示并按状态码定退出码
             _write_recovery_result(result_path, "REFRESH_FAILED")
@@ -380,6 +468,9 @@ def run_login_and_recover(login_runner=None, provider=None, result_path=None,
                                curl_expected=expected, curl_synced=len(synced),
                                curl_failed_files=failed)
         if failed:
+            # Token recovered and published; cURL is stale.  rc=4 is a partial
+            # success: the latch must be cleared (resume-capable outcome).
+            _resume_prewarm_after_manual_success(prewarm_pause_path)
             print(
                 "AUTH_REFRESH_OK_CURL_SYNC_FAILED curl_synced=%d/%d failed=%s"
                 % (len(synced), expected, ",".join(failed))
@@ -453,18 +544,41 @@ def run_curl_refresh(provider=None, result_path=None, lock_path=None,
                        else CURL_REFRESH_RESULT_PATH)
         effective_business_date = business_date or _shanghai_today()
         try:
-            if trigger == "manual":
+            if trigger == "manual" and not hasattr(provider, "sync_curl_files"):
+                # 旧 duck-type provider（测试/历史 seam）：保留 force refresh。
                 at = provider.refresh(force=True)
             else:
-                if deadline_monotonic is None:
-                    provider.ensure_valid()
+                if trigger == "manual":
+                    # 新门户无 refresh API：人工“刷新 cURL”= 验证当前登录态并
+                    # 同步模板；失效则提示重新登录，绝不自动弹浏览器。
+                    provider.ensure_valid(allow_browser_refresh=False)
                 else:
-                    provider.ensure_valid(deadline_monotonic=deadline_monotonic)
+                    no_browser = hasattr(provider, "sync_curl_files")
+                    if deadline_monotonic is None:
+                        if no_browser:
+                            provider.ensure_valid(allow_browser_refresh=False)
+                        else:
+                            provider.ensure_valid()  # 旧 duck-type fake/历史 seam
+                    else:
+                        if no_browser:
+                            provider.ensure_valid(
+                                deadline_monotonic=deadline_monotonic,
+                                allow_browser_refresh=False,
+                            )
+                        else:
+                            provider.ensure_valid(
+                                deadline_monotonic=deadline_monotonic)
                 at = provider.get_access_token()
                 _, stale_files = _verify_curl_sync(at, getattr(provider, "curl_files", ()))
                 if stale_files:
                     try:
-                        provider.sync_curl_files(at)
+                        # Guarded provider paths re-read the persisted generation
+                        # under their state lock before touching any cURL file.
+                        try:
+                            provider._sync_require_current_state = True
+                            provider.sync_curl_files(at)
+                        finally:
+                            provider._sync_require_current_state = False
                     except core.CnncAuthError as exc:
                         if exc.status != core.CnncAuthStatus.CURL_SYNC_FAILED:
                             raise
@@ -496,13 +610,15 @@ def run_curl_refresh(provider=None, result_path=None, lock_path=None,
                 curl_expected=expected, curl_synced=len(synced),
                 curl_failed_files=failed, trigger=trigger,
                 business_date=effective_business_date)
+            # Token is live: clear the prewarm latch on every trigger, not only
+            # trigger="manual" (a scheduled/daily recovery must resume too).
+            _resume_prewarm_after_manual_success(prewarm_pause_path)
             print(
                 "AUTH_REFRESH_OK_CURL_SYNC_FAILED curl_synced=%d/%d failed=%s"
                 % (len(synced), expected, ",".join(failed))
             )
             return 4
-        if trigger == "manual":
-            _resume_prewarm_after_manual_success(prewarm_pause_path)
+        _resume_prewarm_after_manual_success(prewarm_pause_path)
         _write_curl_refresh_result(
             result_path, "CURL_REFRESH_OK", at=at, curl_expected=expected,
             curl_synced=len(synced), trigger=trigger,
@@ -817,6 +933,48 @@ def run_selftest() -> int:
     return 0
 
 
+def run_coordinated_login_cli(persistent: bool = False) -> int:
+    """Compatibility CLI entry routed through the single login coordinator.
+
+    It never opens/attaches a browser itself and never enters the old blocking
+    ``run_login_and_recover`` primitive.  The detached worker owns the fresh
+    isolated profile and reports through coordinator metadata; this CLI only
+    prints a non-secret task receipt (and is not a completion certificate).
+    """
+
+    from app.services.cnnc_login_coordinator import LoginCoordinatorError
+    from app.services.cnnc_login_launcher import default_login_coordinator
+
+    try:
+        version = core.CnncAuthProvider().current_credential_version()
+    except Exception:  # noqa: BLE001
+        version = "unreadable"
+    coordinator = default_login_coordinator()
+    try:
+        result = coordinator.start_or_attach(
+            origin="legacy-cli",
+            idempotency_key="cli-" + uuid4().hex,
+            credential_version_at_start=version,
+        )
+    except (OSError, LoginCoordinatorError) as exc:
+        print("LOGIN_COORDINATOR_UNAVAILABLE code=%s" % getattr(exc, "code", type(exc).__name__),
+              file=sys.stderr)
+        return 2
+    task = result.get("task") or {}
+    print(
+        "LOGIN_TASK_ACCEPTED state=%s created=%s attempt_id=%s generation=%s"
+        % (
+            task.get("state") or "NONE",
+            str(bool(result.get("created"))).lower(),
+            task.get("attempt_id") or "",
+            task.get("generation") or 0,
+        )
+    )
+    if result.get("needs_reconcile"):
+        return 2
+    return 0 if result.get("available") else 2
+
+
 def main(argv: list[str] | None = None) -> int:
     _force_utf8_stdio()
     parser = argparse.ArgumentParser(
@@ -856,7 +1014,13 @@ def main(argv: list[str] | None = None) -> int:
     group.add_argument(
         "--login-and-recover",
         action="store_true",
-        help="Dashboard 重登按钮使用；login 完成→自动 harvest→换 AT→verify→publish",
+        help="转交登录协调者（异步回执，不完成/不阻塞；GUI 请用 Dashboard 入口）",
+    )
+    parser.add_argument(
+        "--persistent",
+        action="store_true",
+        help="配合 --login-and-recover：使用门户专用持久 Profile，"
+             "已有窗口则接管；捕获后保持打开，用户可继续使用门户",
     )
     group.add_argument(
         "--selftest",
@@ -878,7 +1042,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.ensure:
         return cmd_ensure()
     if args.login_and_recover:
-        return run_login_and_recover()
+        return run_coordinated_login_cli(persistent=args.persistent)
     return cmd_status()
 
 

@@ -534,7 +534,7 @@ def _seed_frozen_pair(tmp_path: Path):
         rows,
         f"{DATE}T10:01:00+00:00",
         headers=source_headers,
-        evidence={"observed_count": len(rows)},
+        evidence={"observed_count": len(rows), "saas_count": len(rows)},
     )["snapshot"]
     store.freeze_snapshot(token, snapshot["id"])
     for item in {item["id"]: item for item in store.ordered_snapshot_items(snapshot["id"])}.values():

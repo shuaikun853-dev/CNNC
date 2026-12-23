@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import openpyxl
+import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,6 +29,8 @@ def test_batch_state_path_is_absolute_for_external_zhaoshang_cwd():
 
 
 def test_cli_exposes_detail_price_preference_before_zhaoshang():
+    if not Path(r"E:\.A中核运维\cnnc_same_product_import").is_dir():
+        pytest.skip("external same-product package is installed on the production host only")
     result = subprocess.run(
         [sys.executable, str(SCRIPT), "--help"],
         capture_output=True,

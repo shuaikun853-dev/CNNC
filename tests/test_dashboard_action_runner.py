@@ -125,24 +125,41 @@ def test_closeout_publication_maps_finalized(tmp_path):
 def test_force_closeout_argv_is_explicit_and_count_locked(tmp_path):
     stdout = json.dumps({
         "outcome": "FORCE_FINALIZED", "finalized": True,
+        "state": "COMPLETE_WITH_EXCEPTIONS",
         "output_path": r"E:\runtime\saas_audit_final_20260828.xlsx",
     })
     runner, calls = _runner(tmp_path, _FakeProcess(returncode=0, stdout=stdout))
+    (tmp_path / "exception.json").write_text("{}", encoding="utf-8")
 
     handle = runner.start(
         action_type="force-closeout",
         business_date=BUSINESS_DATE,
-        max_incomplete=20,
         expected_missing_page_price_rows=7,
+        integrity_options={
+            "max_incomplete": 10,
+            "max_missing_price_rows": 0,
+            "max_remote_incomplete": 0,
+            "max_unresolved_remote_tasks": 0,
+            "max_unaccounted_input_rows": 0,
+            "exception_path": str(tmp_path / "exception.json"),
+        },
     )
     _wait_done(handle)
 
     argv = calls[0]["argv"]
     assert "force-finalize" in argv
-    assert "--accept-unresolved-crawl" in argv
-    assert argv[argv.index("--max-incomplete") + 1] == "20"
+    # WP6: the old unconditional --accept-unresolved-crawl is gone; the four
+    # explicit frozen-count limits and the operator exception are passed instead.
+    assert "--accept-unresolved-crawl" not in argv
+    assert argv[argv.index("--max-incomplete") + 1] == "10"
     assert argv[argv.index("--expected-missing-page-price-rows") + 1] == "7"
+    assert argv[argv.index("--max-missing-price-rows") + 1] == "0"
+    assert argv[argv.index("--max-remote-incomplete") + 1] == "0"
+    assert argv[argv.index("--max-unresolved-remote-tasks") + 1] == "0"
+    assert argv[argv.index("--max-unaccounted-input-rows") + 1] == "0"
+    assert argv[argv.index("--missing-price-exception") + 1].endswith("exception.json")
     assert handle.status == "SUCCEEDED"
+    assert handle.outcome["result_code"] == "FINALIZED_WITH_EXCEPTIONS"
     assert handle.outcome["outcome"] == "FORCE_FINALIZED"
 
 

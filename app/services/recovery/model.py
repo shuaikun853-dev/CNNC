@@ -26,7 +26,12 @@ from app.services.recovery.common import RecoveryRejected, _acquire_recovery_lea
 
 
 _TIMEOUT_EXHAUSTION = re.compile(
-    r"^ModelCallRetryExhaustedError\(attempts=(?P<attempts>[1-9][0-9]*),last_cause=TimeoutError\)$"
+    r"^(?:ModelCallRetryExhaustedError\(attempts=(?P<exhaust_attempts>[1-9][0-9]*),"
+    r"last_cause=TimeoutError\)"
+    # WP2 recoverable terminal causes: a late/abandoned-but-parseable provider
+    # response is a bounded technical failure, not permanent manual work.
+    r"|MODEL_LATE_RESPONSE: .*"
+    r"|MODEL_SETTLE_DEADLINE: .*)$"
 )
 
 
@@ -74,16 +79,24 @@ def requeue_model_transient_failures(
                 f"expected exactly {expected_count} terminal MODEL rows, found {len(terminals)}"
             )
         for work in terminals:
-            match = _TIMEOUT_EXHAUSTION.fullmatch(str(work.get("error_text") or ""))
+            error_text = str(work.get("error_text") or "")
+            match = _TIMEOUT_EXHAUSTION.fullmatch(error_text)
+            structured_attempts = (
+                match.group("exhaust_attempts") if match is not None else None
+            )
             if (
                 match is None
-                or int(match.group("attempts")) != expected_attempts
+                or (
+                    structured_attempts is not None
+                    and int(structured_attempts) != expected_attempts
+                )
                 or int(work["attempts"]) != expected_attempts
                 or int(work["retryable"]) != 0
                 or work.get("result_json") is not None
             ):
                 raise RecoveryRejected(
-                    f"stage_work id {work['id']} does not exactly match the authorized timeout evidence"
+                    f"stage_work id {work['id']} does not exactly match the authorized "
+                    "recoverable model-failure evidence"
                 )
 
         token = store.acquire_lease(
@@ -187,16 +200,29 @@ def run_model_recovery(
     try:
         # Validation above completes before the first mutation. The fenced
         # lease then makes every selected transition explicit and durable.
+        # WP2: never silently reset attempts/elapsed evidence.  The operator
+        # recovery consumes exactly one additional claim on top of the recorded
+        # evidence, so repeated recoveries keep an auditable attempt count and
+        # cannot bypass the durable budget by starting from zero each time.
         for work, row in selected:
-            reset = store.requeue_terminal_stage_work(token, int(work["id"]))
+            work_id = int(work["id"])
+            recorded_attempts = int(work["attempts"])
+            recorded_elapsed = float(work["elapsed_seconds"])
+            moved = store.requeue_terminal_model_work_batch_preserving_evidence(
+                token, [work_id]
+            )
+            if len(moved) != 1:
+                raise RecoveryRejected(
+                    f"stage_work id {work_id} could not be explicitly requeued"
+                )
             current = store.claim_stage_work(
                 token,
-                int(reset["id"]),
-                max_attempts=1,
-                max_elapsed_seconds=timeout_seconds,
+                work_id,
+                max_attempts=recorded_attempts + 1,
+                max_elapsed_seconds=recorded_elapsed + timeout_seconds,
             )
             if current is None:
-                raise RecoveryRejected(f"stage_work id {work['id']} could not be claimed")
+                raise RecoveryRejected(f"stage_work id {work_id} could not be claimed")
             claimed.append((current, row))
         store.renew_lease(token, max(60.0, timeout_seconds + 30.0))
         try:
@@ -211,9 +237,9 @@ def run_model_recovery(
                     int(work["id"]),
                     elapsed_seconds=elapsed,
                     error=_safe_error(exc),
-                    retryable=False,
-                    max_attempts=1,
-                    max_elapsed_seconds=timeout_seconds,
+                    retryable=True,
+                    max_attempts=int(work["attempts"]),
+                    max_elapsed_seconds=float(work["elapsed_seconds"]) + timeout_seconds,
                 )
             raise
         for index, (work, _row) in enumerate(claimed):

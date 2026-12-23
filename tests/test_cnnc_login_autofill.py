@@ -3,11 +3,13 @@
 
 - 凭证 seam load_login_credentials：正常 / 文件缺失 / 坏 JSON / 缺字段 /
   空白值 / auto_fill_enabled=false / 顶层非对象 → None；绝不抛异常
-- TRUSTED_LOGIN_ORIGINS：精确白名单 = {"https://sso.cnncecp.com"}
+- TRUSTED_LOGIN_ORIGINS：精确白名单 =
+  {"https://one.cnncecp.com", "https://sso.cnncecp.com"}
 - Origin 门禁（deny-by-default，经 LoginAutofiller.tick 公开路径）：
-  只填 https://sso.cnncecp.com（显式 :443 等价）；第三方域 / 仿冒子域 /
-  http 明文 / about:blank / data: / 端口不同一律跳过，且门禁先于任何
-  字段读取（未过门禁连 frame.evaluate 都不做）
+  只填新门户 one.cnncecp.com 与历史 SSO sso.cnncecp.com（显式 :443
+  等价）；第三方域 / 仿冒子域 / http 明文 / about:blank / data: /
+  端口不同一律跳过，且门禁先于任何字段读取（未过门禁连
+  frame.evaluate 都不做）
 - 填充行为（经 tick）：启发式命中与 fallback、只填空字段、验证码类
   绝不填、DOM 漂移跳过下轮重评、幂等、注入 clock 验证限速、异常吞掉
   （WARN 限次）
@@ -40,8 +42,9 @@ FAKE_USERNAME = "autofill-user"
 FAKE_PASSWORD = "autofill-pass-fake"
 FAKE_CREDS = {"username": FAKE_USERNAME, "password": FAKE_PASSWORD}
 
-# 可信登录表单 Origin（SSO 服务真实所在域）
+# 可信登录表单 Origin（历史 SSO 与 2026-12 新门户）
 TRUSTED_URL = "https://sso.cnncecp.com/esc-sso/login"
+NEW_PORTAL_URL = "https://one.cnncecp.com/cnnc-web/login"
 
 
 # ---------------------------------------------------------------- fake 对象
@@ -269,9 +272,12 @@ def test_load_credentials_never_raises(tmp_path):
 # ---------------------------------------------------------- 工厂 + 白名单
 
 
-def test_trusted_origins_is_exact_sso_whitelist():
-    # 精确白名单：只有 SSO 登录表单真实所在的 origin（证据见模块 docstring）
-    assert TRUSTED_LOGIN_ORIGINS == frozenset({"https://sso.cnncecp.com"})
+def test_trusted_origins_is_exact_portal_whitelist():
+    # 精确白名单：新门户 + 历史 SSO 登录表单所在 origin
+    assert TRUSTED_LOGIN_ORIGINS == frozenset({
+        "https://one.cnncecp.com",
+        "https://sso.cnncecp.com",
+    })
 
 
 def test_create_autofiller_returns_none_and_prints_off(tmp_path, capsys):
@@ -315,6 +321,18 @@ def test_tick_fills_typical_form_on_trusted_origin():
 
     assert frame.calls == [("username", FAKE_USERNAME),
                            ("password", FAKE_PASSWORD)]
+
+
+def test_tick_fills_new_portal_origin():
+    """2026-12 新门户：one.cnncecp.com 的 账号/密码 Ant 输入框也要填充。"""
+    frame = _FakeFrame([
+        _field(placeholder="账号"),
+        _field(type="password", placeholder="密码"),
+    ], url=NEW_PORTAL_URL)
+
+    _make_autofiller().tick(_FakeCtx([_FakePage([frame])]))
+
+    assert frame.calls == [("", FAKE_USERNAME), ("", FAKE_PASSWORD)]
 
 
 def test_tick_trusted_origin_with_explicit_443_is_equivalent():
@@ -620,14 +638,14 @@ def test_tick_skips_all_fields_when_origin_drifts_before_fill(capsys):
     frame = _OriginDriftFrame([
         _field(name="username"),
         _field(type="password", name="password"),
-    ], drifted_url="https://one.cnncecp.com/portal")
+    ], drifted_url="https://evil.example.com/portal")
 
     _make_autofiller().tick(_FakeCtx([_FakePage([frame])]))
 
     assert frame.calls == []
     out = capsys.readouterr().out
     assert "AUTO_FILL：username filled" not in out
-    assert "AUTO_FILL_SKIP origin=https://one.cnncecp.com" in out
+    assert "AUTO_FILL_SKIP origin=https://evil.example.com" in out
 
 
 @pytest.mark.parametrize("live_override", [

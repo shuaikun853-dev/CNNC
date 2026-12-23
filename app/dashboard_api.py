@@ -229,6 +229,86 @@ def dashboard_customer_price(
     return JSONResponse(payload, headers=_NO_STORE)
 
 
+@router.get("/api/live")
+def dashboard_live(request: Request, date: str = Query(default=None)) -> JSONResponse:
+    """Lightweight local-only live facts; no external probe or business write."""
+
+    unknown = set(request.query_params.keys()) - {"date"}
+    if unknown:
+        raise HTTPException(status_code=400, detail={
+            "error_code": "UNKNOWN_QUERY_PARAM",
+            "message": "live 接口只接受 date=YYYY-MM-DD",
+        })
+    business_date = date or _today()
+    if not _valid_business_date(business_date):
+        raise HTTPException(status_code=400, detail={
+            "error_code": "BAD_BUSINESS_DATE",
+            "message": "business_date 必须为合法的 YYYY-MM-DD 日历日期",
+        })
+    from datetime import date as _date, timedelta
+    today_day = _date.fromisoformat(_today())
+    requested = _date.fromisoformat(business_date)
+    if requested > today_day or (today_day - requested).days > 400:
+        raise HTTPException(status_code=400, detail={
+            "error_code": "DATE_OUT_OF_RANGE",
+            "message": "live 日期不得晚于上海今天或超过 400 天前",
+        })
+    try:
+        from app.services.dashboard_live import build_live_payload
+        payload = build_live_payload(business_date)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=503, detail={
+            "error_code": "LIVE_READ_FAILED",
+            "message": "实时投影读取失败，请稍后重试",
+            "type": type(exc).__name__,
+        }) from exc
+    return JSONResponse(payload, headers=_NO_STORE)
+
+
+@router.get("/api/deliveries/{delivery_kind}/{delivery_id}")
+def dashboard_delivery_download(
+    request: Request,
+    delivery_kind: str,
+    delivery_id: str,
+    date: str = Query(default=None),
+) -> Response:
+    """Controlled download by type + opaque ID; bytes are rehashed post-open."""
+
+    unknown = set(request.query_params.keys()) - {"date"}
+    if unknown:
+        raise HTTPException(status_code=400, detail={"error_code": "UNKNOWN_QUERY_PARAM"})
+    business_date = date or _today()
+    if not _valid_business_date(business_date):
+        raise HTTPException(status_code=400, detail={"error_code": "BAD_BUSINESS_DATE"})
+    if delivery_kind not in {"formal", "snapshot"} or len(delivery_id) > 80:
+        raise HTTPException(status_code=404, detail={"error_code": "DELIVERY_NOT_FOUND"})
+    from app.services.audit_deliveries import load_delivery_bytes
+    try:
+        data, verified = load_delivery_bytes(delivery_kind, delivery_id, business_date)
+    except Exception:  # noqa: BLE001 - do not leak paths or internals
+        data, verified = None, {"available": False, "state": "INVALID", "reason_code": "DELIVERY_READ_FAILED"}
+    if data is None:
+        raise HTTPException(status_code=404, detail={
+            "error_code": "DELIVERY_UNAVAILABLE",
+            "reason_code": str(verified.get("reason_code") or "UNAVAILABLE"),
+        })
+    filename = (
+        f"CNNC_formal_{business_date.replace('-', '')}.xlsx"
+        if delivery_kind == "formal"
+        else f"CNNC_snapshot_{business_date.replace('-', '')}.xlsx"
+    )
+    return Response(
+        content=data,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Cache-Control": "no-store",
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Content-Type-Options": "nosniff",
+            "ETag": '"' + str(verified.get("workbook_sha256") or "") + '"',
+        },
+    )
+
+
 # ======================================================================
 # 本机受控操作台:operator-context / guarded POST actions / action 查询
 # ======================================================================
@@ -244,6 +324,16 @@ class _CloseoutBody(BaseModel):
 class _ForceCloseoutBody(_CloseoutBody):
     confirm: bool = False
     expected_missing_page_price_rows: int = Field(ge=0)
+    # WP6: the four frozen-count limits (default 0; never used to legalise a gap)
+    # and the operator missing-price exception authorisation.
+    max_missing_price_rows: int = Field(default=0, ge=0)
+    max_remote_incomplete: int = Field(default=0, ge=0)
+    max_unresolved_remote_tasks: int = Field(default=0, ge=0)
+    max_unaccounted_input_rows: int = Field(default=0, ge=0)
+    exception_path: str | None = None
+    exception_id: str | None = None
+    expected_exception_sha256: str | None = None
+    expected_exception_count: int | None = Field(default=None, ge=0)
 
 
 class _ReexportBody(BaseModel):
@@ -262,13 +352,49 @@ class _RefreshProgressBody(BaseModel):
     business_date: str | None = None
 
 
-def _guard_operator_action(request: Request, expected_action_type: str) -> None:
+class _ImportTokenBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # 不设 max_length：Pydantic 422 会把超长输入回显到 detail.input，
+    # token 属于敏感凭证；长度在端点内手动校验并以 400 返回。
+    token: str = ""
+
+
+class _InstantExportBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    business_date: str | None = None
+    idempotency_key: str = Field(min_length=1, max_length=200)
+    snapshot_requested: bool = False
+
+
+class _LoginStartBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=256)
+
+
+class _LoginRestartBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    attempt_id: str = Field(min_length=8, max_length=128)
+    generation: int = Field(ge=1)
+    idempotency_key: str = Field(min_length=1, max_length=256)
+
+
+class _LoginTargetBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    attempt_id: str = Field(min_length=8, max_length=128)
+    generation: int = Field(ge=1)
+
+
+def _guard_operator_action(
+    request: Request, expected_action_type: str, *,
+    extra_allowed_origins: frozenset[str] = frozenset(),
+) -> None:
     """Local-only, token-bearing guard; must be the first line of every POST.
 
     1. Host header 的 host 名必须属于本机(端口任意;TestClient 的
        testserver/testclient 供本机进程测试)。
     2. Origin 若存在必须同源(scheme http/https 且 host 同上);缺失 Origin
-       的非浏览器本机调用仍放行。
+       的非浏览器本机调用仍放行。少数本机专用入口可显式放行特定
+       chrome-extension:// Origin（如 CNNC token bridge 扩展）。
     3. X-Dashboard-Action-Token 必须等于进程启动时生成的 _ACTION_TOKEN。
     """
     host = urlsplit("//" + (request.headers.get("host") or "")).hostname
@@ -277,7 +403,7 @@ def _guard_operator_action(request: Request, expected_action_type: str) -> None:
             "error_code": "NON_LOCAL_HOST",
             "message": "驾驶舱操作仅允许本机(127.0.0.1/localhost)访问"})
     origin = request.headers.get("origin")
-    if origin:
+    if origin and origin not in extra_allowed_origins:
         parsed = urlsplit(origin)
         if parsed.scheme not in ("http", "https") or \
                 str(parsed.hostname or "").lower() not in _LOOPBACK_HOSTS:
@@ -369,14 +495,66 @@ def dashboard_operator_context() -> JSONResponse:
 @router.post("/api/actions/closeout")
 def dashboard_action_closeout(request: Request, body: _CloseoutBody | None = None) -> JSONResponse:
     _guard_operator_action(request, "closeout")
-    business_date = _resolve_action_body_date(body.business_date if body is not None else None)
-    if not _valid_business_date(business_date):
+    # The old ordinary closeout button must never silently start a long,
+    # production-writing task after this UI has switched to instant snapshots.
+    raise HTTPException(status_code=409, detail={
+        "error_code": "CLOSEOUT_UI_UPDATE_REQUIRED",
+        "message": "请刷新 Dashboard 后使用“立即出表（当前快照）”；强制收口与运维 CLI 保留原入口",
+    })
+
+
+@router.post("/api/instant-exports")
+def dashboard_instant_export(
+    request: Request, body: _InstantExportBody
+) -> JSONResponse:
+    """Synchronous controlled snapshot export; 202 is never success."""
+
+    _guard_operator_action(request, "instant-export")
+    if not body.snapshot_requested:
         raise HTTPException(status_code=400, detail={
-            "error_code": "BAD_BUSINESS_DATE",
-            "message": "business_date 必须为合法的 YYYY-MM-DD 日历日期"})
-    handle = _start_action_or_http_error(
-        action_type="closeout", business_date=business_date)
-    return _accepted_action_response(handle)
+            "error_code": "SNAPSHOT_INTENT_REQUIRED",
+            "message": "必须显式请求当前结果快照",
+        })
+    business_date = body.business_date or _today()
+    if not _valid_business_date(business_date):
+        raise HTTPException(status_code=400, detail={"error_code": "BAD_BUSINESS_DATE"})
+    if business_date != _today():
+        raise HTTPException(status_code=400, detail={
+            "error_code": "ONLY_TODAY_ALLOWED",
+            "message": "立即出表只接受上海今天",
+        })
+    from app.services.instant_audit_export import (
+        InstantExportError, create_instant_snapshot_export,
+    )
+    from app.services.incremental_audit_runtime import DEFAULT_RUNTIME_ROOT
+    try:
+        result = create_instant_snapshot_export(
+            business_date=business_date,
+            runtime_root=DEFAULT_RUNTIME_ROOT,
+            idempotency_key=body.idempotency_key,
+            timeout_seconds=9.5,
+        )
+    except InstantExportError as exc:
+        return JSONResponse(
+            {"ok": False, "error_code": exc.code, "message": str(exc)},
+            status_code=int(exc.status), headers=_NO_STORE,
+        )
+    record = result.get("record") or {}
+    return JSONResponse(
+        {
+            "ok": True,
+            "export_id": result["export_id"],
+            "business_date": result["business_date"],
+            "reused": bool(result.get("reused")),
+            "download_url": result["download_url"],
+            "row_count": record.get("row_count"),
+            "completed_count": record.get("completed_count"),
+            "incomplete_count": record.get("incomplete_count"),
+            "workbook_sha256": record.get("workbook_sha256"),
+            "attention": "当前快照 · 不可审批",
+        },
+        status_code=200, headers=_NO_STORE,
+    )
 
 
 @router.post("/api/actions/force-closeout")
@@ -415,17 +593,46 @@ def dashboard_action_force_closeout(
             "expected": body.expected_missing_page_price_rows,
             "actual": actual,
             "message": "未爬到价格的业务行数已变化,请刷新页面后重新确认"})
-    if actual > FORCE_CLOSEOUT_MISSING_PRICE_LIMIT:
+    if actual > 0 and not body.exception_path:
+        # WP6: any missing-price gap needs an explicit operator-authored
+        # exception; the old hard-coded 30-row cap is gone (it was an arbitrary
+        # business limit that silently accepted gaps).
         raise HTTPException(status_code=409, detail={
-            "error_code": "MISSING_PRICE_LIMIT_EXCEEDED",
+            "error_code": "EXCEPTION_REQUIRED",
             "actual": actual,
-            "limit": FORCE_CLOSEOUT_MISSING_PRICE_LIMIT,
-            "message": "未爬到价格的业务行超过强制收口上限"})
+            "message": "存在缺价行:必须提供业务批准的缺价例外清单(exception_path)后才能强制收口"})
+    if body.exception_path:
+        # The operator must have reviewed the exact exception manifest before
+        # this write action: the previewed SHA-256 (and row count) are locks, not
+        # optional metadata.  Without them the exception could be swapped after
+        # the operator confirmed it.  The CLI validates coverage/snapshot
+        # consistency of the same file; the API refuses to start it unlocked.
+        if not (body.expected_exception_sha256 or body.exception_id):
+            raise HTTPException(status_code=409, detail={
+                "error_code": "EXCEPTION_SHA_REQUIRED",
+                "actual": actual,
+                "message": "提供缺价例外清单时必须同时锁定预览的 SHA-256"})
+        if body.expected_exception_count is None:
+            raise HTTPException(status_code=409, detail={
+                "error_code": "EXCEPTION_COUNT_REQUIRED",
+                "actual": actual,
+                "message": "提供缺价例外清单时必须同时锁定预览的例外条数"})
     handle = _start_action_or_http_error(
         action_type="force-closeout",
         business_date=business_date,
-        max_incomplete=FORCE_CLOSEOUT_MISSING_PRICE_LIMIT,
         expected_missing_page_price_rows=actual,
+        integrity_options={
+            "max_incomplete": 10,
+            "max_remote_incomplete": body.max_remote_incomplete,
+            "max_unresolved_remote_tasks": body.max_unresolved_remote_tasks,
+            "max_unaccounted_input_rows": body.max_unaccounted_input_rows,
+            "max_missing_price_rows": body.max_missing_price_rows,
+            "exception_path": body.exception_path,
+            "expected_exception_sha256": (
+                body.expected_exception_sha256 or body.exception_id
+            ),
+            "expected_exception_count": body.expected_exception_count,
+        },
     )
     return _accepted_action_response(handle)
 
@@ -541,6 +748,11 @@ def dashboard_job_refresh_progress(
 # ======================================================================
 
 _CNNC_LOGIN_THROTTLE_SECONDS = 60.0
+# 本机 CNNC token bridge 扩展（tools/cnnc_token_bridge_extension）的稳定
+# unpacked ID；只对 import-token 入口放行这个 Origin，其他 POST 仍严格同源。
+_TOKEN_IMPORT_EXTENSION_ORIGINS = frozenset({
+    "chrome-extension://igjcjfglbjgdgcgnmcncajdnpnnjiikb",
+})
 # 进程内单例节流:60 秒内只允许启动一次登录浏览器(monotonic 时间戳)。
 _cnnc_login_launched_at: float | None = None
 # 手动 cURL 刷新的独立 60 秒节流计时(与 login 节流互不影响)。
@@ -573,12 +785,131 @@ def _load_curl_refresh_result() -> dict | None:
     return _load_result_artifact(_CURL_REFRESH_RESULT_PATH)
 
 
+def _load_auth_curl_guard() -> dict | None:
+    """Read the persisted daily-cURL-guard business status (explicit, typed).
+
+    The runtime writes ``<run_dir>/auth_curl_guard.json`` (status, needs_attention,
+    checked_at) before tick/finalize/closeout.  Read-only; absent/corrupt -> None.
+    """
+    try:
+        artifact = runtime_paths(_today()).run_dir / "auth_curl_guard.json"
+        if not artifact.is_file():
+            return None
+        loaded = json.loads(artifact.read_text(encoding="utf-8"))
+        return loaded if isinstance(loaded, dict) else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _get_login_coordinator():
+    from app.services.cnnc_login_launcher import default_login_coordinator
+
+    return default_login_coordinator()
+
+
+def _get_login_reminder_coordinator():
+    from app.services.cnnc_login_reminder import LoginReminderCoordinator
+
+    return LoginReminderCoordinator()
+
+
+def _login_sync_evidence(binding) -> bool:
+    """Strictly verify one published manual-login sync against its full task."""
+    from scripts.cnnc_auth_core import CnncAuthProvider, credential_version
+    from scripts.cnnc_auth_refresh import _verify_curl_sync
+    from collections.abc import Mapping
+
+    try:
+        if not isinstance(binding, Mapping):
+            return False
+        attempt_id = binding.get("attempt_id")
+        generation = binding.get("generation")
+        scope_key = binding.get("scope_key")
+        expected_version = binding.get("published_version")
+        if (
+            not isinstance(attempt_id, str)
+            or not attempt_id.strip()
+            or isinstance(generation, bool)
+            or not isinstance(generation, int)
+            or generation < 1
+            or not isinstance(scope_key, str)
+            or not scope_key.strip()
+            or not isinstance(expected_version, str)
+            or not expected_version.strip()
+        ):
+            return False
+        expected_task = {
+            "attempt_id": attempt_id,
+            "generation": generation,
+            "scope_key": scope_key,
+        }
+        provider = CnncAuthProvider()
+        with provider._locked(wait_seconds=1):
+            state = provider._require_readable_state()
+            if credential_version(state) != expected_version:
+                return False
+            token = str(state.get("access_token") or "")
+            if not token:
+                return False
+            expected_digests = provider.curl_sync_digests_for_publish(
+                token,
+                expected_state_version=expected_version,
+                task=expected_task,
+            )
+            expected_paths = {str(Path(path)) for path in provider.curl_files}
+            if (
+                not isinstance(expected_digests, Mapping)
+                or not expected_digests
+                or not expected_paths
+                or set(expected_digests) != expected_paths
+            ):
+                return False
+            synced, failed = _verify_curl_sync(
+                token,
+                provider.curl_files,
+                expected_digests=expected_digests,
+            )
+            return bool(synced) and not failed
+    except Exception:
+        return False
+
+
+def _cnnc_current_credential_version() -> str:
+    try:
+        from scripts.cnnc_auth_core import CnncAuthProvider
+
+        return CnncAuthProvider().current_credential_version()
+    except Exception:  # noqa: BLE001 - unknown version can only fail closed at write
+        return "unreadable"
+
+
+def _login_response(result: dict, *, status_code: int = 202) -> JSONResponse:
+    task = result.get("task") or {}
+    body = dict(result)
+    body.update(
+        {
+            "started": bool(task) and task.get("state") in {
+                "STARTING", "WAITING_USER", "VERIFYING", "COMMITTING",
+            } and not result.get("needs_reconcile"),
+            "attempt_id": task.get("attempt_id"),
+            "generation": task.get("generation"),
+            "login_state": task.get("state"),
+            "job": task,
+        }
+    )
+    return JSONResponse(body, status_code=status_code, headers=_NO_STORE)
+
+
 @router.get("/api/cnnc-auth/status")
 def dashboard_cnnc_auth_status() -> JSONResponse:
     """CNNC 认证只读状态;get_status 纯本地读(state/cURL 文件),无网络副作用。"""
     from scripts.cnnc_auth_core import CnncAuthProvider
     try:
-        payload = CnncAuthProvider().get_status()
+        provider = CnncAuthProvider()
+        payload = provider.get_status()
+        evidence_reader = getattr(provider, "get_auth_evidence", None)
+        if callable(evidence_reader):
+            payload["auth_evidence"] = evidence_reader()
     except Exception as exc:  # 读取失败只降级本面板,不暴露堆栈
         raise HTTPException(status_code=503, detail={
             "error_code": "CNNC_AUTH_STATUS_READ_FAILED",
@@ -590,23 +921,37 @@ def dashboard_cnnc_auth_status() -> JSONResponse:
     curl_refresh = _load_curl_refresh_result()
     if curl_refresh is not None:
         payload["last_curl_refresh"] = curl_refresh
+    payload["daily_curl_guard"] = _load_auth_curl_guard()
+    try:
+        payload["login_task"] = _get_login_coordinator().read_view()
+    except Exception:  # noqa: BLE001 - status remains read-only and fail-closed
+        payload["login_task"] = {
+            "available": False,
+            "corrupted": True,
+            "error_code": "COORDINATOR_STATE_CORRUPT",
+            "task": None,
+        }
+    try:
+        payload["login_reminder"] = _get_login_reminder_coordinator().read_view()
+    except Exception:  # noqa: BLE001 - read-only UI display remains fail-closed
+        payload["login_reminder"] = {
+            "available": False, "corrupted": True,
+            "error_code": "REMINDER_STATE_CORRUPT", "episode": None,
+        }
     return JSONResponse(payload, headers=_NO_STORE)
 
 
 @router.post("/api/cnnc-auth/login")
-def dashboard_cnnc_auth_login(request: Request) -> JSONResponse:
-    """启动登录+自动恢复后台进程(detached;不占 action 槽、不阻塞)。
+def dashboard_cnnc_auth_login(
+    request: Request, body: _LoginStartBody | None = None
+) -> JSONResponse:
+    """Single click entry: attach/foreground the current task or reserve one.
 
-    载荷为 cnnc_auth_refresh.py --login-and-recover:其内部再拉起浏览器 login,
-    人工完成滑块/短信后自动 harvest→换 AT→verify→publish(登录后不自动恢复的
-    review Finding 3 修复),本端点只负责 detached 拉起并立即返回。
+    No process-wide 60-second throttle exists.  A fresh task is launched only
+    after its random attempt/generation/lease is durably reserved.
     """
+
     _guard_operator_action(request, "cnnc-auth-login")
-    # 跨进程 single-flight（2026-09-10 Blocker 3）：真实 --login-and-recover
-    # 进程仍持 OS 锁时直接 409（检查优先于 60 秒节流——节流会随服务重启/时间
-    # 流逝失效，OS 锁不会），绝不叠加拉起第二个恢复进程。inspect 只探活不改
-    # 变运行状态；stale 残留（锁文件在、锁未被持有）不影响启动。锁路径经
-    # scripts.cnnc_auth_refresh 模块属性解析，测试可注入 tmp。
     from app.services.daily_audit_store import ProcessLock
     from scripts.cnnc_auth_refresh import LOGIN_RECOVERY_LOCK_PATH
     lock_info = ProcessLock.inspect(LOGIN_RECOVERY_LOCK_PATH)
@@ -614,41 +959,125 @@ def dashboard_cnnc_auth_login(request: Request) -> JSONResponse:
         # 持有者语义区分文案（owner metadata command 可读回）:cURL 刷新持有
         # → 维护提示;login-and-recover/其他 → 原登录窗口提示。error_code
         # 保持 CNNC_LOGIN_ALREADY_RUNNING 兼容（既有前端/测试不破）。
-        if str(lock_info.get("command") or "") == "curl-refresh":
-            busy_text = "CNNC 认证维护正在进行（cURL 刷新），请先完成当前操作"
-        else:
-            busy_text = "重新登录流程已经在进行中，请完成当前登录窗口"
+        busy_text = (
+            "CNNC 认证维护正在进行（cURL 刷新），请先完成当前操作"
+            if str(lock_info.get("command") or "") == "curl-refresh"
+            else "重新登录流程已经在进行中，请完成当前登录窗口"
+        )
         return JSONResponse(
             {"error": busy_text,
              "error_code": "CNNC_LOGIN_ALREADY_RUNNING",
-             "status_name": "CNNC_LOGIN_ALREADY_RUNNING"},
+             "status_name": "CNNC_LOGIN_ALREADY_RUNNING",
+             "started": False},
             status_code=409, headers=_NO_STORE)
-    global _cnnc_login_launched_at
-    now = time.monotonic()
-    if _cnnc_login_launched_at is not None and \
-            now - _cnnc_login_launched_at < _CNNC_LOGIN_THROTTLE_SECONDS:
-        return JSONResponse(
-            {"error": "登录浏览器已在启动中（60 秒内）"}, status_code=429,
-            headers=_NO_STORE)
-    popen_kwargs: dict = {}
-    if os.name == "nt":  # Windows:脱离本服务进程,不随 dashboard 重启被杀
-        popen_kwargs["creationflags"] = (
-            subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
+    from app.services.cnnc_login_coordinator import (
+        CoordinatorCorrupted, CoordinatorUnavailable, LoginCoordinatorError,
+    )
     try:
-        subprocess.Popen(
-            [sys.executable, str(_ROOT_DIR / "scripts" / "cnnc_auth_refresh.py"),
-             "--login-and-recover"],
-            cwd=str(_ROOT_DIR), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            **popen_kwargs)
-    except OSError as exc:  # FileNotFoundError 等:简讯返回,不暴露堆栈
-        raise HTTPException(status_code=500, detail={
-            "error_code": "CNNC_LOGIN_LAUNCH_FAILED",
-            "message": "登录浏览器启动失败,请稍后重试"}) from exc
-    _cnnc_login_launched_at = now
-    return JSONResponse(
-        {"started": True,
-         "note": "登录浏览器已启动；完成滑块/短信后系统将自动续签并恢复（无需其他操作）"},
-        status_code=202, headers=_NO_STORE)
+        coordinator = _get_login_coordinator()
+        reconciled = coordinator.reconcile_before_manual_login(_login_sync_evidence)
+        if reconciled:
+            return _login_response({**reconciled, "note": "已核实上次登录同步完成，无需重新打开窗口"}, status_code=200)
+        result = coordinator.start_or_attach(
+            origin="dashboard",
+            idempotency_key=(body.idempotency_key if body is not None else None),
+            credential_version_at_start=_cnnc_current_credential_version(),
+        )
+    except CoordinatorCorrupted as exc:
+        return JSONResponse(
+            {"started": False, "error_code": exc.code,
+             "error": "登录任务状态不可读；未启动新任务，请先核对协调者状态"},
+            status_code=503, headers=_NO_STORE)
+    except (CoordinatorUnavailable, LoginCoordinatorError) as exc:
+        if getattr(exc, "code", "") == "LAUNCH_FAILED":
+            return JSONResponse(
+                {"started": False, "error_code": "CNNC_LOGIN_LAUNCH_FAILED",
+                 "error": "登录浏览器启动失败，请稍后重试"},
+                status_code=500, headers=_NO_STORE)
+        return JSONResponse(
+            {"started": False, "error_code": getattr(exc, "code", "LOGIN_COORDINATOR_UNAVAILABLE"),
+             "error": "登录协调器暂时不可用，请稍后重试"},
+            status_code=503, headers=_NO_STORE)
+    task = result.get("task") or {}
+    if result.get("needs_reconcile"):
+        return _login_response(
+            {"error_code": "LOGIN_RECONCILE_REQUIRED",
+             "error": result.get("message") or "上次登录结果待核对，不能自动启动新任务",
+             **result},
+            status_code=409,
+        )
+    result.setdefault(
+        "note",
+        "已请求前置当前登录窗口，等待窗口确认" if result.get("foreground_requested")
+        else ("登录窗口会保持打开；请在独立窗口人工完成登录" if task else "当前无登录任务"),
+    )
+    return _login_response(result, status_code=202)
+
+
+@router.post("/api/cnnc-auth/login/restart")
+def dashboard_cnnc_auth_login_restart(
+    request: Request, body: _LoginRestartBody
+) -> JSONResponse:
+    _guard_operator_action(request, "cnnc-auth-login-restart")
+    from app.services.cnnc_login_coordinator import (
+        CoordinatorCorrupted, CoordinatorUnavailable, IdempotencyConflict,
+        LoginCoordinatorError, RestartForbidden, StaleLoginTask,
+    )
+    try:
+        result = _get_login_coordinator().restart(
+            attempt_id=body.attempt_id,
+            generation=body.generation,
+            idempotency_key=body.idempotency_key,
+            origin="dashboard-restart",
+            credential_version_at_start=_cnnc_current_credential_version(),
+        )
+    except RestartForbidden as exc:
+        return JSONResponse(
+            {"started": False, "error_code": exc.code, "error": str(exc),
+             "task": _get_login_coordinator().read_view().get("task")},
+            status_code=409, headers=_NO_STORE)
+    except (StaleLoginTask, IdempotencyConflict) as exc:
+        return JSONResponse(
+            {"started": False, "error_code": exc.code, "error": str(exc)},
+            status_code=409, headers=_NO_STORE)
+    except CoordinatorCorrupted as exc:
+        return JSONResponse(
+            {"started": False, "error_code": exc.code, "error": str(exc)},
+            status_code=503, headers=_NO_STORE)
+    except (CoordinatorUnavailable, LoginCoordinatorError) as exc:
+        return JSONResponse(
+            {"started": False, "error_code": getattr(exc, "code", "LOGIN_COORDINATOR_UNAVAILABLE"),
+             "error": "登录重开暂时不可用"},
+            status_code=500 if getattr(exc, "code", "") == "LAUNCH_FAILED" else 503,
+            headers=_NO_STORE,
+        )
+    if result.get("restart_pending"):
+        result.setdefault(
+            "note", "已请求取消旧登录窗口；收到释放确认后请用同一幂等键再次确认重开"
+        )
+    return _login_response(result, status_code=202)
+
+
+@router.post("/api/cnnc-auth/login/foreground")
+def dashboard_cnnc_auth_login_foreground(
+    request: Request, body: _LoginTargetBody
+) -> JSONResponse:
+    _guard_operator_action(request, "cnnc-auth-login-foreground")
+    try:
+        result = _get_login_coordinator().request_foreground(
+            body.attempt_id, body.generation
+        )
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(
+            {"foreground_requested": False, "error_code": "LOGIN_COORDINATOR_UNAVAILABLE",
+             "type": type(exc).__name__},
+            status_code=503, headers=_NO_STORE)
+    if not result.get("foreground_requested"):
+        return JSONResponse(
+            {"foreground_requested": False, "error_code": "STALE_LOGIN_TASK",
+             "error": "该登录任务已结束或已不是当前代际"},
+            status_code=409, headers=_NO_STORE)
+    return _login_response(result, status_code=202)
 
 
 @router.post("/api/cnnc-auth/refresh-curl")
@@ -697,6 +1126,84 @@ def dashboard_cnnc_auth_refresh_curl(request: Request) -> JSONResponse:
         {"started": True,
          "note": "正在强制刷新认证并同步 cURL，完成后此处显示结果"},
         status_code=202, headers=_NO_STORE)
+
+
+@router.post("/api/cnnc-auth/import-token")
+def dashboard_cnnc_auth_import_token(
+    request: Request, body: _ImportTokenBody
+) -> JSONResponse:
+    """从用户当前已登录浏览器手动导入 token（不新登录、不弹新窗口）。
+
+    用户在中核门户页 F12 Console 复制 ``document.cookie`` 里的 ``token``，
+    粘贴到 Dashboard；本端点只读验证后发布认证并同步 cURL。token 绝不回显、
+    不写日志。
+    """
+    _guard_operator_action(
+        request, "cnnc-auth-import-token",
+        extra_allowed_origins=_TOKEN_IMPORT_EXTENSION_ORIGINS)
+    token = str(body.token or "").strip()
+    if not token:
+        raise HTTPException(status_code=400, detail={
+            "error_code": "CNNC_TOKEN_EMPTY",
+            "message": "请粘贴当前浏览器里的 token"})
+    if len(token) > 512:
+        raise HTTPException(status_code=400, detail={
+            "error_code": "CNNC_TOKEN_INVALID",
+            "message": "token 过长，请确认粘贴的是当前门户 token"})
+    from app.services.daily_audit_store import ProcessLock
+    if ProcessLock.inspect(_AUTH_MAINTENANCE_LOCK_PATH)["active"]:
+        return JSONResponse(
+            {"error": "CNNC 认证维护正在进行，请先完成当前操作",
+             "error_code": "AUTH_MAINTENANCE_BUSY",
+             "status_name": "AUTH_MAINTENANCE_BUSY"},
+            status_code=409, headers=_NO_STORE)
+    from scripts.cnnc_auth_core import (
+        CnncAuthError, CnncAuthProvider, CnncAuthStatus, classify_auth_status,
+        is_access_token,
+    )
+    if not is_access_token(token):
+        raise HTTPException(status_code=400, detail={
+            "error_code": "CNNC_TOKEN_INVALID",
+            "message": "token 形态不合法，请确认复制的是当前门户的 token"})
+    provider = CnncAuthProvider()
+    try:
+        provider.publish_manual_token(token, source="browser-import")
+    except CnncAuthError as exc:
+        if exc.status == CnncAuthStatus.CURL_SYNC_FAILED:
+            # Token verified + state published; only cURL is stale.  This is a
+            # partial success, NOT a "token 只读验证失败", and it resumes the
+            # normal flow (the operator only needs to补齐 cURL).
+            return JSONResponse(
+                {"imported": True,
+                 "partial": True,
+                 "curl_sync_status": "CURL_SYNC_FAILED",
+                 "note": "Token 已导入并生效；cURL 未全部同步，请点击“刷新 cURL”补齐，无需重新登录"},
+                headers=_NO_STORE)
+        if classify_auth_status(exc.status).transient:
+            # AUTH-03：state 写入/刷新锁等本地基础设施瞬时故障不是 token
+            # 验证失败；保持原有 503 "暂时不可用"语义（旧版裸 OSError 走
+            # 通用 except → 503），不得误导操作员去重新登录。
+            # AUTH-07：复用唯一权威分类（含 WAF 412/浏览器基础设施等），
+            # 不在 dashboard 手写状态集合。
+            raise HTTPException(status_code=503, detail={
+                "error_code": "CNNC_TOKEN_IMPORT_UNAVAILABLE",
+                "message": "认证状态写入/刷新暂时不可用，请稍后重试",
+                "type": exc.status}) from exc
+        # 只报受控文案，绝不把 token 或底层细节回显到页面/日志。
+        raise HTTPException(status_code=400, detail={
+            "error_code": "CNNC_TOKEN_IMPORT_FAILED",
+            "message": "token 只读验证失败；请确认它仍有效且来自当前已登录门户"}) from exc
+    except Exception as exc:  # noqa: BLE001 — 读取/写入异常只降级本端点
+        raise HTTPException(status_code=503, detail={
+            "error_code": "CNNC_TOKEN_IMPORT_UNAVAILABLE",
+            "message": "认证导入暂时不可用，请稍后重试",
+            "type": type(exc).__name__}) from exc
+    return JSONResponse(
+        {"imported": True,
+         "partial": False,
+         "curl_sync_status": getattr(provider, "last_curl_sync_status", "") or "OK",
+         "note": "已导入当前浏览器登录态；cURL 已同步，无需新登录"},
+        headers=_NO_STORE)
 
 
 # ======================================================================

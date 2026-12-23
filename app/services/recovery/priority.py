@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from app.services.daily_audit_store import DailyAuditStore, LeaseToken, ProcessLock
+from app.services.page_price_semantics import remote_post_evidence_confirmed
 from app.services.legacy_zhaoshang_adapter import (
     CnncLegacyZhaoshangAdapter,
     CrawlRequest,
@@ -100,7 +101,7 @@ def run_existing_remote_priority_recovery(
             raise RecoveryRejected(
                 f"remote job id {remote_job_id} state changed: {job['state']}"
             )
-        if not int(job["post_attempted"]):
+        if not remote_post_evidence_confirmed(job):
             raise RecoveryRejected("priority recovery requires durable POST evidence")
         if str(job.get("remote_identity") or "").strip() != expected_identity:
             raise RecoveryRejected("remote identity does not exactly match durable state")
@@ -275,7 +276,7 @@ def run_existing_remote_priority_zero_rows_recovery(
             raise RecoveryRejected(
                 f"remote job id {remote_job_id} state changed: {job['state']}"
             )
-        if not int(job["post_attempted"]):
+        if not remote_post_evidence_confirmed(job):
             raise RecoveryRejected("zero-rows priority recovery requires durable POST evidence")
         if str(job.get("remote_identity") or "").strip() != expected_identity:
             raise RecoveryRejected("remote identity does not exactly match durable state")

@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 import subprocess
 import sys
+from pathlib import Path
 
 import openpyxl
 import pytest
@@ -226,6 +227,8 @@ def test_apply_stbchina_results_keeps_only_numeric_comment_counts():
 
 
 def test_fixed_entrypoint_exposes_opt_in_stb_and_db_env_options():
+    if not Path(r"E:\.A中核运维\cnnc_same_product_import").is_dir():
+        pytest.skip("external same-product package is installed on the production host only")
     result = subprocess.run(
         [sys.executable, "scripts/process_monitor_no_push_zhaoshang.py", "--help"],
         capture_output=True,

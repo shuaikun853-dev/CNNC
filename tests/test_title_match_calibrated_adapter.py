@@ -151,16 +151,31 @@ def test_runtime_preserves_raw_only_for_audited_calibrated_results(configured, m
     assert 'raw_response' not in _persistable_model_result(historical)
 
 
-def test_calibrated_runtime_defaults_are_single_pair_and_twelve_workers(monkeypatch, tmp_path):
+def test_calibrated_runtime_defaults_are_single_pair_and_the_candidate_ceiling(monkeypatch, tmp_path):
+    import pytest
+
     from app.services import incremental_audit_runtime as runtime
 
     monkeypatch.setattr(runtime, '_read_model_runtime_tuning', lambda path=None: {})
     assert runtime._runtime_model_batch_size() == 1
-    assert runtime._runtime_model_max_concurrency() == 12
+    assert runtime._runtime_model_max_concurrency() == 256
+    # WP2: the hard ceiling is authoritative.  A tuning value may LOWER it but
+    # may never bypass it; an out-of-range value fails loudly at startup instead
+    # of being silently clamped.
     monkeypatch.setattr(runtime, '_read_model_runtime_tuning', lambda path=None:
-                        {'TITLE_MATCH_MODEL_INCREMENTAL_BATCH_SIZE': '10', 'TITLE_MATCH_MODEL_MAX_CONCURRENCY': '99'})
-    assert runtime._runtime_model_batch_size() == 1
-    assert runtime._runtime_model_max_concurrency() == 12
+                        {'TITLE_MATCH_MODEL_INCREMENTAL_BATCH_SIZE': '10'})
+    assert runtime._runtime_model_batch_size() == 1  # still one target per request
+    monkeypatch.setattr(runtime, '_read_model_runtime_tuning', lambda path=None:
+                        {'TITLE_MATCH_MODEL_MAX_CONCURRENCY': '8'})
+    assert runtime._runtime_model_max_concurrency() == 8
+    monkeypatch.setattr(runtime, '_read_model_runtime_tuning', lambda path=None:
+                        {'TITLE_MATCH_MODEL_MAX_CONCURRENCY': '257'})
+    with pytest.raises(runtime.RuntimeConfigurationError):
+        runtime._runtime_model_max_concurrency()
+    monkeypatch.setattr(runtime, '_read_model_runtime_tuning', lambda path=None:
+                        {'TITLE_MATCH_MODEL_MAX_CONCURRENCY': '0'})
+    with pytest.raises(runtime.RuntimeConfigurationError):
+        runtime._runtime_model_max_concurrency()
 
 
 def test_calibrated_work01_defaults_are_single_pair_and_four_workers(monkeypatch):

@@ -159,10 +159,18 @@
     // 首个成功 summary 即完成 summary 侧 hydration;writer 权威先于 overlay 计算,
     // closeoutRunning 覆盖必须施加在每次 summary 重渲上(5s 重刷不打回"○ 等待")。
     closeoutSummarySeen = true;
-    if (p.status && p.status.business_date) businessDate = String(p.status.business_date);
+    if (p.status && p.status.business_date) {
+      const priorDate = businessDate;
+      businessDate = String(p.status.business_date);
+      if (priorDate !== businessDate && typeof liveSync !== "undefined") {
+        liveSync.setDate();
+        if (priorDate) { sfNextDue = 0; sfPoller.run(); }
+      }
+    }
     closeoutWriterRunning = isCloseoutWriter(p.status && p.status.production_writer);
     renderHero(p.overall); renderAttention(p.overall.attention);
     renderStages(applyCloseoutRunningOverlay(p.overall.stages, { closeoutRunning: closeoutUIRunning() }));
+    renderPerf(p.performance);
     renderZs(p.overall.zs_summary);
     renderLocalFallback(p.local_fallback);
     renderCustomerPrice(p.customer_price);
@@ -628,7 +636,7 @@
       return { "X-Dashboard-Action-Token": token, "Content-Type": "application/json" };
     }
     function errorCode(json) {
-      return (json && json.detail && json.detail.error_code) || null;
+      return (json && (json.error_code || (json.detail && json.detail.error_code))) || null;
     }
     function httpError(res) {
       const status = res ? Number(res.status) : 0;
@@ -916,6 +924,7 @@
     // 无需 token;操作台不可用也应显示正在收口)两条路径都要查一次。
     refreshCloseoutActions();
     updateDrawerButtons();
+    updateInstantExportUI();
   }
 
   // ---- 收口进行中(closeoutRunning)统一权威:拒绝猜测 ----
@@ -1271,8 +1280,12 @@
 
     const cnncLoginBtn = $("#cnnc-auth-login");
     if (cnncLoginBtn) cnncLoginBtn.addEventListener("click", cnncAuthLogin);
+    const cnncRestartLoginBtn = $("#cnnc-auth-login-restart");
+    if (cnncRestartLoginBtn) cnncRestartLoginBtn.addEventListener("click", cnncRestartLogin);
     const cnncRefreshCurlBtn = $("#cnnc-auth-refresh-curl");
     if (cnncRefreshCurlBtn) cnncRefreshCurlBtn.addEventListener("click", cnncRefreshCurl);
+    const cnncImportBtn = $("#cnnc-auth-import");
+    if (cnncImportBtn) cnncImportBtn.addEventListener("click", cnncImportToken);
   }
   function renderTech(status) {
     $("#tech pre").textContent = JSON.stringify(status, null, 2);
@@ -1283,8 +1296,10 @@
   // hidden 停止,回前台立即补刷;与 summary 的 ETag/304 生命周期完全解耦。
   // 服务端仍有 ≥60s cache 与 ≥30s 强刷限流,绝不形成 5 秒级生产 DB 轮询。
   const SF_POLL_INTERVAL_MS = 60000;
-  const SF_FETCH_MIN_INTERVAL_MS = 55000;   // 双保险:即便轮询器被密集触发也不打接口
-  let sfLastFetchAt = 0, sfInFlight = false;
+  let sfNextDue = 0, sfInFlight = false;
+  function sfDelayMs(due, now) {
+    return due ? Math.max(1000, due - now) : SF_POLL_INTERVAL_MS;
+  }
 
   function createSaasFlowPoller(deps) {
     const st = { timer: null, inFlight: false };
@@ -1375,22 +1390,27 @@
   async function fetchSaasFlow(force) {
     if (sfInFlight) return;
     const now = Date.now();
-    if (!force && now - sfLastFetchAt < SF_FETCH_MIN_INTERVAL_MS) return;
+    if (!force && now < sfNextDue) return;
     sfInFlight = true;
-    sfLastFetchAt = now;
+    const day = businessDate || requestedBusinessDate;
+    sfNextDue = now + SF_POLL_INTERVAL_MS;
     try {
       const url = datedApiPath(
         force ? "/dashboard/api/saas-flow?refresh=1" : "/dashboard/api/saas-flow",
         businessDate || requestedBusinessDate);
       const res = await fetch(url);
       if (!res.ok) throw new Error("HTTP " + res.status);
-      renderSaasFlow(await res.json());
+      const payload = await res.json();
+      if (day !== (businessDate || requestedBusinessDate)) { sfNextDue = Date.now(); return; }
+      sfNextDue = Date.now() + Math.max(1000, Number(payload.next_refresh_ms) || SF_POLL_INTERVAL_MS);
+      renderSaasFlow(payload);
       void fetchCustomerSaasCoverage();
     } catch (e) {
       const notice = $("#sf-notice");
       if (notice) notice.textContent = "SaaS 链路诊断请求失败,稍后自动重试;主看板不受影响。";
     } finally {
       sfInFlight = false;
+      if (force) sfPoller.schedule();
     }
   }
 
@@ -1399,7 +1419,7 @@
     visible: () => document.visibilityState === "visible",
     setTimeout: (fn, ms) => setTimeout(fn, ms),
     clearTimeout: (t) => clearTimeout(t),
-    intervalMs: SF_POLL_INTERVAL_MS,
+    get intervalMs() { return sfDelayMs(sfNextDue, Date.now()); },
   });
 
   // R2 Central Bypass:crawl1 链改为 task→推送→回调证据;central 状态已退役。
@@ -1594,14 +1614,70 @@
   const CNNC_STATUS_LABELS = {
     CNNC_AUTH_OK: "正常",
     CNNC_AUTH_REFRESHED: "正常（已自动续签）",
-    SSO_LOGIN_REQUIRED: "⚠ 中核 SSO 已失效，需要重新登录",
+    SSO_LOGIN_REQUIRED: "⚠ 中核登录态已失效，需要重新登录",
     CNNC_AUTH_REFRESH_IN_PROGRESS: "正在续签",
     AUTH_REFRESH_DEADLINE_EXCEEDED: "续签超时（业务预算内未完成）",
     CNNC_WAF_CONTEXT_STALE: "WAF 安全层拦截（非登录失效）",
     LOGIN_RECOVERY_FAILED: "恢复失败（查看错误信息）",
+    OC_NOT_CAPTURED: "⚠ 登录态失效（旧刷新失败），需要重新登录",
+    AT_VERIFY_FAILED: "⚠ 登录态验证失败，需要重新登录",
+    AUTH_RETRY_FAILED: "⚠ 认证请求失败，请重试或重新登录",
   };
   function cnncStatusText(p) {
     return CNNC_STATUS_LABELS[p.status] || ("异常：" + p.status);
+  }
+  const CNNC_LOGIN_TASK_LABELS = {
+    STARTING: "启动独立登录窗口…",
+    WAITING_USER: "等待你在独立窗口人工登录",
+    VERIFYING: "正在验证本次人工登录",
+    COMMITTING: "正在提交凭证（提交中不可重开）",
+    SUCCEEDED: "登录并同步完成",
+    FAILED: "登录未完成，可查看原因后重试",
+    CANCELLED: "登录任务已取消",
+    PARTIAL: "凭证已生效，但 cURL 未全部同步；请勿盲重试",
+    OUTCOME_UNKNOWN: "登录结果待核对，不会自动重发",
+  };
+  function cnncLoginTaskView(p) {
+    const holder = p && p.login_task;
+    if (!holder) return { text: "", active: false, canRestart: false, state: "" };
+    if (holder.available === false || holder.corrupted) {
+      return { text: "登录任务状态不可读；不会自动启动新任务", active: false, canRestart: false, state: "CORRUPT" };
+    }
+    const task = holder.task;
+    if (!task) return { text: "", active: false, canRestart: false, state: "" };
+    const state = String(task.state || "");
+    const active = ["STARTING", "WAITING_USER", "VERIFYING", "COMMITTING"].includes(state);
+    const canRestart = ["WAITING_USER", "VERIFYING", "FAILED", "CANCELLED"].includes(state);
+    const bits = ["登录任务：" + (CNNC_LOGIN_TASK_LABELS[state] || state)];
+    if (task.attempt_id) bits.push("第 " + String(task.generation || "?") + " 代");
+    if (task.reason || task.result_category) bits.push(String(task.reason || task.result_category));
+    if (state === "WAITING_USER" && task.foreground_result === "FOREGROUND_FAILED") {
+      bits.push("前置窗口失败，可明确重开");
+    }
+    return { text: bits.join(" · "), active: Boolean(active && task.live), canRestart, state };
+  }
+  function cnncReminderView(p) {
+    const r = p && p.login_reminder;
+    if (!r) return "";
+    if (r.available === false || r.corrupted) {
+      return "失效提醒状态不可读；不会重复弹窗，请人工核对登录态";
+    }
+    const ep = r.episode;
+    if (!ep) {
+      const cls = r.last_observation && r.last_observation.classification;
+      return cls === "indeterminate" ? "登录态证据不足：未知" : "";
+    }
+    const state = String(ep.state || "");
+    const display = String(ep.display_outcome || "");
+    if (display === "UNKNOWN" || (state === "CLAIMED" && display === "AWAITING_RECEIPT")) {
+      return "登录失效提醒展示结果未知；同一事件不会重复弹窗，请查看登录任务";
+    }
+    if (state === "SNOOZED") return "已稍后处理：本次失效不再提醒";
+    if (state === "LOGIN_STARTED") return "已通过提醒发起重新登录";
+    if (state === "SHOWN") return "已显示原生登录失效提醒";
+    if (state === "PENDING") return "等待显示原生登录失效提醒";
+    if (state === "RESOLVED") return "登录态已由新的健康证据确认恢复";
+    return "";
   }
   // 纯函数 seam(离线单测,不触碰 DOM):登录区视图模型。
   // manualRecoveryText 由 last_manual_recovery 工件(后端 /api/cnnc-auth/status
@@ -1653,6 +1729,8 @@
       autoExpand: Boolean(p && p.login_required),
       manualRecoveryText,
       curlRefreshText,
+      loginTask: cnncLoginTaskView(p),
+      reminderText: cnncReminderView(p),
     };
   }
   function renderCnncAuth(p) {
@@ -1670,14 +1748,22 @@
       const metaBits = [];
       if (view.manualRecoveryText) metaBits.push(view.manualRecoveryText);
       if (view.curlRefreshText) metaBits.push(view.curlRefreshText);
+      if (view.loginTask.text) metaBits.push(view.loginTask.text);
+      if (view.reminderText) metaBits.push(view.reminderText);
       if (p.last_error) metaBits.push("最近错误：" + p.last_error);
       meta.textContent = metaBits.join(" ｜ ");
+    }
+    const restartBtn = $("#cnnc-auth-login-restart");
+    if (restartBtn) {
+      restartBtn.style.display = view.loginTask.canRestart ? "" : "none";
+      restartBtn.disabled = !view.loginTask.canRestart;
     }
     // 重新登录入口常驻(2026-09-10):login_required 只决定警告与自动展开,
     // 不决定按钮存在性——认证正常也可主动点。details 只开不关:正常状态
     // 绝不强制展开/收起,不重置用户操作。
     const d = $("#cnnc-auth");
     if (d && view.autoExpand && !d.open) d.open = true;
+    if (view.loginTask.active) scheduleCnncLoginFastPoll(1000);
   }
   // Bug2B:fetch 必须有超时——永久 pending 的响应曾让 inFlight 永真、轮询链死亡。
   // fetcher 做成可注入 factory(tests/js 用 fake clock 驱动超时行为),失败文案逐字保留。
@@ -1690,7 +1776,7 @@
       clearTimeout: (t) => clearTimeout(t),
     };
     const timeoutMs = deps.timeoutMs == null ? CNNC_FETCH_TIMEOUT_MS : Number(deps.timeoutMs);
-    const st = { inFlight: false };
+    const st = { inFlight: false, lastPayload: null };
     async function run() {
       if (st.inFlight) return;
       st.inFlight = true;
@@ -1699,7 +1785,8 @@
       try {
         const res = await fetchImpl("/dashboard/api/cnnc-auth/status", { signal: abort.signal });
         if (!res.ok) throw new Error("HTTP " + res.status);
-        renderCnncAuth(await res.json());
+        st.lastPayload = await res.json();
+        renderCnncAuth(st.lastPayload);
       } catch (e) {
         const chips = $("#cnnc-auth-chips");
         if (chips) chips.textContent = "状态 — · CNNC 认证状态读取失败，稍后自动重试";
@@ -1711,6 +1798,17 @@
     return { run, state: st };
   }
   const cnncAuthFetcher = createCnncAuthFetcher({});
+  let cnncLoginFastTimer = null;
+  function scheduleCnncLoginFastPoll(delayMs) {
+    if (typeof document !== "undefined" && document.visibilityState && document.visibilityState !== "visible") return;
+    if (cnncLoginFastTimer !== null) return;
+    cnncLoginFastTimer = setTimeout(async () => {
+      cnncLoginFastTimer = null;
+      await cnncAuthFetcher.run();
+      const payload = cnncAuthFetcher.state && cnncAuthFetcher.state.lastPayload;
+      if (cnncLoginTaskView(payload).active) scheduleCnncLoginFastPoll(1000);
+    }, delayMs == null ? 1000 : delayMs);
+  }
   const cnncPoller = createSaasFlowPoller({
     poll: () => cnncAuthFetcher.run(),
     visible: () => document.visibilityState === "visible",
@@ -1724,7 +1822,13 @@
   // HTTP_409,故 status/code 双判)/429 60 秒节流/其他失败(code 优先,兜底
   // HTTP status,与既有通用文案同形)。
   function cnncLoginNoticeText(error) {
-    if (error && (error.status === 409 || error.code === "CNNC_LOGIN_ALREADY_RUNNING")) {
+    if (error && (error.code === "LOGIN_RECONCILE_REQUIRED" || error.code === "RECONCILE_REQUIRED")) {
+      return "上次登录结果仍需核对，未自动重开；请查看任务状态与凭证同步证据。";
+    }
+    if (error && (error.code === "COMMITTING_CANNOT_RESTART" || error.code === "STALE_LOGIN_TASK")) {
+      return "该登录任务正在提交、已结束或已不是当前代际，不能重开。";
+    }
+    if (error && (error.code === "CNNC_LOGIN_ALREADY_RUNNING" || (error.status === 409 && error.code === "HTTP_409"))) {
       return "重新登录流程已经在进行中，请完成当前登录窗口";
     }
     if (error && error.status === 429) {
@@ -1742,16 +1846,65 @@
     setBtnLoading(btn, true, "正在启动登录浏览器…");
     if (notice) notice.textContent = "";
     try {
-      const res = await client.refresh("/dashboard/api/cnnc-auth/login", {});
+      const idem = "ui-login-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
+      const res = await client.refresh("/dashboard/api/cnnc-auth/login", { idempotency_key: idem });
       if (res.error) {
         if (notice) notice.textContent = cnncLoginNoticeText(res.error);
         return;
       }
-      if (notice) notice.textContent = (res && res.note) || "登录浏览器已启动，完成滑块/短信后系统自动恢复。";
+      if (notice) notice.textContent = (res && res.note) || "已创建或前置当前登录任务。";
+      await cnncAuthFetcher.run();
+      scheduleCnncLoginFastPoll(900);
     } catch (e) {
       if (notice) notice.textContent = "登录请求失败，请稍后重试。";
     } finally {
       setBtnLoading(btn, false, null, "重新登录");
+    }
+  }
+
+  let cnncPendingRestart = null;
+  async function cnncRestartLogin() {
+    const btn = $("#cnnc-auth-login-restart");
+    const notice = $("#cnnc-auth-notice");
+    const client = getActionClient();
+    const payload = cnncAuthFetcher.state && cnncAuthFetcher.state.lastPayload;
+    const task = payload && payload.login_task && payload.login_task.task;
+    if (!client || !task) {
+      if (notice) notice.textContent = "当前没有可重开的登录任务。";
+      return;
+    }
+    const target = cnncPendingRestart;
+    if (!target || target.attempt_id !== task.attempt_id || target.generation !== task.generation) {
+      // The dedicated button is itself the explicit restart intent.  No native
+      // browser confirm is used; the first POST carries the exact target
+      // attempt/generation and idempotency key.
+      cnncPendingRestart = {
+        attempt_id: task.attempt_id,
+        generation: task.generation,
+        idempotency_key: "ui-restart-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2),
+      };
+    }
+    if (btn) setBtnLoading(btn, true, "正在请求重开…");
+    try {
+      const res = await client.refresh("/dashboard/api/cnnc-auth/login/restart", cnncPendingRestart);
+      if (res.error) {
+        cnncPendingRestart = null;
+        if (notice) notice.textContent = cnncLoginNoticeText(res.error);
+        return;
+      }
+      if (res.restart_pending) {
+        if (notice) notice.textContent = (res && res.note) || "已请求取消旧窗口，收到释放确认后继续重开。";
+        setTimeout(() => { if (cnncPendingRestart) cnncRestartLogin(); }, 900);
+        return;
+      }
+      cnncPendingRestart = null;
+      if (notice) notice.textContent = "已创建新的独立登录窗口；旧窗口与旧代际结果不会再写入。";
+      await cnncAuthFetcher.run();
+      scheduleCnncLoginFastPoll(900);
+    } catch (e) {
+      if (notice) notice.textContent = "重开请求失败，请稍后重试。";
+    } finally {
+      if (btn) setBtnLoading(btn, false, null, "明确重开新窗口");
     }
   }
 
@@ -1792,6 +1945,44 @@
       setBtnLoading(btn, false, null, "刷新 cURL");
     }
   }
+
+  // 从用户当前已登录浏览器导入 token（不新登录、不弹新窗口）。
+  // 只把用户粘贴的值原样 POST 给本机受控端点；不写 console、不回显。
+  async function cnncImportToken() {
+    const btn = $("#cnnc-auth-import");
+    const input = $("#cnnc-auth-token-input");
+    const notice = $("#cnnc-auth-notice");
+    if (!btn || btn.disabled) return;
+    const token = String((input && input.value) || "").trim();
+    if (!token) {
+      if (notice) notice.textContent = "请先粘贴当前浏览器里的 token。";
+      return;
+    }
+    const client = getActionClient();
+    if (!client) {
+      if (notice) notice.textContent = "操作台不可用，无法导入登录态。";
+      return;
+    }
+    setBtnLoading(btn, true, "正在验证…");
+    if (notice) notice.textContent = "";
+    try {
+      const res = await client.refresh(
+        "/dashboard/api/cnnc-auth/import-token", { token });
+      if (res.error) {
+        if (notice) notice.textContent =
+          "token 导入失败；请确认它来自当前已登录门户且仍有效。";
+        return;
+      }
+      if (input) input.value = "";
+      if (notice) notice.textContent = (res && res.note) || "当前浏览器登录态已导入。";
+      cnncAuthFetcher.run();
+    } catch (e) {
+      if (notice) notice.textContent = "token 导入请求失败，请稍后重试。";
+    } finally {
+      setBtnLoading(btn, false, null, "导入当前登录态");
+    }
+  }
+
 
   // ---- 生产运行版本(Production Deployment Identity;只读 60s 轮询,与主看板解耦) ----
   const PI_POLL_INTERVAL_MS = 60000;
@@ -1916,15 +2107,283 @@
     intervalMs: PI_POLL_INTERVAL_MS,
   });
 
+  // ---- v1.3 live local facts: independent ~3s poller, generation/date fences ----
+  function createLiveSyncController(deps) {
+    const timers = deps.timers || {
+      setTimeout: (fn, ms) => setTimeout(fn, ms),
+      clearTimeout: (t) => clearTimeout(t),
+    };
+    const nowMs = deps.nowMs || (() => Date.now());
+    const visible = deps.visible || (() => true);
+    const currentDate = deps.currentDate || (() => "");
+    const timeoutMs = deps.timeoutMs == null ? 2500 : Number(deps.timeoutMs);
+    const st = {
+      generation: 0, dateKey: "", seq: 0, appliedSeq: 0, inFlight: false,
+      controller: null, timer: null, coalesced: false, failures: 0,
+      latest: null, lastSuccessAt: 0, lastSyncAt: 0, offline: false, error: null,
+    };
+    function clearTimer() {
+      if (st.timer !== null) { timers.clearTimeout(st.timer); st.timer = null; }
+    }
+    function schedule(ms) {
+      clearTimer();
+      if (!visible() || deps.stopped) return false;
+      st.timer = timers.setTimeout(() => { st.timer = null; run("poll"); }, Math.max(0, ms));
+      return true;
+    }
+    async function run(reason) {
+      if (deps.stopped) return { stopped: true };
+      const key = String(currentDate() || "");
+      if (key !== st.dateKey) {
+        st.dateKey = key;
+        st.generation += 1;
+        st.appliedSeq = 0;
+        st.latest = null;
+        st.lastSuccessAt = 0;
+        st.failures = 0;
+        st.offline = false;
+        st.error = null;
+        if (st.controller) st.controller.abort();
+        st.inFlight = false;
+        st.controller = null;
+      }
+      if (!visible()) return { skipped: "hidden" };
+      if (st.inFlight) { st.coalesced = true; return { coalesced: true }; }
+      clearTimer();
+      st.inFlight = true;
+      st.coalesced = false;
+      const gen = st.generation;
+      const seq = ++st.seq;
+      const ac = new AbortController();
+      st.controller = ac;
+      const timer = timers.setTimeout(() => ac.abort(), timeoutMs);
+      try {
+        const res = await deps.fetchLive(key, { signal: ac.signal });
+        if (gen !== st.generation || seq !== st.seq || key !== String(currentDate() || "")) {
+          return { ignored: true };
+        }
+        if (res && res.status === 304) {
+          // Not modified updates only connection evidence; cached facts/timestamps stay put.
+          st.lastSyncAt = nowMs();
+          st.offline = false;
+          if (deps.onConnection) deps.onConnection(st);
+          return { notModified: true };
+        }
+        if (!res || res.status !== 200) throw new Error("HTTP " + (res && res.status));
+        const payload = await res.json();
+        if (gen !== st.generation || seq !== st.seq || key !== String(currentDate() || "")) {
+          return { ignored: true };
+        }
+        st.appliedSeq = seq;
+        st.latest = payload;
+        st.lastSuccessAt = nowMs();
+        st.lastSyncAt = st.lastSuccessAt;
+        st.offline = false;
+        st.error = null;
+        st.failures = 0;
+        if (deps.onData) deps.onData(payload, st, reason || "poll");
+        return { ok: true };
+      } catch (err) {
+        if (gen !== st.generation || seq !== st.seq || key !== String(currentDate() || "")) {
+          return { ignored: true };
+        }
+        st.failures += 1;
+        st.offline = true;
+        st.error = (err && err.name === "AbortError") ? "TIMEOUT" : "READ_FAILED";
+        if (deps.onError) deps.onError(err, st);
+        return { error: true };
+      } finally {
+        timers.clearTimeout(timer);
+        if (gen === st.generation && seq === st.seq) {
+          st.inFlight = false;
+          st.controller = null;
+          if (st.coalesced) {
+            st.coalesced = false;
+            timers.setTimeout(() => run("coalesced"), 0);
+          } else if (st.offline) {
+            schedule(Math.min(10000, 1000 * Math.pow(2, Math.min(st.failures - 1, 4))));
+          } else {
+            const next = Number((st.latest && st.latest.next_poll_ms) || 3000);
+            schedule(Math.max(1000, Number.isFinite(next) ? next : 3000));
+          }
+        }
+      }
+    }
+    function wake(reason) {
+      if (deps.stopped) return { stopped: true };
+      if (st.inFlight) { st.coalesced = true; return { coalesced: true }; }
+      clearTimer();
+      if (visible()) return run(reason || "wake");
+      return { skipped: "hidden" };
+    }
+    function onHidden() { clearTimer(); }
+    function stop() { deps.stopped = true; clearTimer(); if (st.controller) st.controller.abort(); }
+    return {
+      run, wake, onHidden, onVisible: () => wake("visible"), onFocus: () => wake("focus"),
+      onOnline: () => wake("online"), onPageshow: () => wake("pageshow"), stop,
+      setDate: () => wake("date-change"), state: st, _run: run,
+    };
+  }
+
+  function liveFactsView(payload, meta) {
+    const p = payload || {};
+    const gw = p.growth_watch || {};
+    const invalid = Boolean(meta && meta.invalid);
+    let growthText = String(gw.text || "客户增长证据不足：未知");
+    let tone = gw.state === "STALLED" ? "warn" : (gw.state === "NORMAL" ? "ok" : "unknown");
+    if (invalid) {
+      growthText = "数据已过期：连接中断或读取失败，无法判断客户增长";
+      tone = "stale";
+    }
+    const customer = p.customer || {};
+    const saas = p.saas || {};
+    const customerText = customer.available
+      ? ("客户 " + customer.count + "（观察 " + fmtShanghaiDateTime(customer.observed_at) + "）")
+      : "客户 —（" + (customer.reason_code || "暂无可用观察") + "）";
+    const saasText = saas.available
+      ? ("SaaS " + saas.count + "（观察 " + fmtShanghaiDateTime(saas.observed_at) + "）")
+      : "SaaS —（" + (saas.reason_code || "暂无观察") + "）";
+    const close = p.closeout || {};
+    const w = p.writer || {};
+    let detail = (invalid ? "最后可信数据：" : "") + customerText + " · " + saasText +
+      " · 阶段 " + (close.state || "未知") + (w.active ? (" · writer " + (w.command || "运行中")) : " · writer 空闲");
+    if (invalid && p.server_time) detail += " · 最后成功服务时间 " + fmtShanghaiDateTime(p.server_time);
+    const d = p.delivery || {};
+    const f = d.final || {};
+    const s = d.snapshot || {};
+    let filesText = f.available
+      ? ("正式表：已校验 FINALIZED/冻结/登记/清单/文件哈希 · " + String(f.mode || "normal") + (f.attention ? (" · 注意 " + f.attention) : ""))
+      : ("正式表：" + (f.available === false ? (f.state || "不可用") : "尚未生成"));
+    filesText += " ｜ 快照：" + (s.available ? ("已验证 " + String(s.row_count == null ? "?" : s.row_count) + " 行") : (s.state === "NONE" ? "尚无" : String(s.reason_code || "不可用")));
+    const h = p.handoff || {};
+    if (h.state && h.state !== "NONE") {
+      filesText += " ｜ 18点交接：" + h.state + (h.reason_code ? ("（" + h.reason_code + "）") : "");
+      if (h.manual_action_required) {
+        filesText += " · 需人工处理" + (h.next_action ? ("：" + String(h.next_action)) : "");
+      }
+    }
+    return {
+      growthText, tone, detail, filesText,
+      finalUrl: f.available && f.delivery_id ? ("/dashboard/api/deliveries/formal/" + encodeURIComponent(f.delivery_id) + "?date=" + encodeURIComponent(p.business_date || "")) : "",
+      snapshotUrl: s.available && s.delivery_id ? ("/dashboard/api/deliveries/snapshot/" + encodeURIComponent(s.delivery_id) + "?date=" + encodeURIComponent(p.business_date || "")) : "",
+      hasFinal: Boolean(f.available), hasSnapshot: Boolean(s.available),
+    };
+  }
+
+  function renderLiveFacts(payload, meta) {
+    const view = liveFactsView(payload, meta);
+    const growth = $("#live-growth");
+    if (growth) {
+      growth.textContent = view.growthText;
+      growth.className = "live-growth tone-" + view.tone;
+    }
+    const detail = $("#live-facts-detail");
+    if (detail) detail.textContent = view.detail;
+    const files = $("#live-files");
+    if (files) files.textContent = view.filesText;
+    const conn = $("#live-conn");
+    if (conn) {
+      conn.textContent = meta && meta.invalid
+        ? "⚠ 连接失败，显示已失效"
+        : ("连接正常 · " + fmtShanghaiDateTime(payload && payload.server_time));
+    }
+    const finalLink = $("#live-final-download");
+    if (finalLink) {
+      finalLink.style.display = view.hasFinal ? "" : "none";
+      if (view.hasFinal) finalLink.setAttribute("href", view.finalUrl);
+    }
+    const snapLink = $("#live-snapshot-download");
+    if (snapLink) {
+      snapLink.style.display = view.hasSnapshot ? "" : "none";
+      if (view.hasSnapshot) snapLink.setAttribute("href", view.snapshotUrl);
+    }
+  }
+
+  function createLiveFetcher(fetchImpl) {
+    const impl = fetchImpl || ((url, opts) => fetch(url, opts));
+    return async (dateKey, opts) => impl(datedApiPath("/dashboard/api/live", dateKey), opts);
+  }
+  const liveSync = createLiveSyncController({
+    fetchLive: createLiveFetcher((url, opts) => fetch(url, opts)),
+    currentDate: () => requestedBusinessDate || businessDate || "",
+    visible: () => document.visibilityState === "visible",
+    onData: (payload) => renderLiveFacts(payload, { invalid: false }),
+    onError: () => renderLiveFacts(liveSync.state.latest, { invalid: true }),
+    timeoutMs: 2000,
+  });
+
+  let instantExportInFlight = false;
+  function updateInstantExportUI() {
+    const btn = $("#instant-export-btn");
+    if (!btn) return;
+    if (instantExportInFlight) {
+      btn.disabled = true; btn.textContent = "正在生成当前快照…";
+    } else if (!actionClient || opsUnavailable) {
+      btn.disabled = true; btn.textContent = "操作台不可用";
+    } else {
+      btn.disabled = false;
+      btn.textContent = "立即出表（当前快照）";
+    }
+  }
+  async function instantExportClick() {
+    if (instantExportInFlight) return;
+    const st = $("#instant-export-status");
+    const client = getActionClient();
+    if (!client) { if (st) st.textContent = "操作台不可用"; return; }
+    instantExportInFlight = true;
+    updateInstantExportUI();
+    if (st) st.textContent = "正在读取同一提交点的当前结果并生成快照…";
+    try {
+      const key = "ui-instant-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
+      const res = await client.refresh("/dashboard/api/instant-exports", {
+        business_date: businessDate || requestedBusinessDate || undefined,
+        idempotency_key: key,
+        snapshot_requested: true,
+      });
+      if (res && res.ok === false) {
+        if (st) st.textContent = "未生成快照：" + (res.message || res.error_code || "未知错误");
+        return;
+      }
+      if (res && res.download_url) {
+        if (st) st.textContent = "当前快照已生成并可下载（" + (res.row_count == null ? "?" : res.row_count) + " 行；不可审批）";
+        // Navigate only to the server-returned controlled delivery URL.
+        const a = document.createElement("a");
+        a.href = res.download_url;
+        a.download = "";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        liveSync.wake("after-export");
+      } else if (st) {
+        st.textContent = "未收到可下载结果；未将该响应当作成功";
+      }
+    } catch (e) {
+      if (st) st.textContent = "生成当前快照失败，请稍后重试";
+    } finally {
+      instantExportInFlight = false;
+      updateInstantExportUI();
+    }
+  }
+
   function start() {
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible") {
         ctl.onVisible(); sfPoller.onVisible(); cnncPoller.onVisible(); prodIdentityPoller.onVisible(); closeoutActionsPoller.onVisible();
+        liveSync.onVisible();
       } else {
         ctl.onHidden(); sfPoller.onHidden(); cnncPoller.onHidden(); prodIdentityPoller.onHidden(); closeoutActionsPoller.onHidden();
+        liveSync.onHidden();
       }
     });
+    if (typeof window !== "undefined" && window.addEventListener) {
+      window.addEventListener("focus", () => liveSync.onFocus());
+      window.addEventListener("pageshow", () => liveSync.onPageshow());
+      window.addEventListener("online", () => liveSync.onOnline());
+    }
+    const instantBtn = $("#instant-export-btn");
+    if (instantBtn) instantBtn.addEventListener("click", instantExportClick);
     $("#refresh").addEventListener("click", () => ctl.run());
+    updateInstantExportUI();
     const datePicker = $("#business-date-picker");
     if (datePicker) {
       datePicker.value = requestedBusinessDate;
@@ -1948,11 +2407,163 @@
     sfPoller.run();  // SaaS Flow 独立启动,不等 summary
     cnncPoller.run();  // CNNC 认证状态独立启动(30s 只读轮询)
     prodIdentityPoller.run();  // 生产运行版本独立启动(60s 只读轮询)
+    liveSync.run("start");
+  }
+  // ---- 全链路性能监控(只读、纯展示) ------------------------------------
+  // Unknown values stay "暂无数据"; a real zero is rendered as 0.  This view
+  // never mixes the configured concurrency ceiling with observed in-flight.
+  function perfVal(v) {
+    if (v === null || v === undefined || v === "") return "暂无数据";
+    const num = Number(v);
+    if (!Number.isFinite(num)) return "暂无数据";
+    return String(v);
+  }
+  function perfLatency(latency, keys) {
+    if (!latency || latency.available === false) return "暂无数据";
+    const values = keys.map((k) => perfVal(latency[k]));
+    if (values.every((v) => v === "暂无数据")) return "暂无数据";
+    return values.join(" / ") + " 毫秒";
+  }
+  function perfScopeShort(scope) {
+    const labels = {
+      frozen_snapshot: "计入权威收口",
+      deduplicated_overlap: "与采集重叠，只计一次",
+      excluded_stale_closed: "已关闭，不计入",
+      excluded_out_of_scope: "范围外，不计入",
+      run_level_only: "仅运行级",
+      run_level_unattributed: "仅运行级未归属",
+    };
+    return labels[scope] || scope || "未标注范围";
+  }
+  function perfStageSum(stage) {
+    if (!stage || !stage.count || stage.sum_ms === null || stage.sum_ms === undefined) return "暂无数据";
+    return `${perfVal(stage.sum_ms)} 毫秒（${perfVal(stage.count)} 次）`;
+  }
+  function performanceView(perf) {
+    if (!perf || perf.available === false) {
+      return { bottleneck: (perf && (perf.bottleneck || perf.message)) || "暂无数据", rows: [] };
+    }
+    const m = perf.model || {}, d = perf.detail || {}, z = perf.zhaoshang || {};
+    const s = perf.sqlite || {}, b = perf.business || {}, a = perf.auth || {};
+    const c = perf.closeout || {}, ex = perf.excel || {}, w = perf.waits || {};
+    const mb = perf.manual_blockers || {}, eo = perf.excel_output || {};
+    const modelAvail = m.available !== false;
+    const detailAvail = d.available !== false;
+    const zsAvail = z.available !== false;
+    const sql = s.latest_command || null;
+    const wait = m.slot_wait_ms || {};
+    const cfg = m.configured || {};
+    const conc = m.concurrency || {};
+    const tick = m.latest_tick || {};
+    const wt = w.latest_tick || {};
+    const wdb = w.day_from_db || {};
+    const cs = c.single || {}, cd = c.daily || {};
+    const exLatest = ex.latest || {}, exDay = ex.day || {}, exStages = exDay.stages || {};
+    const dayWait = wdb.eligible_to_submit_wait_seconds || {};
+    const rows = [];
+    const add = (label, value) => rows.push({
+      label,
+      value: value === null || value === undefined || value === "" ? "暂无数据" : String(value),
+    });
+
+    add("模型：当日请求 / 成功 / 失败", modelAvail ? `${perfVal(m.requests)} / ${perfVal(m.success)} / ${perfVal(m.failed)}` : "暂无数据");
+    add("模型：配置并发上限（产品硬上限，非实际在途）", perfVal(conc.configured_cap !== undefined ? conc.configured_cap : cfg.effective_concurrency));
+    add("模型：本 tick 本地已派发未结算峰值（非服务商并发）", modelAvail ? perfVal(tick.model_max_inflight !== undefined ? tick.model_max_inflight : conc.local_dispatched_unsettled_peak_latest_tick) : "暂无数据");
+    add("模型：客户端日志估算 HTTP 区间重叠峰值（非服务商并发）", modelAvail ? perfVal(m.peak_inflight) : "暂无数据");
+    add("模型：客户端日志估算平均在途（活跃时段 / 全时段）", modelAvail ? `${perfVal(m.avg_concurrency)} / ${perfVal(m.avg_concurrency_window)}` : "暂无数据");
+    add("模型：完成吞吐 QPS（活跃时段 / 全时段）", modelAvail ? `${perfVal(m.qps)} / ${perfVal(m.qps_window)} 次/秒` : "暂无数据");
+    add("模型并发口径", "配置上限=产品/策略硬上限；本 tick 本地派发峰值=已派发未结算批次（含 gate 等待）；客户端日志估算峰值=以完成日志 ts 减 duration_ms 回推区间重叠（非起止计时实测）；服务商侧真实并发=未知（不可本地观测）");
+    add("模型：响应耗时 P50 / P95 / P99", modelAvail ? perfLatency(m.latency_ms, ["p50_ms", "p95_ms", "p99_ms"]) : "暂无数据");
+    add("模型：槽位等待 P95 / 最大（客户端 gate）", perfLatency(wait, ["p95_ms", "max_ms"]));
+    add("模型：429 / 重试 / 超时", modelAvail ? `${perfVal(m.rate_limited)} / ${perfVal(m.retried_calls)} / ${perfVal(m.timeouts)}` : "暂无数据");
+    add("模型：配额读取失败 / 重试（最近运行）", `${perfVal((m.quota_io || {}).read_failures)} / ${perfVal((m.quota_io || {}).read_retries)}`);
+    add("DETAIL：已处理 / 成功率", detailAvail ? `${perfVal(d.processed)} / ${perfVal(d.success_rate)}` : "暂无数据");
+    add("DETAIL：响应耗时 P95", detailAvail ? perfLatency(d.response_ms, ["p95_ms"]) : "暂无数据");
+
+    add("收口：最近一次耗时（秒）", cs.available ? `${perfVal(cs.elapsed_seconds)} 秒${cs.outcome ? `（${cs.outcome}）` : ""}` : "暂无数据");
+    add("收口：当日累计耗时（秒） / 次数", cd.available ? `${perfVal(cd.elapsed_seconds)} 秒 / ${perfVal(cd.count)} 次` : "暂无数据");
+    let excelLatestPair = "暂无数据";
+    if (exLatest.available) {
+      if (exLatest.outcome === "reused" && (exLatest.excel_generate_ms === null || exLatest.excel_generate_ms === undefined) && (exLatest.excel_save_publish_ms === null || exLatest.excel_save_publish_ms === undefined)) {
+        excelLatestPair = "未重新生成（复用已有 Excel）";
+      } else {
+        excelLatestPair = `${perfVal(exLatest.excel_generate_ms)} / ${perfVal(exLatest.excel_save_publish_ms)} 毫秒`;
+      }
+    }
+    add("Excel：最近一次生成 / 保存发布（毫秒）", excelLatestPair);
+    add("清单：最近一次生成+校验（毫秒）", exLatest.available ? perfVal(exLatest.manifest_generate_validate_ms) : "暂无数据");
+    add("Excel：当日累计生成 / 保存发布 / 清单校验", exDay.available
+      ? `${perfStageSum(exStages.excel_generate_ms)} / ${perfStageSum(exStages.excel_save_publish_ms)} / ${perfStageSum(exStages.manifest_generate_validate_ms)}`
+      : "暂无数据");
+
+    const act = wt.active_aggregation_wait || {}, elig = wt.eligible_to_submit_wait || {};
+    add("等待：活跃聚合 / 资格→提交（最近 tick，最大毫秒）", (act.available || elig.available) ? `${perfVal(act.max_ms)} / ${perfVal(elig.max_ms)} 毫秒` : "暂无数据");
+    add("等待：资格→提交（当日已提交 平均 / P95 / 最大，秒）", dayWait.available ? `${perfVal(dayWait.avg)} / ${perfVal(dayWait.p95)} / ${perfVal(dayWait.max)}` : "暂无数据");
+    const tickOldest = wt.oldest_pending_age_seconds, liveOldest = wdb.oldest_pending_wait_seconds;
+    add("等待：最老待提交（最近 tick / 实时，秒）", (tickOldest === null || tickOldest === undefined) && (liveOldest === null || liveOldest === undefined) ? "暂无数据" : `${perfVal(tickOldest)} / ${perfVal(liveOldest)}`);
+    add("等待：待提交行数（实时）", wdb.pending_rows === null || wdb.pending_rows === undefined ? "暂无数据" : `${perfVal(wdb.pending_rows)} 条（缺 pending_since 锚点 ${perfVal(wdb.pending_rows_missing_anchor)} 条）`);
+    add("延迟提交：原因", (w.delayed_submit || {}).available ? w.delayed_submit.text : "暂无数据：旧数据没有提交延迟计数");
+    if (wt.flush_reason_detail && wt.flush_reason_detail.length) {
+      add("等待：最近 tick 冲刷原因", wt.flush_reason_detail.map((r) => `${r.label}×${perfVal(r.count)}`).join("；"));
+    }
+
+    let authRecoveryText = "暂无数据";
+    if (a.available) {
+      if (a.recovery_counts) {
+        authRecoveryText = `${perfVal(a.recovery_counts.auto)} / ${perfVal(a.recovery_counts.manual)} / ${perfVal(a.recovery_counts.unknown)}`;
+      } else if (a.auto_refresh_success !== null && a.auto_refresh_success !== undefined) {
+        authRecoveryText = `暂无数据 / 暂无数据 / ${perfVal(a.auto_refresh_success)}（旧字段合计，来源未分）`;
+      }
+    }
+    add("认证：自动恢复 / 人工重登恢复 / 来源未知（今日）", authRecoveryText);
+    add("认证：需人工登录事件 / 其他异常事件", a.available ? `${perfVal(a.manual_login_required_events)} / ${perfVal(a.auth_exception_events)}` : "暂无数据");
+
+    add("招商局：创建任务数 / 平均任务大小", zsAvail ? `${perfVal(z.created_tasks)} / ${perfVal(z.avg_task_size)}` : "暂无数据");
+    add("招商局：未完成任务 / 远端异常", zsAvail ? `${perfVal(z.unfinished_tasks)} / ${perfVal(z.remote_errors)}` : "暂无数据");
+    add("招商局：平均排队等待（秒）", zsAvail && (z.queue_wait_seconds || {}).available ? perfVal(z.queue_wait_seconds.avg) : "暂无数据");
+
+    add("人工阻塞：口径", mb.summary || "暂无数据");
+    const groups = Array.isArray(mb.groups) ? mb.groups : [];
+    groups.filter((g) => g && Number(g.count) > 0).slice(0, 8).forEach((g) => {
+      const impact = g.affected_business_rows !== null && g.affected_business_rows !== undefined && Number.isFinite(Number(g.affected_business_rows))
+        ? `，影响 ${perfVal(g.affected_business_rows)} 条业务行`
+        : "";
+      add(`人工阻塞：${g.label || g.reason_code || "未分类"}（${perfScopeShort(g.scope)}）`, `${perfVal(g.count)} 项${impact}`);
+    });
+    add("无 Excel：直接原因", eo.available === false ? "暂无数据" : (eo.summary_text || "暂无数据"));
+    add("最终 Excel：已生成 / 已收口", eo.available === false || eo.available === undefined ? "暂无数据" : `${eo.has_excel ? "是" : "否"} / ${eo.finalized ? "是" : "否"}`);
+    if (b.run_level_backlog !== undefined && b.run_level_backlog !== null) {
+      add("业务：积压口径（权威 / 运行级）", `${b.backlog_scope && b.backlog_scope.basis === "frozen_snapshot" ? "冻结快照去重" : (b.backlog_scope && b.backlog_scope.basis) || "未标注"} / 运行级 ${perfVal(b.run_level_backlog)} 条`);
+    }
+
+    add("SQLite：事务数 / 平均提交（毫秒）", sql ? `${perfVal(sql.tx_count)} / ${perfVal(sql.commit_ms_avg)}` : "暂无数据");
+    add("SQLite：最大锁等待（毫秒） / 繁忙次数", sql ? `${perfVal(sql.lock_wait_ms_max)} / ${perfVal(sql.busy_count)}` : "暂无数据");
+    add("业务：商品总数 / 已处理 / 当前积压", `${perfVal(b.total_products)} / ${perfVal(b.processed)} / ${perfVal(b.backlog)}`);
+    return {
+      bottleneck: (perf.bottleneck || {}).text || "暂无数据",
+      rows,
+      scopeNote: (perf.scopes || {}).day || "",
+    };
+  }
+  function renderPerf(perf) {
+    const view = performanceView(perf);
+    const bottleneck = $("#perf-bottleneck");
+    if (bottleneck) bottleneck.textContent = view.bottleneck;
+    const box = $("#perf-rows");
+    if (box) {
+      box.innerHTML = view.rows.map((r) =>
+        `<div class="perf-row"><span>${esc(r.label)}</span><b>${esc(r.value)}</b></div>`
+      ).join("");
+    }
   }
   const api = { start, stop: () => { ctl.stop(); sfPoller.stop(); cnncPoller.stop(); prodIdentityPoller.stop(); closeoutActionsPoller.stop(); },
+    performanceView, renderPerf,
     createPollController, createSaasFlowPoller, safeProgressText, sfPartialNotice,
     sfTreeHtml, sfGrowthText, sfCoverageText, jobProgressCell, progressDetail, outputDisplayName, drawerActionAvailability,
     createActionClient, actionOutcomeText, cnncStatusText, renderCnncAuth, cnncAuthView,
+    cnncLoginTaskView, cnncReminderView,
+    createLiveSyncController, liveFactsView, renderLiveFacts, createLiveFetcher, sfDelayMs,
+    updateInstantExportUI, instantExportClick,
     cnncLoginNoticeText, cnncCurlRefreshNoticeText,
     fmtShanghaiDateTime, createCnncAuthFetcher,
     piStatusText, piStatusWord, piWorkingTreeText, renderProductionIdentity,

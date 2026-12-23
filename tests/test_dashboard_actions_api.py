@@ -116,7 +116,10 @@ def test_post_with_same_origin_passes_guard(client, monkeypatch):
     monkeypatch.setattr("app.dashboard_api.get_action_runner", lambda: fake)
     r = client.post("/dashboard/api/actions/closeout", json={"business_date": BUSINESS_DATE},
                     headers=_auth(client, Origin="http://testserver"))
-    assert r.status_code == 202, r.text
+    # Guard passed; the retired ordinary closeout endpoint now demands a UI update.
+    assert r.status_code == 409, r.text
+    assert r.json()["detail"]["error_code"] == "CLOSEOUT_UI_UPDATE_REQUIRED"
+    assert fake.starts == []
 
 
 # ---- 4. closeout ----
@@ -127,29 +130,23 @@ def test_closeout_accepted_and_in_flight(client, monkeypatch):
     headers = _auth(client)
     r = client.post("/dashboard/api/actions/closeout",
                     json={"business_date": BUSINESS_DATE}, headers=headers)
-    assert r.status_code == 202, r.text
-    body = r.json()
-    assert body["action_id"] == "act-1"
-    assert body["status"] == "RUNNING"
-    assert body["poll"] == "/dashboard/api/actions/act-1"
-    assert fake.starts[0]["action_type"] == "closeout"
-    assert fake.starts[0]["business_date"] == BUSINESS_DATE
-
-    fake.in_flight = True
+    assert r.status_code == 409, r.text
+    assert r.json()["detail"]["error_code"] == "CLOSEOUT_UI_UPDATE_REQUIRED"
+    assert fake.starts == []
     r = client.post("/dashboard/api/actions/closeout",
                     json={"business_date": BUSINESS_DATE}, headers=headers)
     assert r.status_code == 409
-    detail = r.json()["detail"]
-    assert detail["error_code"] == "ACTION_IN_FLIGHT"
-    assert detail["existing_action_id"] == "prior-act"
+    assert r.json()["detail"]["error_code"] == "CLOSEOUT_UI_UPDATE_REQUIRED"
+    assert fake.starts == []
 
 
 def test_closeout_bad_business_date_400(client, monkeypatch):
     monkeypatch.setattr("app.dashboard_api.get_action_runner", lambda: _FakeRunner())
     r = client.post("/dashboard/api/actions/closeout",
                     json={"business_date": "2026-02-31"}, headers=_auth(client))
-    assert r.status_code == 400
-    assert r.json()["detail"]["error_code"] == "BAD_BUSINESS_DATE"
+    # Old clients receive a deterministic upgrade instruction before any work.
+    assert r.status_code == 409
+    assert r.json()["detail"]["error_code"] == "CLOSEOUT_UI_UPDATE_REQUIRED"
 
 
 def test_force_closeout_requires_confirm_and_fresh_bounded_count(client, monkeypatch):
@@ -186,20 +183,64 @@ def test_force_closeout_requires_confirm_and_fresh_bounded_count(client, monkeyp
         "confirm": True,
         "expected_missing_page_price_rows": 7,
     }, headers=headers)
+    # WP6: a positive missing-price count without an operator exception is
+    # refused (the old hard-coded 30-row cap is gone).
+    assert r.status_code == 409
+    assert r.json()["detail"]["error_code"] == "EXCEPTION_REQUIRED"
+
+    r = client.post("/dashboard/api/actions/force-closeout", json={
+        "business_date": BUSINESS_DATE,
+        "confirm": True,
+        "expected_missing_page_price_rows": 7,
+        "exception_path": "E:/runtime/missing_price_exception.json",
+        "exception_id": "sha256:" + "a" * 64,
+    }, headers=headers)
+    # WP6 hardening: an exception_path without the previewed SHA/count locks is
+    # refused before a write action starts (the operator must have reviewed the
+    # exact manifest; it cannot be swapped afterwards).
+    assert r.status_code == 409
+    assert r.json()["detail"]["error_code"] == "EXCEPTION_COUNT_REQUIRED"
+
+    r = client.post("/dashboard/api/actions/force-closeout", json={
+        "business_date": BUSINESS_DATE,
+        "confirm": True,
+        "expected_missing_page_price_rows": 7,
+        "exception_path": "E:/runtime/missing_price_exception.json",
+    }, headers=headers)
+    assert r.status_code == 409
+    assert r.json()["detail"]["error_code"] == "EXCEPTION_SHA_REQUIRED"
+
+    r = client.post("/dashboard/api/actions/force-closeout", json={
+        "business_date": BUSINESS_DATE,
+        "confirm": True,
+        "expected_missing_page_price_rows": 7,
+        "exception_path": "E:/runtime/missing_price_exception.json",
+        "exception_id": "sha256:" + "a" * 64,
+        "expected_exception_count": 7,
+    }, headers=headers)
     assert r.status_code == 202, r.text
-    assert fake.starts[-1]["action_type"] == "force-closeout"
-    assert fake.starts[-1]["max_incomplete"] == 30
-    assert fake.starts[-1]["expected_missing_page_price_rows"] == 7
+    started = fake.starts[-1]
+    assert started["action_type"] == "force-closeout"
+    assert started["expected_missing_page_price_rows"] == 7
+    options = started["integrity_options"]
+    assert options["exception_path"] == "E:/runtime/missing_price_exception.json"
+    assert options["expected_exception_sha256"] == "sha256:" + "a" * 64
+    assert options["expected_exception_count"] == 7
+    assert options["max_missing_price_rows"] == 0
+    assert options["max_remote_incomplete"] == 0
+    assert options["max_unresolved_remote_tasks"] == 0
+    assert options["max_unaccounted_input_rows"] == 0
 
 
-def test_force_closeout_rejects_more_than_thirty_missing_rows(client, monkeypatch):
-    monkeypatch.setattr("app.dashboard_api.get_action_runner", lambda: _FakeRunner())
+def test_force_closeout_requires_exception_without_arbitrary_cap(client, monkeypatch):
+    """WP6: no fixed 30-row cap anymore; the exception authorisation is the gate."""
+    fake = _FakeRunner()
+    monkeypatch.setattr("app.dashboard_api.get_action_runner", lambda: fake)
     monkeypatch.setattr("app.dashboard_api.collect_runtime_status", lambda **kwargs: {
         "final": {
             "frozen": True,
             "finalized": False,
             "missing_page_price_rows": 31,
-            "force_closeout_limit": 30,
         }
     })
     r = client.post("/dashboard/api/actions/force-closeout", json={
@@ -208,7 +249,18 @@ def test_force_closeout_rejects_more_than_thirty_missing_rows(client, monkeypatc
         "expected_missing_page_price_rows": 31,
     }, headers=_auth(client))
     assert r.status_code == 409
-    assert r.json()["detail"]["error_code"] == "MISSING_PRICE_LIMIT_EXCEEDED"
+    assert r.json()["detail"]["error_code"] == "EXCEPTION_REQUIRED"
+
+    r = client.post("/dashboard/api/actions/force-closeout", json={
+        "business_date": BUSINESS_DATE,
+        "confirm": True,
+        "expected_missing_page_price_rows": 31,
+        "exception_path": "E:/runtime/missing_price_exception.json",
+        "exception_id": "sha256:" + "b" * 64,
+        "expected_exception_count": 31,
+    }, headers=_auth(client))
+    assert r.status_code == 202, r.text
+    assert fake.starts[-1]["expected_missing_page_price_rows"] == 31
 
 
 # ---- 5. re-export ----

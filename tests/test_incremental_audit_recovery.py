@@ -248,7 +248,10 @@ def test_model_recovery_timeout_returns_selected_stages_to_terminal_state(tmp_pa
 
     recovered = [store.get_stage_work(work_id) for work_id in selected]
     assert all(work["state"] == "TERMINAL_FAILED" for work in recovered)
-    assert all(work["attempts"] == 1 for work in recovered)
+    # WP2: recover-model no longer resets attempts/elapsed evidence.  Each
+    # selected row had one recorded attempt; the operator recovery consumes
+    # exactly one additional claim on top of it (1 -> 2).
+    assert all(work["attempts"] == 2 for work in recovered)
     assert all(work["error_text"] == "TimeoutError" for work in recovered)
 
 

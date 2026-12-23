@@ -72,6 +72,7 @@ const { createPollController, createSaasFlowPoller, safeProgressText, sfPartialN
         drawerActionAvailability,
         createActionClient, actionOutcomeText, renderCnncAuth, cnncAuthView, cnncStatusText,
         cnncLoginNoticeText, cnncCurlRefreshNoticeText,
+        createLiveSyncController, liveFactsView, sfDelayMs,
         fmtShanghaiDateTime, createCnncAuthFetcher, computeCloseoutBackendRunning,
         applyCloseoutRunningOverlay, isCloseoutWriter, resolveCloseoutActionsDate,
         updateCloseoutUI, pollDelay, inCloseoutWatchWindow, _setCloseoutStateForTest,
@@ -82,7 +83,7 @@ const { createPollController, createSaasFlowPoller, safeProgressText, sfPartialN
         remoteJobDiagnosticView,
         cpStatusCn, cpStatusPill, cpRowMatchesFilter, cpSortRows,
         piStatusText, piStatusWord, piWorkingTreeText,
-        localFallbackView, renderLocalFallback } = require(
+        localFallbackView, renderLocalFallback, performanceView } = require(
   path.join(__dirname, "..", "..", "app", "static", "dashboard", "app.js"));
 
 let failed = 0;
@@ -95,6 +96,160 @@ function check(name, cond, detail) {
   }
 }
 const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+function test_performance_view_seams() {
+  const missing = performanceView(null);
+  check("perf: missing -> 暂无数据", missing.bottleneck.includes("暂无数据"));
+  const view = performanceView({
+    bottleneck: { text: "主要等待人工处理" }, scopes: { day: "当日" },
+    closeout: {
+      single: { available: true, elapsed_seconds: 12.5, outcome: "COMPLETED", passes: 2 },
+      daily: { available: true, elapsed_seconds: 30, count: 2 },
+    },
+    excel: {
+      available: true,
+      latest: { available: true, outcome: "published", excel_generate_ms: 100, excel_save_publish_ms: 40, manifest_generate_validate_ms: 20 },
+      day: { available: true, stages: {
+        excel_generate_ms: { count: 1, sum_ms: 100 },
+        excel_save_publish_ms: { count: 1, sum_ms: 40 },
+        manifest_generate_validate_ms: { count: 1, sum_ms: 20 },
+      } },
+    },
+    waits: {
+      latest_tick: {
+        active_aggregation_wait: { available: true, rows: 0, max_ms: 0 },
+        eligible_to_submit_wait: { available: true, rows: 2, max_ms: 120 },
+        oldest_pending_age_seconds: 0,
+        flush_reason_detail: [{ label: "同 tick 立即提交（新策略）", count: 1 }],
+      },
+      delayed_submit: { available: true, text: "最近一次 tick 未因聚合策略或预算不足延迟提交。" },
+      day_from_db: {
+        eligible_to_submit_wait_seconds: { available: true, avg: 5, p95: 8, max: 9 },
+        oldest_pending_wait_seconds: 0, pending_rows: 0, pending_rows_missing_anchor: 0,
+      },
+    },
+    manual_blockers: {
+      summary: "冻结快照内人工阻塞 13 条；运行级另有范围外残留 4 个。",
+      groups: [
+        { label: "远端任务已结束但未找到精确 SQL 结果（无价格行）", reason_code: "REMOTE_TASK_NO_SQL_RESULT", count: 12, scope: "frozen_snapshot" },
+        { label: "远端任务需人工（无错误文本）", reason_code: "REMOTE_MANUAL_NO_ERROR", count: 4, scope: "excluded_out_of_scope" },
+      ],
+    },
+    excel_output: {
+      available: true, has_excel: false, finalized: false, summary_text: "13 条必爬行采集终态失败/需人工",
+      code: "CRAWL_TERMINAL",
+    },
+    model: {
+      available: true, requests: 4, success: 2, failed: 2, avg_concurrency: 1.5,
+      avg_concurrency_window: 0.75, peak_inflight: 2, qps: 3, qps_window: 1.5,
+      configured: { effective_concurrency: 256 }, concurrency: { configured_cap: 256 },
+      latest_tick: { model_max_inflight: 7 },
+      latency_ms: { available: true, p50_ms: 10, p95_ms: 20, p99_ms: 30 },
+      slot_wait_ms: { available: true, p95_ms: 20, max_ms: 30 }, rate_limited: 1, retried_calls: 1, timeouts: 0,
+    },
+    detail: { available: true, processed: 1, success_rate: 1, response_ms: { available: true, p95_ms: 5 } },
+    auth: { available: true, auto_refresh_success: 1, recovery_counts: { auto: 1, manual: 2, unknown: 3, total: 6 }, manual_login_required_events: 0, auth_exception_events: 1 },
+    zhaoshang: { available: true, created_tasks: 2, avg_task_size: 3, unfinished_tasks: 0, remote_errors: 0, queue_wait_seconds: { available: false } },
+    sqlite: { available: true, latest_command: { tx_count: 10, commit_ms_avg: 0.5, lock_wait_ms_max: 0.1, busy_count: 0 } },
+    business: { total_products: 10, processed: 9, backlog: 1, run_level_backlog: 5, backlog_scope: { basis: "frozen_snapshot" } },
+  });
+  check("perf: bottleneck text", view.bottleneck === "主要等待人工处理");
+  const byLabel = Object.fromEntries(view.rows.map((r) => [r.label, r.value]));
+  check("perf: configured cap / local dispatched peak / client overlap peak are distinct",
+    byLabel["模型：配置并发上限（产品硬上限，非实际在途）"] === "256" &&
+    byLabel["模型：本 tick 本地已派发未结算峰值（非服务商并发）"] === "7" &&
+    byLabel["模型：客户端日志估算 HTTP 区间重叠峰值（非服务商并发）"] === "2");
+  check("perf: client avg in-flight active/whole window", byLabel["模型：客户端日志估算平均在途（活跃时段 / 全时段）"] === "1.5 / 0.75");
+  check("perf: active and whole-window QPS both explicit", byLabel["模型：完成吞吐 QPS（活跃时段 / 全时段）"] === "3 / 1.5 次/秒");
+  check("perf: concurrency caveat is rendered", (byLabel["模型并发口径"] || "").includes("服务商侧真实并发=未知"));
+  check("perf: zero is 0", byLabel["模型：429 / 重试 / 超时"] === "1 / 1 / 0");
+  check("perf: slot wait P95/max", byLabel["模型：槽位等待 P95 / 最大（客户端 gate）"] === "20 / 30 毫秒");
+  check("perf: single closeout elapsed", byLabel["收口：最近一次耗时（秒）"] === "12.5 秒（COMPLETED）");
+  check("perf: daily cumulative closeout", byLabel["收口：当日累计耗时（秒） / 次数"] === "30 秒 / 2 次");
+  check("perf: excel generate/save-publish latest", byLabel["Excel：最近一次生成 / 保存发布（毫秒）"] === "100 / 40 毫秒");
+  check("perf: manifest generate+validate latest", byLabel["清单：最近一次生成+校验（毫秒）"] === "20");
+  check("perf: excel day cumulative", byLabel["Excel：当日累计生成 / 保存发布 / 清单校验"] === "100 毫秒（1 次） / 40 毫秒（1 次） / 20 毫秒（1 次）");
+  check("perf: active aggregation vs eligible->submit max", byLabel["等待：活跃聚合 / 资格→提交（最近 tick，最大毫秒）"] === "0 / 120 毫秒");
+  check("perf: day eligible->submit distribution", byLabel["等待：资格→提交（当日已提交 平均 / P95 / 最大，秒）"] === "5 / 8 / 9");
+  check("perf: oldest pending tick/live", byLabel["等待：最老待提交（最近 tick / 实时，秒）"] === "0 / 0");
+  check("perf: delayed-submit reason text", byLabel["延迟提交：原因"].includes("未因聚合策略或预算不足延迟提交"));
+  check("perf: auth recovery auto/manual/unknown", byLabel["认证：自动恢复 / 人工重登恢复 / 来源未知（今日）"] === "1 / 2 / 3");
+  check("perf: manual blocker grouping by reason and scope",
+    byLabel["人工阻塞：远端任务已结束但未找到精确 SQL 结果（无价格行）（计入权威收口）"] === "12 项" &&
+    byLabel["人工阻塞：远端任务需人工（无错误文本）（范围外，不计入）"] === "4 项");
+  const overlapView = performanceView({
+    manual_blockers: {
+      summary: "冻结快照内人工阻塞 1 条；范围内 MANUAL_REQUIRED 任务 1 个，影响业务行 17 条，其中待采集行被其阻塞 17 条；权威 final.pending=17。",
+      groups: [{
+        label: "远端任务需人工", reason_code: "REMOTE_MANUAL_OTHER", count: 1,
+        scope: "deduplicated_overlap", affected_business_rows: 17,
+      }],
+    },
+  });
+  const overlapLabels = Object.fromEntries(overlapView.rows.map((r) => [r.label, r.value]));
+  check("perf: job86 manual overlap is shown as manual, not out-of-scope",
+    overlapLabels["人工阻塞：远端任务需人工（与采集重叠，只计一次）"] === "1 项，影响 17 条业务行" &&
+    overlapLabels["人工阻塞：口径"].includes("影响业务行 17 条") &&
+    overlapLabels["人工阻塞：口径"].includes("final.pending=17") &&
+    !Object.keys(overlapLabels).some((key) => key.includes("范围外，不计入")));
+  const idleReasonView = performanceView({
+    waits: {
+      latest_tick: {
+        active_aggregation_wait: { available: true, rows: 0, max_ms: 0 },
+        eligible_to_submit_wait: { available: true, rows: 0, max_ms: 0 },
+        oldest_pending_age_seconds: 0, flush_events: 0, flushed_members: 0,
+        flush_reason_detail: null,
+      },
+      delayed_submit: { available: true, text: "最近一次 tick 未因聚合策略或预算不足延迟提交。" },
+    },
+  });
+  const idleLabels = Object.keys(Object.fromEntries(idleReasonView.rows.map((r) => [r.label, r.value])));
+  check("perf: idle latest tick does not inherit or render prior flush reasons",
+    !idleLabels.includes("等待：最近 tick 冲刷原因"));
+  const newReasonView = performanceView({
+    waits: {
+      latest_tick: {
+        active_aggregation_wait: { available: true, rows: 0, max_ms: 0 },
+        eligible_to_submit_wait: { available: true, rows: 2, max_ms: 100 },
+        oldest_pending_age_seconds: 0,
+        flush_reason_detail: [{ label: "同 tick 立即提交（新策略）", count: 1 }],
+      },
+    },
+  });
+  const newReasonLabels = Object.fromEntries(newReasonView.rows.map((r) => [r.label, r.value]));
+  check("perf: latest tick renders only the current flush reason",
+    newReasonLabels["等待：最近 tick 冲刷原因"] === "同 tick 立即提交（新策略）×1");
+  check("perf: direct reason no Excel", byLabel["无 Excel：直接原因"] === "13 条必爬行采集终态失败/需人工");
+  check("perf: final excel flags", byLabel["最终 Excel：已生成 / 已收口"] === "否 / 否");
+  check("perf: unknown queue wait", byLabel["招商局：平均排队等待（秒）"] === "暂无数据");
+  const zeros = performanceView({ model: {
+    available: true, requests: 0, success: 0, failed: 0,
+    slot_wait_ms: { available: false }, configured: { effective_concurrency: 256 }, latest_tick: {},
+  } });
+  const zr = Object.fromEntries(zeros.rows.map((r) => [r.label, r.value]));
+  check("perf: zero requests stays 0", zr["模型：当日请求 / 成功 / 失败"] === "0 / 0 / 0");
+  check("perf: zero/deferred waits are rendered as real zero when present", zr["模型：429 / 重试 / 超时"] === "暂无数据 / 暂无数据 / 暂无数据");
+  check("perf: unknown slot wait is 暂无数据", zr["模型：槽位等待 P95 / 最大（客户端 gate）"] === "暂无数据");
+  check("perf: active+whole QPS label is explicit", !!zr["模型：完成吞吐 QPS（活跃时段 / 全时段）"]);
+  check("perf: missing timings stay 暂无数据, not 0",
+    zr["收口：最近一次耗时（秒）"] === "暂无数据" &&
+    zr["收口：当日累计耗时（秒） / 次数"] === "暂无数据" &&
+    zr["Excel：最近一次生成 / 保存发布（毫秒）"] === "暂无数据" &&
+    zr["清单：最近一次生成+校验（毫秒）"] === "暂无数据" &&
+    zr["延迟提交：原因"].includes("暂无数据") &&
+    zr["无 Excel：直接原因"] === "暂无数据");
+  const reused = performanceView({
+    excel: { latest: { available: true, outcome: "reused", excel_generate_ms: null, excel_save_publish_ms: null, manifest_generate_validate_ms: 5 } },
+  });
+  const reusedMap = Object.fromEntries(reused.rows.map((r) => [r.label, r.value]));
+  check("perf: reused Excel is not reported as zero generation",
+    reusedMap["Excel：最近一次生成 / 保存发布（毫秒）"].includes("复用已有 Excel") &&
+    reusedMap["清单：最近一次生成+校验（毫秒）"] === "5");
+  const legacyAuth = performanceView({ auth: { available: true, auto_refresh_success: 3 } });
+  const legacyMap = Object.fromEntries(legacyAuth.rows.map((r) => [r.label, r.value]));
+  check("perf: legacy auth total without provenance is labelled unknown",
+    legacyMap["认证：自动恢复 / 人工重登恢复 / 来源未知（今日）"] === "暂无数据 / 暂无数据 / 3（旧字段合计，来源未分）");
+}
 
 function test_remote_job_diagnostic_view() {
   const manual = remoteJobDiagnosticView({
@@ -165,6 +320,8 @@ function makeClock() {
     },
     clearTimeout(id) { timers.delete(id); },
     pending: () => timers.size,
+    now: () => now,
+    delays: () => Array.from(timers.values()).map((t) => t.at - now),
     advance(ms) {
       const end = now + ms;
       for (;;) {
@@ -1755,6 +1912,283 @@ function test_production_identity_seams() {
         piStatusWord(undefined) === "未知");
 }
 
+function _manualTimers() {
+  const tasks = new Map();
+  let nextId = 1;
+  return {
+    tasks,
+    api: {
+      setTimeout(fn, ms) { const id = nextId++; tasks.set(id, { fn, ms }); return id; },
+      clearTimeout(id) { tasks.delete(id); },
+    },
+    takeDelay(ms) {
+      for (const [id, task] of Array.from(tasks.entries())) {
+        if (ms === undefined || task.ms === ms) { tasks.delete(id); return task.fn; }
+      }
+      return null;
+    },
+  };
+}
+const _tick = () => new Promise((resolve) => setImmediate(resolve));
+
+function test_live_facts_same_evidence_and_invalid_removes_alert() {
+  const payload = {
+    business_date: "2026-12-21", server_time: "2026-12-21T09:27:00+00:00",
+    customer: { available: true, count: 101, observed_at: "2026-12-21T09:24:00+00:00" },
+    saas: { available: true, count: 88, observed_at: "2026-12-21T09:24:00+00:00" },
+    growth_watch: { state: "STALLED", text: "截至 17:27，已 15 分钟未观察到客户数新高" },
+    closeout: { state: "FINALIZING" }, writer: { active: false },
+    handoff: { state: "PENDING" },
+    delivery: {
+      final: { available: true, delivery_id: "final_abc", mode: "forced", attention: "CWX" },
+      snapshot: { available: true, delivery_id: "exp_" + "a".repeat(32), row_count: 12 },
+    },
+  };
+  const ok = liveFactsView(payload, { invalid: false });
+  check("LIVE fact view: count and prompt come from same payload",
+    ok.growthText === payload.growth_watch.text && ok.detail.includes("101") && ok.detail.includes("88") && ok.tone === "warn");
+  check("LIVE fact view: formal and snapshot links are separate controlled IDs",
+    ok.finalUrl.includes("/deliveries/formal/final_abc") && ok.snapshotUrl.includes("/deliveries/snapshot/exp_") &&
+    ok.finalUrl !== ok.snapshotUrl && ok.filesText.includes("forced") && ok.filesText.includes("CWX"));
+  const stale = liveFactsView(payload, { invalid: true });
+  check("LIVE fact view: connection failure invalidates alert and keeps last facts labeled stale",
+    stale.tone === "stale" && stale.growthText.includes("数据已过期") && !stale.growthText.includes("15 分钟") &&
+    stale.detail.includes("最后可信数据") && stale.detail.includes("101"));
+  const manual = liveFactsView({
+    ...payload,
+    handoff: {
+      state: "BLOCKED",
+      reason_code: "AUTO_OPPORTUNITIES_EXHAUSTED",
+      manual_action_required: true,
+      next_action: "请在 Dashboard 查看具体原因并使用人工收口入口；不跨日重放",
+    },
+  }, { invalid: false });
+  check("LIVE fact view: exhausted handoff shows read-only manual action hint",
+    manual.filesText.includes("18点交接：BLOCKED（AUTO_OPPORTUNITIES_EXHAUSTED）") &&
+    manual.filesText.includes("需人工处理") && manual.filesText.includes("人工收口入口"));
+  const integrity = liveFactsView({
+    ...payload,
+    handoff: {
+      state: "BLOCKED",
+      reason_code: "DONE_FINAL_VERIFICATION_FAILED",
+      manual_action_required: true,
+      integrity_error: true,
+      next_action: "禁止自动重做，请人工核对正式文件、清单哈希与登记",
+    },
+  }, { invalid: false });
+  check("LIVE fact view: post-DONE formal integrity anomaly is explicit",
+    integrity.filesText.includes("DONE_FINAL_VERIFICATION_FAILED") &&
+    integrity.filesText.includes("需人工处理") && integrity.filesText.includes("禁止自动重做"));
+}
+
+async function test_live_sync_polls_3s_coalesces_and_ignores_cross_date() {
+  const timers = _manualTimers();
+  const state = { date: "2026-12-21", visible: true, now: 1000 };
+  const calls = [];
+  const data = [];
+  const errors = [];
+  function fetchLive(date, opts) {
+    return new Promise((resolve, reject) => {
+      const entry = { date, opts, resolve, reject };
+      calls.push(entry);
+      opts.signal.addEventListener("abort", () => {
+        const e = new Error("aborted"); e.name = "AbortError"; reject(e);
+      });
+    });
+  }
+  const c = createLiveSyncController({
+    fetchLive, currentDate: () => state.date, visible: () => state.visible,
+    nowMs: () => state.now, timers: timers.api, timeoutMs: 5000,
+    onData: (p) => data.push(p), onError: (e) => errors.push(e),
+  });
+  const payloadA = { business_date: state.date, revision: "A", next_poll_ms: 3000 };
+  const first = c.run("start");
+  check("LIVE sync: starts one request", calls.length === 1 && calls[0].date === state.date);
+  check("LIVE sync: focus/manual while in flight only marks one coalesced catch-up",
+    c.onFocus().coalesced === true && c.onVisible().coalesced === true && calls.length === 1);
+  calls[0].resolve({ status: 200, json: async () => payloadA });
+  await first; await _tick();
+  check("LIVE sync: response renders newest payload once", data.length === 1 && data[0].revision === "A");
+  // Execute the coalesced zero-delay catch-up: one follow-up request, no pile-up.
+  let zero = timers.takeDelay(0);
+  check("LIVE sync: coalesced catch-up scheduled", typeof zero === "function");
+  if (zero) {
+    zero(); await _tick();
+    check("LIVE sync: coalesced catch-up issues exactly one extra request", calls.length === 2);
+    // Change business date while the old-date response is still in flight.
+    state.date = "2026-12-22";
+    state.now = 4000;
+    c.setDate();
+    const old = calls[1];
+    old.resolve({ status: 200, json: async () => ({ revision: "OLD-DATE" }) });
+    await _tick(); await _tick();
+    check("LIVE sync: late response from old date cannot overwrite", data.length === 1);
+    const follow = Array.from(timers.tasks.entries()).find(([, t]) => t.ms === 0);
+    if (follow) { timers.tasks.delete(follow[0]); follow[1].fn(); await _tick(); }
+    check("LIVE sync: new date issues a fresh request", calls.length === 3 && calls[2].date === "2026-12-22");
+    calls[2].resolve({ status: 200, json: async () => ({ revision: "B", next_poll_ms: 3000 }) });
+    await _tick(); await _tick();
+    check("LIVE sync: only new-date payload is applied", data.length === 2 && data[1].revision === "B");
+    check("LIVE sync: successful next poll honours server ~3s cadence",
+      Array.from(timers.tasks.values()).some((t) => t.ms === 3000));
+  }
+  // Hidden pauses scheduling; visible/focus/online/pageshow are coalesced wake reasons.
+  state.visible = false; c.onHidden();
+  check("LIVE sync: hidden clears timer", timers.tasks.size === 0);
+  const skipped = await c.run("poll");
+  check("LIVE sync: hidden run performs no fetch", skipped.skipped === "hidden" && calls.length === 3);
+  state.visible = true; state.now = 5000;
+  c.onVisible(); c.onFocus(); c.onOnline();
+  check("LIVE sync: visible/focus/online wake coalesces to one request", calls.length === 4);
+  calls[3].resolve({ status: 304 });
+  await _tick(); await _tick();
+  check("LIVE sync: 304 only refreshes connection time, not data timestamp",
+    c.state.lastSyncAt === 5000 && c.state.lastSuccessAt === 4000 && data.length === 2);
+  // Connection failure keeps last facts marked offline; next retry is bounded.
+  zero = timers.takeDelay(0) || timers.takeDelay(3000);
+  if (zero) zero(); await _tick();
+  const errCall = calls[calls.length - 1];
+  errCall.reject(new Error("network down"));
+  await _tick(); await _tick();
+  check("LIVE sync: error flags offline and retains cached facts for stale display",
+    c.state.offline === true && c.state.latest && c.state.latest.revision === "B" && errors.length === 1);
+  const delays = Array.from(timers.tasks.values()).map((t) => t.ms);
+  check("LIVE sync: reconnect backoff is bounded (not hot loop)", delays.includes(1000));
+  state.now = 6000;
+  c.onOnline();
+  check("LIVE sync: online reconnect immediately replaces the backoff wait",
+    calls.length === 6 && c.state.inFlight === true);
+  calls[5].resolve({
+    status: 200, json: async () => ({ revision: "C", next_poll_ms: 3000 }),
+  });
+  await _tick(); await _tick();
+  check("LIVE sync: reconnect recovery clears offline and applies fresh payload",
+    c.state.offline === false && c.state.error === null &&
+    c.state.latest.revision === "C" && data.length === 3 && data[2].revision === "C");
+  c.stop();
+}
+
+async function test_live_sync_multi_tab_and_hidden_inflight_recovery() {
+  const timersA = _manualTimers();
+  const timersB = _manualTimers();
+  let visibleA = true;
+  const callsA = [];
+  const callsB = [];
+  const dataA = [];
+  const dataB = [];
+  function fetchQueue(queue) {
+    return (_date, opts) => new Promise((resolve, reject) => {
+      const entry = { resolve, reject };
+      queue.push(entry);
+      opts.signal.addEventListener("abort", () => {
+        const error = new Error("aborted"); error.name = "AbortError"; reject(error);
+      });
+    });
+  }
+  const a = createLiveSyncController({
+    fetchLive: fetchQueue(callsA), currentDate: () => "2026-12-21",
+    visible: () => visibleA, nowMs: () => 1000, timers: timersA.api, timeoutMs: 5000,
+    onData: (p) => dataA.push(p), onError: () => {},
+  });
+  const b = createLiveSyncController({
+    fetchLive: fetchQueue(callsB), currentDate: () => "2026-12-21",
+    visible: () => true, nowMs: () => 1000, timers: timersB.api, timeoutMs: 5000,
+    onData: (p) => dataB.push(p), onError: () => {},
+  });
+  a.run("tab-a-start");
+  b.run("tab-b-start");
+  check("LIVE tabs: two tabs each issue their own read", callsA.length === 1 && callsB.length === 1);
+  callsB[0].reject(new Error("tab-b network down"));
+  await _tick(); await _tick();
+  check("LIVE tabs: one tab offline does not mark the other offline or overwrite it",
+    b.state.offline === true && a.state.offline === false &&
+    a.state.inFlight === true && dataA.length === 0 && dataB.length === 0);
+  callsA[0].resolve({
+    status: 200, json: async () => ({ revision: "A1", next_poll_ms: 3000 }),
+  });
+  await _tick(); await _tick();
+  check("LIVE tabs: each tab keeps its own latest payload update",
+    dataA.length === 1 && dataA[0].revision === "A1" &&
+    dataB.length === 0 && b.state.latest === null);
+  b.onOnline();
+  check("LIVE tabs: tab B reconnect fetches only B", callsB.length === 2 && callsA.length === 1);
+  callsB[1].resolve({
+    status: 200, json: async () => ({ revision: "B1", next_poll_ms: 3000 }),
+  });
+  await _tick(); await _tick();
+  check("LIVE tabs: recovered tab B updates without changing tab A facts",
+    b.state.offline === false && dataB.length === 1 && dataB[0].revision === "B1" &&
+    a.state.latest.revision === "A1" && dataA.length === 1);
+  // Hidden while a request is in flight: no new timer is registered; returning
+  // visible immediately starts one fresh request and eventually schedules 3s.
+  const nextA = timersA.takeDelay(3000);
+  check("LIVE tabs/hidden: tab A has its own ~3s timer", typeof nextA === "function");
+  if (nextA) {
+    nextA();
+    await _tick();
+    const last = callsA[callsA.length - 1];
+    visibleA = false;
+    a.onHidden();
+    check("LIVE hidden: in-flight response is still allowed to settle but no timer is armed",
+      !Array.from(timersA.tasks.values()).some((t) => t.ms === 3000) &&
+      a.state.inFlight === true);
+    last.resolve({
+      status: 200, json: async () => ({ revision: "A2", next_poll_ms: 3000 }),
+    });
+    await _tick(); await _tick();
+    check("LIVE hidden: settled response retained while hidden, schedule remains paused",
+      dataA.length === 2 && dataA[1].revision === "A2" && timersA.tasks.size === 0);
+    visibleA = true;
+    a.onVisible();
+    check("LIVE hidden: return to visible immediately fetches once",
+      callsA.length === 3 &&
+      !Array.from(timersA.tasks.values()).some((t) => t.ms === 3000));
+    callsA[2].resolve({
+      status: 200, json: async () => ({ revision: "A3", next_poll_ms: 3000 }),
+    });
+    await _tick(); await _tick();
+    check("LIVE hidden: recovered tab resumes bounded 3s polling",
+      dataA.length === 3 && dataA[2].revision === "A3" &&
+      Array.from(timersA.tasks.values()).some((t) => t.ms === 3000));
+  }
+  a.stop();
+  b.stop();
+}
+
+async function test_sf_remaining_ttl_schedules_about_three_seconds() {
+  const clock = makeClock();
+  let due = 0;
+  let polls = 0;
+  const deps = {
+    visible: () => true,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    get intervalMs() { return sfDelayMs(due, clock.now()); },
+    poll: async () => {
+      polls += 1;
+      const payload = { next_refresh_ms: 3050 };
+      due = clock.now() + Math.max(1000, Number(payload.next_refresh_ms));
+      return payload;
+    },
+  };
+  const poller = createSaasFlowPoller(deps);
+  await poller.run();
+  const firstDelays = clock.delays();
+  check("SF TTL: cache age 57s/TTL 60s next refresh is ~3.05s instead of a long cycle",
+    polls === 1 && clock.pending() === 1 &&
+    Math.abs(firstDelays[0] - 3050) <= 1,
+    JSON.stringify(firstDelays));
+  clock.advance(3049);
+  await flush();
+  check("SF TTL: timer has not fired before the remaining cache lifetime", polls === 1);
+  clock.advance(1);
+  await flush();
+  check("SF TTL: timer fires at ~3.05s and schedules the next remaining lifetime",
+    polls === 2 && clock.pending() === 1 && Math.abs(clock.delays()[0] - 3050) <= 1,
+    JSON.stringify(clock.delays()));
+  poller.stop();
+}
+
 (async () => {
   await test_304_keeps_sync_fresh_without_rerender();
   await test_hidden_pauses_and_visible_resumes();
@@ -1808,6 +2242,18 @@ function test_production_identity_seams() {
   test_rebuild_drawer_switch_seam();
   test_production_identity_seams();
   test_local_fallback_visible_metrics();
+  test_performance_view_seams();
+  check("service TTL schedules only remaining time", sfDelayMs(63000, 59000) === 4000 && sfDelayMs(800, 900) === 1000);
+  const css = require("fs").readFileSync(path.join(__dirname, "../../app/static/dashboard/app.css"), "utf8");
+  check("STALLED has a visible warning style", css.includes(".live-growth.tone-warn"));
+  check("STALLED warning style is explicit high-contrast amber",
+    /\.live-growth\.tone-warn\s*\{[^}]*background:\s*#ffe3a3[^}]*color:\s*#753400[^}]*font-weight:\s*700/.test(css));
+  check("UNKNOWN/stale live style is neutral instead of warning",
+    /\.live-growth\.tone-stale,\s*\.live-growth\.tone-unknown\s*\{[^}]*background:\s*#edf1f5/.test(css));
+  test_live_facts_same_evidence_and_invalid_removes_alert();
+  await test_live_sync_polls_3s_coalesces_and_ignores_cross_date();
+  await test_live_sync_multi_tab_and_hidden_inflight_recovery();
+  await test_sf_remaining_ttl_schedules_about_three_seconds();
   if (failed === 0) { console.log("ALL PASS"); process.exit(0); }
   console.error(failed + " failing checks");
   process.exit(1);

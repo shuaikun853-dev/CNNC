@@ -27,6 +27,20 @@
   <div class="meta"><span class="chip" id="bizdate">业务日期:—</span><span class="chip" id="sched">计划任务:—</span><span><span class="dot" id="live-dot"></span><span id="live">实时 · 连接中…</span></span></div>
 </div>
 
+<section class="card" id="live-panel" aria-label="实时事实">
+  <div class="cp-strip">
+    <span class="lab">实时事实</span>
+    <span class="muted" id="live-conn">连接中…</span>
+    <button class="btn" id="instant-export-btn" disabled>立即出表（当前快照）</button>
+    <a class="btn" id="live-final-download" style="display:none" href="#">下载正式收口表</a>
+    <a class="btn" id="live-snapshot-download" style="display:none" href="#">下载当前快照</a>
+  </div>
+  <div id="live-growth" class="live-growth">客户增长观察：加载中…</div>
+  <div class="muted" id="live-facts-detail"></div>
+  <div class="muted" id="live-files"></div>
+  <div class="final-status" id="instant-export-status"></div>
+</section>
+
 <div class="attn" id="attn">
   <h2>需要关注</h2>
   <div class="empty">✓ 当前无需人工处理</div>
@@ -34,6 +48,15 @@
 </div>
 
 <nav class="stages" id="stages"></nav>
+
+<section class="card" id="perf-card" aria-label="性能监控">
+  <div class="cp-strip">
+    <span class="lab">性能监控</span>
+    <span class="muted">只读 · 区分当日累计、最近一次、实时与配置上限；服务商并发不可观测</span>
+  </div>
+  <p class="explain" id="perf-bottleneck">正在计算当前瓶颈…</p>
+  <div id="perf-rows" class="perf-rows"></div>
+</section>
 
 <!-- 客户价可观测性(一级可见;汇总随 summary 刷新,明细在抽屉中按需拉取) -->
 <section class="card" id="cp-card">
@@ -128,9 +151,22 @@
     </summary>
     <div class="sf-body">
       <div class="sf-notice" id="cnnc-auth-notice"></div>
-      <div class="sf-actions"><button class="btn" id="cnnc-auth-refresh-curl">刷新 cURL</button><button class="btn" id="cnnc-auth-login">重新登录</button>
+      <div class="sf-actions"><button class="btn" id="cnnc-auth-refresh-curl">刷新 cURL</button><button class="btn" id="cnnc-auth-login">重新登录</button><button class="btn" id="cnnc-auth-login-restart" style="display:none">明确重开新窗口</button>
         <span class="sf-meta">可随时重新登录并刷新认证及 cURL</span>
         <span class="sf-meta" id="cnnc-auth-meta"></span></div>
+      <details class="saasflow" id="cnnc-auth-import-help" style="margin-top:8px">
+        <summary style="cursor:pointer"><span class="lab">从当前浏览器导入登录态</span>
+          <span class="sf-hint">不新登录、不弹新窗口</span></summary>
+        <div class="sf-body">
+          <p class="sf-meta">在已登录中核门户的浏览器里打开 F12 Console，执行下面一行复制 token，然后粘贴到此处：</p>
+          <pre style="white-space:pre-wrap;user-select:text"><code>copy(document.cookie.split('; ').find(x =&gt; x.startsWith('token=')).slice(6))</code></pre>
+          <div class="sf-actions">
+            <input type="password" id="cnnc-auth-token-input" autocomplete="off"
+                   placeholder="粘贴当前浏览器 token（AT-...）" style="min-width:300px">
+            <button class="btn" id="cnnc-auth-import">导入当前登录态</button>
+          </div>
+        </div>
+      </details>
     </div>
   </details>
 </section>

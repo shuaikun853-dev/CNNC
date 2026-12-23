@@ -40,6 +40,7 @@ from app.services.customer_prewarm_store import (
     CustomerPrewarmStore,
 )
 from app.services.daily_audit_store import DailyAuditStore, ProcessLock, RemoteIntentConflict
+from app.services.completion_integrity import MissingPriceException, missing_price_records_sha256
 from app.services.incremental_audit_materializer import LegacyWorkbookMaterializer
 from app.services.incremental_audit_runtime import runtime_paths
 from app.services.incremental_audit_status import collect_runtime_status
@@ -55,6 +56,57 @@ BD = "2026-09-15"
 YESTERDAY = "2026-09-14"
 PRODUCER = "customer-prewarm-zhaoshang"
 NO_ROW_REASON = "legacy export missing safe skuId / exact URL result"
+
+
+def _exception_for_build(built):
+    """WP6 operator exception covering the artifact's authoritative missing set."""
+    records = []
+    for record_id in built.missing_record_ids:
+        document, sku, url = record_id.split("|", 2)
+        records.append(
+            {
+                "record_id": record_id,
+                "document_id": document,
+                "sku_id": sku,
+                "ext_url": url,
+                "reason_code": "PREWARM_FAILED_LINK",
+            }
+        )
+    return MissingPriceException(
+        approved_by="业务审批-张三",
+        approved_at="2026-12-09T21:00:00+08:00",
+        reason="业务批准:补采失败链接造成的缺价,允许以例外发布",
+        frozen_snapshot_id=int(built.frozen_snapshot_id),
+        business_date=BD,
+        max_missing_price_rows=len(records),
+        records=tuple(records),
+        manifest_sha256=missing_price_records_sha256(records),
+    )
+
+
+def _publish_with_exception(store, lock, output):
+    """Publish a normal finalize whose intentionally-missing rows are approved.
+
+    WP6: appended failed-link rows are missing prices, and a missing price needs
+    an operator exception (COMPLETE_WITH_EXCEPTIONS); the old tests asserted an
+    unapproved publication, which is exactly the bug the state machine removes.
+    """
+    token = store.acquire_lease(BD, "exception-build", 60)
+    try:
+        built = build_frozen_audit_artifact(
+            store, token, output_identity=f"daily-final-{BD.replace('-', '')}",
+            include_failed_customer_links=True,
+        )
+    finally:
+        store.release_lease(token)
+    exception = _exception_for_build(built)
+    return materialize_frozen_daily_run(
+        store,
+        lock,
+        BD,
+        output,
+        missing_price_exception=exception if exception.records else None,
+    )
 
 # 真实 SaaS 导出的 legacy 表头（不含写入层追加列；真实最终表即此结构）。
 LEGACY_HEADERS = [
@@ -131,7 +183,7 @@ def _seed_frozen_day(
         rows,
         f"{business_date}T10:01:00+00:00",
         headers=list(LEGACY_HEADERS),
-        evidence={"observed_count": len(rows)},
+        evidence={"observed_count": len(rows), "saas_count": len(rows)},
     )["snapshot"]
     store.freeze_snapshot(token, snapshot["id"])
     for item in store.ordered_snapshot_items(snapshot["id"]):
@@ -181,7 +233,7 @@ def _seed_missing_frozen_rows(runtime_root: Path, count: int) -> DailyAuditStore
         rows,
         f"{BD}T10:01:00+00:00",
         headers=list(LEGACY_HEADERS),
-        evidence={"observed_count": len(rows)},
+        evidence={"observed_count": len(rows), "saas_count": len(rows)},
     )["snapshot"]
     store.freeze_snapshot(token, snapshot["id"])
     for item in store.ordered_snapshot_items(snapshot["id"]):
@@ -583,8 +635,8 @@ def test_customer_only_failed_row_uses_persisted_title_and_price(tmp_path, monke
     )
     output = tmp_path / "customer-only.xlsx"
 
-    publication = materialize_frozen_daily_run(
-        store, ProcessLock(tmp_path / "customer-only.lock"), BD, output,
+    publication = _publish_with_exception(
+        store, ProcessLock(tmp_path / "customer-only.lock"), output,
     )
 
     assert publication.materialization is not None
@@ -610,8 +662,8 @@ def test_existing_frozen_identity_is_overlaid_not_appended(tmp_path, monkeypatch
     )
     output = tmp_path / "deduped.xlsx"
 
-    publication = materialize_frozen_daily_run(
-        store, ProcessLock(tmp_path / "dedupe.lock"), BD, output,
+    publication = _publish_with_exception(
+        store, ProcessLock(tmp_path / "dedupe.lock"), output,
     )
 
     assert publication.materialization is not None
@@ -673,8 +725,8 @@ def test_finalized_missing_count_is_immutable_after_prewarm_changes(tmp_path, mo
     store, _prewarm, _jobs = _seed_failure_scenario(tmp_path)
     output = tmp_path / "immutable.xlsx"
 
-    publication = materialize_frozen_daily_run(
-        store, ProcessLock(tmp_path / "immutable.lock"), BD, output,
+    publication = _publish_with_exception(
+        store, ProcessLock(tmp_path / "immutable.lock"), output,
     )
     assert publication.readiness.missing_page_price_rows == 3
     committed_metrics = json.loads(store.get_run(BD)["metrics_json"])
@@ -707,8 +759,8 @@ def test_legacy_finalized_status_uses_workbook_when_projection_metrics_are_missi
     monkeypatch.setattr(mapping_module, "load_zhaoshang_mall_mappings", lambda: [COMIX])
     store, _prewarm, _jobs = _seed_failure_scenario(tmp_path)
     output = tmp_path / "legacy-finalized.xlsx"
-    materialize_frozen_daily_run(
-        store, ProcessLock(tmp_path / "legacy-finalized.lock"), BD, output,
+    _publish_with_exception(
+        store, ProcessLock(tmp_path / "legacy-finalized.lock"), output,
     )
     state_path = runtime_paths(BD, tmp_path).state_path
     with sqlite3.connect(str(state_path)) as connection:
@@ -910,8 +962,8 @@ def test_final_workbook_appends_failed_links_with_native_columns(tmp_path, monke
     store, _prewarm, jobs = _seed_failure_scenario(tmp_path)
     output = tmp_path / "saas_audit_final.xlsx"
 
-    publication = materialize_frozen_daily_run(
-        store, ProcessLock(tmp_path / "finalize.lock"), BD, output,
+    publication = _publish_with_exception(
+        store, ProcessLock(tmp_path / "finalize.lock"), output,
     )
 
     headers, data_rows = _data_rows(output)
@@ -964,8 +1016,8 @@ def test_final_workbook_without_failed_links_appends_zero_rows(tmp_path):
     store = _seed_frozen_day(tmp_path)
     output = tmp_path / "saas_audit_final.xlsx"
 
-    publication = materialize_frozen_daily_run(
-        store, ProcessLock(tmp_path / "finalize.lock"), BD, output,
+    publication = _publish_with_exception(
+        store, ProcessLock(tmp_path / "finalize.lock"), output,
     )
 
     headers, data_rows = _data_rows(output)
@@ -1023,8 +1075,8 @@ def test_existing_rows_are_identical_with_and_without_failed_links(tmp_path, mon
         plain.artifact.audit_response,
     )
     final_output = tmp_path / "saas_audit_final.xlsx"
-    materialize_frozen_daily_run(
-        store, ProcessLock(tmp_path / "finalize.lock"), BD, final_output,
+    _publish_with_exception(
+        store, ProcessLock(tmp_path / "finalize.lock"), final_output,
     )
     plain_headers, plain_rows = _data_rows(plain_output)
     final_headers, final_rows = _data_rows(final_output)

@@ -1,5 +1,6 @@
 from enum import Enum
 from decimal import Decimal
+from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
@@ -251,6 +252,17 @@ class SupplementSameProductAnalyzeRequest(StrictModel):
 
 
 class SaasSameProductApprovalItem(StrictModel):
+    #: Program-grouped CNNC attributes (exact-name rules, see
+    #: ``app.services.customer_match_attributes``). Empty keeps the
+    #: historic title-only behaviour for records built without detail.
+    customerAttributes: list[dict[str, Any]] = Field(default_factory=list)
+    #: Matching strategy a formal STEP-1 entry selected for this record.
+    #: Absent/empty keeps ``legacy`` so every other same-product tool is
+    #: unaffected.
+    matchingPolicy: str = "legacy"
+    #: ``VERIFIED`` / ``VERIFIED_EMPTY`` when the Detail response proved the
+    #: attributes; ``UNVERIFIED`` (or empty) means the model stage must not run.
+    attributeStatus: str = ""
     vCommodityId: str = ""
     queryStr: str = ""
     syncState: str = ""
@@ -272,6 +284,10 @@ class SaasSameProductApprovalItem(StrictModel):
     customer_price: Decimal | None = None
     referencePrice: Decimal | None = None
     reference_price: Decimal | None = None
+    #: Crawl page-price status/source projected from the finalize overlay.  Only
+    #: used as price-review evidence; identity decisions never read them.
+    pagePriceStatus: str = ""
+    pagePriceSource: str = ""
 
     @field_validator("price", "pageActualPrice", "page_actual_price", "customerPrice", "customer_price", "referencePrice", "reference_price", mode="before")
     @classmethod

@@ -541,6 +541,52 @@ def test_stage_reuses_success_resets_on_fingerprint_and_recovers_claim(store):
     assert store.get_stage_work(reset["id"])["state"] == "RETRYABLE_FAILED"
 
 
+def test_auth_outage_refund_does_not_consume_attempt_or_elapsed_budget(store):
+    """A tick-level auth outage must not terminalise a healthy DETAIL backlog.
+
+    ``refund_attempt`` gives the claim back: neither the retry attempt nor the
+    cumulative elapsed budget is consumed, while the diagnostic and the
+    RETRYABLE_FAILED state are still persisted.  A later genuine failure
+    consumes budget normally again.
+    """
+    lease = _lease(store)
+    item_id = store.ingest_snapshot(lease, [_row()])["members"][0]["audit_item_id"]
+    pending = store.ensure_stage_work(lease, item_id, "DETAIL", "detail-fp-auth")
+    first = store.claim_stage_work(
+        lease, pending["id"], max_attempts=3, max_elapsed_seconds=300
+    )
+    assert first["attempts"] == 1
+    refunded = store.fail_stage_work(
+        lease,
+        pending["id"],
+        elapsed_seconds=7.5,
+        error="CnncAuthUnavailable: SSO_LOGIN_REQUIRED",
+        retryable=True,
+        max_attempts=3,
+        max_elapsed_seconds=300,
+        refund_attempt=True,
+    )
+    assert refunded["state"] == "RETRYABLE_FAILED"
+    assert refunded["attempts"] == 0
+    assert refunded["elapsed_seconds"] == 0
+    assert "CnncAuthUnavailable" in refunded["error_text"]
+    again = store.claim_stage_work(
+        lease, pending["id"], max_attempts=3, max_elapsed_seconds=300
+    )
+    assert again["attempts"] == 1
+    real = store.fail_stage_work(
+        lease,
+        pending["id"],
+        elapsed_seconds=2.0,
+        error="TimeoutError",
+        retryable=True,
+        max_attempts=3,
+        max_elapsed_seconds=300,
+    )
+    assert real["attempts"] == 1
+    assert real["elapsed_seconds"] == 2.0
+
+
 def test_remote_intent_is_durable_conflict_and_unknown_submit_never_reclaims(store):
     lease = _lease(store)
     job = store.prepare_remote_intent(lease, "mall-A:hash", "daily-20260811-mall-A", "payload-a")
