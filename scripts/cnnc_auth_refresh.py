@@ -39,6 +39,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -48,6 +50,7 @@ import time
 from datetime import date, datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Mapping
 from urllib.parse import urlparse
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -228,7 +231,9 @@ def _login_failed_mutator(
     return mutator
 
 
-def _verify_curl_sync(at: str, curl_files) -> tuple[list[str], list[str]]:
+def _verify_curl_sync(
+    at: str, curl_files, *, expected_digests: Mapping[str, str] | None = None
+) -> tuple[list[str], list[str]]:
     """手动恢复严格后置条件：逐个核验期望 cURL 文件（2026-09-10）。
 
     对每个期望文件检查：存在、load_curl_command 可解析、内容含新 AT（与
@@ -237,17 +242,40 @@ def _verify_curl_sync(at: str, curl_files) -> tuple[list[str], list[str]]:
     的宽松语义。
 
     返回 (synced_names, failed_names)；名字只含文件名，绝不含路径或 AT。
+
+    提供 ``expected_digests`` 时必须覆盖精确的期望目标集合；内容比对以调用方
+    在写入前冻结的完整摘要为准，同时保留“必须出现新 AT”的后置语义。
     """
+    targets = tuple(Path(path) for path in (curl_files or ()))
+    expected_paths = [str(target) for target in targets]
+    if expected_digests is not None:
+        if not isinstance(expected_digests, Mapping):
+            return [], [target.name for target in targets]
+        if (
+            len(expected_digests) != len(expected_paths)
+            or set(expected_digests) != set(expected_paths)
+        ):
+            return [], [target.name for target in targets]
     synced: list[str] = []
     failed: list[str] = []
-    for path in curl_files or ():
-        name = Path(path).name
+    for target in targets:
+        name = target.name
         try:
-            target = Path(path)
-            text = target.read_text(encoding="utf-8", errors="replace")
+            raw = target.read_bytes()
+            text = raw.decode("utf-8", errors="replace")
             load_curl_command(target)
             if not at or at not in text:
                 raise ValueError("new AT not injected")
+            if expected_digests is not None:
+                expected = expected_digests.get(str(target))
+                if (
+                    not isinstance(expected, str)
+                    or len(expected) != 64
+                    or not hmac.compare_digest(
+                        hashlib.sha256(raw).hexdigest(), expected
+                    )
+                ):
+                    raise ValueError("cURL content differs from the completed sync")
         except Exception:  # noqa: BLE001 — 读取/解析/缺失一律按未同步
             failed.append(name)
         else:
@@ -544,7 +572,13 @@ def run_curl_refresh(provider=None, result_path=None, lock_path=None,
                 _, stale_files = _verify_curl_sync(at, getattr(provider, "curl_files", ()))
                 if stale_files:
                     try:
-                        provider.sync_curl_files(at)
+                        # Guarded provider paths re-read the persisted generation
+                        # under their state lock before touching any cURL file.
+                        try:
+                            provider._sync_require_current_state = True
+                            provider.sync_curl_files(at)
+                        finally:
+                            provider._sync_require_current_state = False
                     except core.CnncAuthError as exc:
                         if exc.status != core.CnncAuthStatus.CURL_SYNC_FAILED:
                             raise
@@ -899,6 +933,48 @@ def run_selftest() -> int:
     return 0
 
 
+def run_coordinated_login_cli(persistent: bool = False) -> int:
+    """Compatibility CLI entry routed through the single login coordinator.
+
+    It never opens/attaches a browser itself and never enters the old blocking
+    ``run_login_and_recover`` primitive.  The detached worker owns the fresh
+    isolated profile and reports through coordinator metadata; this CLI only
+    prints a non-secret task receipt (and is not a completion certificate).
+    """
+
+    from app.services.cnnc_login_coordinator import LoginCoordinatorError
+    from app.services.cnnc_login_launcher import default_login_coordinator
+
+    try:
+        version = core.CnncAuthProvider().current_credential_version()
+    except Exception:  # noqa: BLE001
+        version = "unreadable"
+    coordinator = default_login_coordinator()
+    try:
+        result = coordinator.start_or_attach(
+            origin="legacy-cli",
+            idempotency_key="cli-" + uuid4().hex,
+            credential_version_at_start=version,
+        )
+    except (OSError, LoginCoordinatorError) as exc:
+        print("LOGIN_COORDINATOR_UNAVAILABLE code=%s" % getattr(exc, "code", type(exc).__name__),
+              file=sys.stderr)
+        return 2
+    task = result.get("task") or {}
+    print(
+        "LOGIN_TASK_ACCEPTED state=%s created=%s attempt_id=%s generation=%s"
+        % (
+            task.get("state") or "NONE",
+            str(bool(result.get("created"))).lower(),
+            task.get("attempt_id") or "",
+            task.get("generation") or 0,
+        )
+    )
+    if result.get("needs_reconcile"):
+        return 2
+    return 0 if result.get("available") else 2
+
+
 def main(argv: list[str] | None = None) -> int:
     _force_utf8_stdio()
     parser = argparse.ArgumentParser(
@@ -938,7 +1014,7 @@ def main(argv: list[str] | None = None) -> int:
     group.add_argument(
         "--login-and-recover",
         action="store_true",
-        help="Dashboard 重登按钮使用；打开/接管门户 Chrome→捕获 token→verify→publish",
+        help="转交登录协调者（异步回执，不完成/不阻塞；GUI 请用 Dashboard 入口）",
     )
     parser.add_argument(
         "--persistent",
@@ -966,7 +1042,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.ensure:
         return cmd_ensure()
     if args.login_and_recover:
-        return run_login_and_recover(persistent=args.persistent)
+        return run_coordinated_login_cli(persistent=args.persistent)
     return cmd_status()
 
 

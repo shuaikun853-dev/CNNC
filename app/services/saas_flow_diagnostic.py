@@ -820,7 +820,12 @@ class SaasFlowDiagnosticService:
             now = self._monotonic()
             self._cache[business_date] = (now, payload)
             self._last_fresh_read_at = now
-            return dict(payload)
+            return self._with_freshness(payload, 0.0)
+
+    def _with_freshness(self, payload: dict[str, Any], age: float) -> dict[str, Any]:
+        age = max(0.0, age)
+        return {**payload, "cache_age_seconds": age, "cache_ttl_seconds": self._cache_ttl_seconds,
+                "next_refresh_ms": max(1000, int((self._cache_ttl_seconds - age) * 1000) + 50)}
 
     def _cached_or_limited(self, business_date: str, force_refresh: bool) -> dict[str, Any] | None:
         """命中缓存或被限流时返回可复用 payload,需要 fresh build 时返回 None。"""
@@ -833,12 +838,12 @@ class SaasFlowDiagnosticService:
             blocked = dict(payload)
             blocked["cached"] = True
             blocked["rate_limited"] = True
-            return blocked
+            return self._with_freshness(blocked, now - cached_at)
         if not force_refresh and now - cached_at < self._cache_ttl_seconds:
             fresh = dict(payload)
             fresh["cached"] = True
             fresh["rate_limited"] = False
-            return fresh
+            return self._with_freshness(fresh, now - cached_at)
         return None
 
     # -- 组装 ---------------------------------------------------------------

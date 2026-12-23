@@ -18,7 +18,10 @@ CNNC 无 refresh-token API，刷新链为：
 
 from __future__ import annotations
 
+import errno
 import json
+import hashlib
+import hmac
 import logging
 import os
 import platform
@@ -34,7 +37,7 @@ import urllib.request
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator, NamedTuple
+from typing import Any, Callable, Iterator, Mapping, NamedTuple
 from uuid import uuid4
 
 logger = logging.getLogger(__name__)
@@ -86,6 +89,7 @@ HARVEST_TIMEOUT_SECONDS = 180.0
 EXCHANGE_TIMEOUT_SECONDS = 30.0
 VERIFY_TIMEOUT_SECONDS = 30.0
 CURL_BACKUP_KEEP = 5
+CURL_SYNC_EVIDENCE_SCHEMA = 1
 
 # SSO 断路器：harvest 失败（SSO 会话失效）后的冷却窗口，避免每个 tick 都弹浏览器。
 SSO_RETRY_COOLDOWN_SECONDS = 900.0
@@ -196,6 +200,44 @@ def replace_token_fields(text: str, token: str) -> tuple[str, int]:
         r"(?i)(access-token:\s*)[^\s'\"]+", lambda m: m.group(1) + token, new_text)
     return new_text, n1 + n2
 
+
+def _curl_credential_values(parsed: Mapping[str, Any]) -> list[str]:
+    """All token-bearing values understood by the cURL templates."""
+
+    values: list[str] = []
+    cookie_values: list[str] = []
+    for name, raw_value in parsed.get("headers") or []:
+        header = str(name or "").strip().lower()
+        value = str(raw_value or "").strip()
+        if header in {"access-token", "token"}:
+            values.append(value)
+        elif header == "cookie":
+            cookie_values.append(str(raw_value or ""))
+    if parsed.get("cookie"):
+        cookie_values.append(str(parsed.get("cookie") or ""))
+    for raw_cookie in cookie_values:
+        for part in raw_cookie.split(";"):
+            name, sep, value = part.partition("=")
+            if sep and name.strip().lower() == "token":
+                values.append(value.strip())
+    return values
+
+
+def _curl_text_has_target_credentials(
+    parsed: Mapping[str, Any], text: str, token: str
+) -> bool:
+    """Credential fields must all name the planned token; token-free templates pass."""
+
+    values = _curl_credential_values(parsed)
+    if values:
+        return all(value == token for value in values)
+    legacy_matches = AT_RE.findall(text)
+    if legacy_matches:
+        return all(value == token for value in legacy_matches)
+    # 没有任何可核验的目标凭据字段：不能把“无需替换”误当作同步成功。
+    return False
+
+
 _LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[str, threading.RLock] = {}
 
@@ -284,6 +326,26 @@ def _credential_signature(state: dict[str, Any] | None) -> CredentialSignature:
         str(current.get("last_refresh_at") or ""),
         str(current.get("last_verify_at") or ""),
     )
+
+
+def credential_version(state: dict[str, Any] | None) -> str:
+    """Non-secret generation fingerprint used by conditional publishers.
+
+    New state writes include a random ``state_version``.  Historical states
+    without that additive field fall back to a digest of the existing
+    credential signature, so concurrent publishers still have a stable CAS
+    token without requiring any migration or logging credentials.
+    """
+
+    current = state or {}
+    explicit = current.get("state_version")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    signature = _credential_signature(current)
+    if not signature.token:
+        return "no-credential"
+    encoded = json.dumps(list(signature), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return "sig-" + hashlib.sha256(encoded).hexdigest()[:24]
 
 
 def _credential_superseded(
@@ -661,6 +723,15 @@ class CnncAuthProvider:
         #: Last cURL sync outcome observed by this provider instance
         #: (``OK`` / ``CURL_SYNC_FAILED`` / ``""`` when never attempted).
         self.last_curl_sync_status = ""
+        #: Non-secret SHA-256 snapshot of each expected cURL file taken at the
+        #: end of this instance's successful sync.  The login worker compares
+        #: the actual bytes against it before reporting full success.
+        self.last_curl_sync_digests: dict[str, str] = {}
+        #: Additive generation identifier written by the latest successful
+        #: manual publish on this instance (never a credential).
+        self.last_published_state_version = ""
+        self._sync_expected_state_version: str | None = None
+        self._sync_evidence_task: Mapping[str, Any] | None = None
 
     # ------------------------------------------------------------------ 默认依赖
 
@@ -1604,10 +1675,12 @@ class CnncAuthProvider:
                     raise
                 raise effective_exc from exc
             now = _utc_now_iso()
+            published_state_version = uuid4().hex
             try:
                 self._write_state_checked(
                     {
                         "schema": 1,
+                        "state_version": published_state_version,
                         "access_token": at,
                         "obtained_at": now,
                         "source": "harvest",
@@ -1627,10 +1700,17 @@ class CnncAuthProvider:
                     raise
                 raise effective_exc from failure
             # 新 Token 已成功发布：解除旧的 durable Prewarm 暂停（若存在）。
-            self._resume_prewarm_pause_if_present(credential_version=now)
+            self._resume_prewarm_pause_if_present(
+                credential_version=now,
+                expected_state_version=published_state_version,
+            )
             synced: list[str] = []
             try:
-                synced = self.sync_curl_files(at)
+                self._sync_expected_state_version = published_state_version
+                try:
+                    synced = self.sync_curl_files(at)
+                finally:
+                    self._sync_expected_state_version = None
                 self.last_curl_sync_status = CnncAuthStatus.OK
             except CnncAuthError as exc:
                 self.last_curl_sync_status = CnncAuthStatus.CURL_SYNC_FAILED
@@ -1911,9 +1991,11 @@ class CnncAuthProvider:
                 if not at:
                     continue
                 now = _utc_now_iso()
+                bootstrap_state_version = uuid4().hex
                 self._write_state_checked(
                     {
                         "schema": 1,
+                        "state_version": bootstrap_state_version,
                         "access_token": at,
                         "obtained_at": now,
                         "source": "bootstrap_from_curl",
@@ -1925,7 +2007,10 @@ class CnncAuthProvider:
                     }
                 )
                 self._log(f"bootstrap access_token from {candidate.name}")
-                self._resume_prewarm_pause_if_present(credential_version=now)
+                self._resume_prewarm_pause_if_present(
+                    credential_version=now,
+                    expected_state_version=bootstrap_state_version,
+                )
                 return at
         if read_error is not None:
             failure = CnncAuthError(
@@ -2246,6 +2331,30 @@ class CnncAuthProvider:
                 "cooldown_remaining_seconds": 0.0,
             }
 
+    def get_auth_evidence(self) -> dict[str, str]:
+        """Local-only evidence for reminder/outage decisions; never probes.
+
+        Unknown/corrupt state is explicitly ``indeterminate``.  No token,
+        cookie, response body or filesystem path is returned.
+        """
+
+        try:
+            from app.services.cnnc_auth_evidence import classify_persisted_auth_evidence
+
+            loaded = self._state_read()
+            evidence = classify_persisted_auth_evidence(
+                loaded.state, condition=loaded.condition
+            )
+            return evidence.as_dict()
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "classification": "indeterminate",
+                "evidence_version": "aev-unavailable",
+                "reason_code": "EVIDENCE_READ_" + type(exc).__name__,
+                "source": "persisted_auth_state_v1",
+                "status": "",
+            }
+
     def _get_status_impl(self) -> dict[str, Any]:
         loaded = self._state_read()
         if loaded.condition in {STATE_READ_ERROR, STATE_INVALID}:
@@ -2301,24 +2410,52 @@ class CnncAuthProvider:
             ),
         }
 
-    def publish_manual_token(self, token: str, *, source: str = "manual-portal") -> str:
-        """人工登录捕获的新门户 token：验证→发布 state→同步 cURL→ledger。
+    def current_credential_version(self) -> str:
+        """Read-only generation fingerprint for a coordinator/commit fence."""
 
-        验证失败绝不写 state（防止坏 token 覆盖可用 token）。本方法不触发
-        harvest/refresh；调用方负责确保 token 来自受控浏览器。
+        return credential_version(self._require_readable_state())
+
+    def publish_manual_token(
+        self,
+        token: str,
+        *,
+        source: str = "manual-portal",
+        expected_credential_version: str | None = None,
+        commit_guard: Callable[[], bool] | None = None,
+        after_state_written: Callable[[str], None] | None = None,
+        evidence_task: Mapping[str, Any] | None = None,
+    ) -> str:
+        """人工登录/导入凭证：验证→条件写入 state→同步 cURL→ledger。
+
+        Optimistic concurrency is checked again under the provider state lock
+        immediately before writing.  ``commit_guard`` is evaluated in that same
+        critical section (for the login worker it acquires only the short
+        coordinator task lock).  A stale generation never writes state.
         """
+
         token = str(token or "").strip()
         if not is_access_token(token):
             raise CnncAuthError(
                 CnncAuthStatus.AT_VERIFY_FAILED, "新门户 token 形态不合法"
+            )
+        observed_version = self.current_credential_version()
+        if (
+            expected_credential_version is not None
+            and str(expected_credential_version) != observed_version
+        ):
+            raise CnncAuthError(
+                CnncAuthStatus.AUTH_RETRY_FAILED,
+                "凭证版本在提交前已变化，拒绝旧代际发布",
             )
         if not self._verify(token):
             raise CnncAuthError(
                 CnncAuthStatus.AT_VERIFY_FAILED, "新门户 token 只读业务验证未通过"
             )
         now = _utc_now_iso()
+        new_state_version = uuid4().hex
         state = {
             "schema": 1,
+            "state_version": new_state_version,
             "access_token": token,
             "obtained_at": now,
             "source": source,
@@ -2330,22 +2467,51 @@ class CnncAuthProvider:
             "last_verify_at": now,
             "last_error": "",
         }
+        sync_failure: CnncAuthError | None = None
+        synced: list[str] = []
         with self._locked(wait_seconds=15):
+            current_state = self._require_readable_state()
+            if credential_version(current_state) != observed_version:
+                raise CnncAuthError(
+                    CnncAuthStatus.AUTH_RETRY_FAILED,
+                    "凭证版本在验证后被并发写入更新，拒绝发布旧凭证",
+                )
+            if commit_guard is not None and not bool(commit_guard()):
+                raise CnncAuthError(
+                    CnncAuthStatus.AUTH_RETRY_FAILED,
+                    "登录任务代际已失效，拒绝发布凭证",
+                )
             self._write_state_checked(state)
-        self._resume_prewarm_pause_if_present(credential_version=now)
-        try:
-            synced = self.sync_curl_files(token)
-            self.last_curl_sync_status = CnncAuthStatus.OK
-        except CnncAuthError as exc:
-            # Token was verified and the state published: classify cURL sync as
-            # an explicit business status for callers (partial success, rc=4)
-            # instead of a token-verification failure.
-            self.last_curl_sync_status = CnncAuthStatus.CURL_SYNC_FAILED
-            self._safe_log_warning(
-                "cnnc auth publish_manual_token cURL sync failed (%s)",
-                exc.status,
+            self.last_published_state_version = new_state_version
+            self._resume_prewarm_pause_if_present(
+                credential_version=now,
+                expected_state_version=new_state_version,
             )
-            raise
+            if after_state_written is not None:
+                after_state_written(new_state_version)
+            try:
+                previous_evidence_task = self._sync_evidence_task
+                self._sync_evidence_task = evidence_task
+                try:
+                    self._sync_expected_state_version = new_state_version
+                    try:
+                        synced = self.sync_curl_files(token)
+                    finally:
+                        self._sync_expected_state_version = None
+                finally:
+                    self._sync_evidence_task = previous_evidence_task
+                self.last_curl_sync_status = CnncAuthStatus.OK
+            except CnncAuthError as exc:
+                # Token was verified and the state published: classify cURL
+                # sync as an explicit partial outcome, never as verify failure.
+                self.last_curl_sync_status = CnncAuthStatus.CURL_SYNC_FAILED
+                sync_failure = exc
+                self._safe_log_warning(
+                    "cnnc auth publish_manual_token cURL sync failed (%s)",
+                    exc.status,
+                )
+        if sync_failure is not None:
+            raise sync_failure
         try:
             self.ledger(CnncAuthStatus.REFRESHED, at=redact_secret(token),
                         files=len(synced), exchange=source)
@@ -2358,31 +2524,109 @@ class CnncAuthProvider:
 
     # ------------------------------------------------------------------ cURL 同步
 
-    def sync_curl_files(self, new_at: str) -> list[str]:
-        """把新 AT 同步进业务 cURL 文件：tmp 全部就绪后再逐个原子替换。"""
-        plan: list[tuple[Path, Path]] = []  # (目标文件, tmp)
+    def sync_curl_files(self, new_at: str, *, require_current_state: bool = False) -> list[str]:
+        """把新 AT 同步进业务 cURL 文件，可选地在 provider 锁内再做代际核对。
+
+        Production call sites set ``_sync_expected_state_version`` while already
+        holding the provider lock, or ``_sync_require_current_state`` before a
+        standalone guarded call.  Direct low-level callers retain the historical
+        unguarded primitive for compatibility; every production call path is
+        guarded and refuses to write a token that is no longer persisted.
+        """
+
+        self.last_curl_sync_digests = {}
+        expected = getattr(self, "_sync_expected_state_version", None)
+        if expected is not None:
+            state = self._require_readable_state()
+            if (
+                credential_version(state) != expected
+                or _valid_persisted_token(state) != new_at
+            ):
+                raise CnncAuthError(
+                    CnncAuthStatus.CURL_SYNC_FAILED,
+                    "cURL 同步被拒：新凭证已被更新代际取代",
+                )
+            return self._sync_curl_files_unlocked(
+                new_at, evidence_state_version=expected
+            )
+        if require_current_state or getattr(self, "_sync_require_current_state", False):
+            with self._locked(wait_seconds=self.lock_wait_seconds):
+                state = self._require_readable_state()
+                if _valid_persisted_token(state) != new_at:
+                    raise CnncAuthError(
+                        CnncAuthStatus.CURL_SYNC_FAILED,
+                        "cURL 同步被拒：待同步凭证不是当前已发布版本",
+                    )
+                return self._sync_curl_files_unlocked(
+                    new_at, evidence_state_version=credential_version(state)
+                )
+        return self._sync_curl_files_unlocked(new_at)
+
+    def _sync_curl_files_unlocked(
+        self, new_at: str, *, evidence_state_version: str | None = None
+    ) -> list[str]:
+        """把新 AT 同步进业务 cURL 文件：先冻结完整计划与期望摘要，再替换。"""
+        plan: list[dict[str, Any]] = []
         tmp_paths: list[Path] = []
         try:
+            seen_targets: set[str] = set()
             for path in self.curl_files:
                 target = Path(path)
+                key = str(target)
+                if key in seen_targets:
+                    raise CnncAuthError(
+                        CnncAuthStatus.CURL_SYNC_FAILED,
+                        f"cURL 同步目标重复: {target.name}",
+                    )
+                seen_targets.add(key)
                 if not target.exists():
-                    continue
-                text = target.read_bytes().decode("utf-8", errors="replace")
-                new_text, count = replace_token_fields(text, new_at)
-                if count == 0:
+                    raise CnncAuthError(
+                        CnncAuthStatus.CURL_SYNC_FAILED,
+                        f"cURL 同步目标缺失: {target.name}",
+                    )
+                original = target.read_bytes()
+                text = original.decode("utf-8", errors="replace")
+                field_text, field_count = replace_token_fields(text, new_at)
+                if field_count:
+                    new_text = field_text
+                    count = field_count
+                else:
                     # 兼容旧模板：字段名不在时回退旧 AT 形态替换。
                     new_text, count = AT_RE.subn(new_at, text)
-                if count == 0 or new_text == text:
-                    continue
-                tmp = target.with_name(f"{target.name}.{uuid4().hex}.tmp")
-                tmp.write_bytes(new_text.encode("utf-8"))
-                tmp_paths.append(tmp)
-                load_curl_command(tmp)  # 校验 tmp 仍可解析
-                if new_at not in tmp.read_text(encoding="utf-8", errors="replace"):
+                changed = new_text != text
+                prepared = new_text.encode("utf-8") if changed else original
+                candidate_text = new_text if changed else text
+                parsed = parse_curl_command(candidate_text)
+                if not _curl_text_has_target_credentials(
+                    parsed, candidate_text, new_at
+                ):
                     raise CnncAuthError(
-                        CnncAuthStatus.CURL_SYNC_FAILED, f"tmp 未包含新 AT: {target.name}"
+                        CnncAuthStatus.CURL_SYNC_FAILED,
+                        f"cURL 同步目标凭证字段未通过核验: {target.name}",
                     )
-                plan.append((target, tmp))
+                digest = hashlib.sha256(prepared).hexdigest()
+                item: dict[str, Any] = {
+                    "target": target,
+                    "tmp": None,
+                    "original": original,
+                    "prepared": prepared,
+                    "digest": digest,
+                    "changed": changed,
+                }
+                if changed:
+                    tmp = target.with_name(f"{target.name}.{uuid4().hex}.tmp")
+                    tmp.write_bytes(prepared)
+                    tmp_paths.append(tmp)
+                    tmp_parsed = load_curl_command(tmp)  # 校验实际落地字节可解析
+                    if not _curl_text_has_target_credentials(
+                        tmp_parsed, candidate_text, new_at
+                    ):
+                        raise CnncAuthError(
+                            CnncAuthStatus.CURL_SYNC_FAILED,
+                            f"cURL 同步 tmp 凭证字段未通过核验: {target.name}",
+                        )
+                    item["tmp"] = tmp
+                plan.append(item)
         except CnncAuthError:
             self._cleanup_tmps(tmp_paths)
             raise
@@ -2393,31 +2637,455 @@ class CnncAuthProvider:
                 f"cURL 同步准备失败: {type(exc).__name__}",
             ) from exc
         if not plan:
+            self.last_curl_sync_digests = {}
             return []
 
-        replaced: list[tuple[Path, bytes]] = []
+        expected_digests = {
+            str(item["target"]): str(item["digest"]) for item in plan
+        }
+        if evidence_state_version:
+            try:
+                self._write_curl_sync_evidence(
+                    state_version=evidence_state_version,
+                    token=new_at,
+                    expected_digests=expected_digests,
+                    task=self._sync_evidence_task,
+                )
+            except CnncAuthError:
+                self._cleanup_tmps(tmp_paths)
+                raise
+
+        changed_plan = [item for item in plan if item["changed"]]
+        if not changed_plan:
+            if not self._curl_targets_match_digests(expected_digests):
+                raise CnncAuthError(
+                    CnncAuthStatus.CURL_SYNC_FAILED,
+                    "cURL 同步内容在计划确认后发生变化",
+                )
+            self.last_curl_sync_digests = expected_digests
+            return []
+
+        replaced: list[tuple[Path, bytes, bytes]] = []
         stamp = time.strftime("%Y%m%d%H%M%S")
         try:
-            for target, tmp in plan:
-                current = target.read_bytes()
-                target.with_name(f"{target.name}.bak_{stamp}").write_bytes(current)
-                try:
-                    os.replace(tmp, target)
-                finally:
-                    self._prune_backups(target)
-                replaced.append((target, current))
+            for item in changed_plan:
+                self._publish_one_curl_item(item, stamp)
+                target = item["target"]
+                replaced.append((target, item["original"], item["prepared"]))
+        except CnncAuthError:
+            self._rollback_replaced(replaced)
+            self._cleanup_tmps(
+                [item["tmp"] for item in changed_plan if item["tmp"].exists()]
+            )
+            raise
         except OSError as exc:
-            for target, content in replaced:
-                try:
-                    target.write_bytes(content)
-                except OSError:
-                    pass
-            self._cleanup_tmps([tmp for _target, tmp in plan if tmp.exists()])
+            self._rollback_replaced(replaced)
+            self._cleanup_tmps(
+                [item["tmp"] for item in changed_plan if item["tmp"].exists()]
+            )
             raise CnncAuthError(
                 CnncAuthStatus.CURL_SYNC_FAILED,
                 f"cURL 替换失败，已回滚: {type(exc).__name__}",
             ) from exc
-        return [str(target) for target, _tmp in plan]
+        if not self._curl_targets_match_digests(expected_digests):
+            # 替换完成后若又被外部改动，不回滚覆盖其更新内容；让调用方进入
+            # 已发布/PARTIAL 路径并等待显式核对。
+            raise CnncAuthError(
+                CnncAuthStatus.CURL_SYNC_FAILED,
+                "cURL 同步后内容摘要核验失败",
+            )
+        self.last_curl_sync_digests = expected_digests
+        return [str(item["target"]) for item in changed_plan]
+
+    @staticmethod
+    def _link_without_overwrite(source: Path, target: Path) -> bool:
+        try:
+            os.link(source, target)
+        except OSError as exc:
+            if (
+                isinstance(exc, FileExistsError)
+                or getattr(exc, "errno", None) == errno.EEXIST
+                or getattr(exc, "winerror", None) in {80, 183}
+            ):
+                return False
+            raise
+        return True
+
+    @staticmethod
+    def _discard_curl_displacement(displaced: Path, directory: Path) -> None:
+        try:
+            displaced.unlink(missing_ok=True)
+        except OSError:
+            return
+        try:
+            directory.rmdir()
+        except OSError:
+            pass
+
+    def _restore_external_curl_displacement(
+        self, target: Path, displaced: Path, directory: Path
+    ) -> None:
+        """Put moved bytes back only when target is absent; never overwrite a newer file."""
+        try:
+            restored = self._link_without_overwrite(displaced, target)
+        except OSError:
+            return
+        if restored:
+            self._discard_curl_displacement(displaced, directory)
+        # target already contains still-newer bytes: keep displaced external bytes intact.
+
+    def _restore_original_curl_displacement(
+        self,
+        target: Path,
+        original: bytes,
+        displaced: Path,
+        directory: Path,
+    ) -> None:
+        try:
+            current = displaced.read_bytes()
+        except OSError:
+            return
+        if current != original:
+            self._restore_external_curl_displacement(target, displaced, directory)
+            return
+        try:
+            restored = self._link_without_overwrite(displaced, target)
+        except OSError:
+            return
+        # If target was recreated during the rollback, keep that newer file and
+        # discard only our verified original quarantine copy (backup also exists).
+        if restored or target.exists():
+            self._discard_curl_displacement(displaced, directory)
+
+    def _restore_original_bytes_without_overwrite(
+        self, target: Path, original: bytes
+    ) -> bool:
+        restore_tmp = target.with_name(f"{target.name}.{uuid4().hex}.restore.tmp")
+        try:
+            with restore_tmp.open("xb") as output:
+                output.write(original)
+                output.flush()
+                os.fsync(output.fileno())
+            return self._link_without_overwrite(restore_tmp, target)
+        finally:
+            try:
+                restore_tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _publish_one_curl_item(self, item: Mapping[str, Any], stamp: str) -> None:
+        target = Path(item["target"])
+        tmp = Path(item["tmp"])
+        original = bytes(item["original"])
+        directory = target.parent / f".cnnc-curl-sync-{uuid4().hex}"
+        displaced = directory / target.name
+        try:
+            directory.mkdir()
+            try:
+                # Atomically displace the pathname.  A concurrent writer either
+                # wins before this rename (we see its bytes in displaced) or can
+                # only create a fresh target that our no-clobber link will keep.
+                os.replace(target, displaced)
+            except OSError:
+                try:
+                    directory.rmdir()
+                except OSError:
+                    pass
+                raise
+            try:
+                moved = displaced.read_bytes()
+            except OSError:
+                self._restore_external_curl_displacement(
+                    target, displaced, directory
+                )
+                raise
+            if moved != original:
+                self._restore_external_curl_displacement(
+                    target, displaced, directory
+                )
+                raise CnncAuthError(
+                    CnncAuthStatus.CURL_SYNC_FAILED,
+                    f"cURL 同步替换前目标被其他写者修改: {target.name}",
+                )
+            try:
+                target.with_name(f"{target.name}.bak_{stamp}").write_bytes(moved)
+            except OSError:
+                self._restore_original_curl_displacement(
+                    target, original, displaced, directory
+                )
+                raise
+            try:
+                published = self._link_without_overwrite(tmp, target)
+            except OSError:
+                self._restore_original_curl_displacement(
+                    target, original, displaced, directory
+                )
+                raise
+            if not published:
+                # A newer writer recreated target while it was absent.  Keep
+                # that file, discard only our displaced old original.
+                self._discard_curl_displacement(displaced, directory)
+                raise CnncAuthError(
+                    CnncAuthStatus.CURL_SYNC_FAILED,
+                    f"cURL 同步发布时目标已被其他写者新建: {target.name}",
+                )
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            # published target is our prepared inode; displaced is only the old
+            # planned original and has already been preserved as the backup.
+            self._discard_curl_displacement(displaced, directory)
+        finally:
+            self._prune_backups(target)
+
+    def _rollback_one_replaced(
+        self, target: Path, original: bytes, prepared: bytes
+    ) -> None:
+        directory = target.parent / f".cnnc-curl-sync-{uuid4().hex}"
+        displaced = directory / target.name
+        try:
+            directory.mkdir()
+        except OSError:
+            return
+        try:
+            os.replace(target, displaced)
+        except FileNotFoundError:
+            try:
+                directory.rmdir()
+            except OSError:
+                pass
+            try:
+                self._restore_original_bytes_without_overwrite(target, original)
+            except OSError:
+                pass
+            return
+        except OSError:
+            try:
+                directory.rmdir()
+            except OSError:
+                pass
+            return
+        try:
+            current = displaced.read_bytes()
+        except OSError:
+            self._restore_external_curl_displacement(target, displaced, directory)
+            return
+        if current != prepared:
+            # Somebody replaced our published inode before rollback.  Put
+            # those newer bytes back without overwriting an even newer file.
+            self._restore_external_curl_displacement(target, displaced, directory)
+            return
+        try:
+            self._restore_original_bytes_without_overwrite(target, original)
+        except OSError:
+            pass
+        # target either is restored to original or now holds newer external
+        # bytes; our displaced prepared inode can never overwrite either.
+        self._discard_curl_displacement(displaced, directory)
+
+    def _rollback_replaced(self, replaced: list[tuple[Path, bytes, bytes]]) -> None:
+        for target, original, prepared in reversed(replaced):
+            try:
+                self._rollback_one_replaced(target, original, prepared)
+            except Exception:  # noqa: BLE001 — rollback must never hide the primary failure
+                pass
+
+    def _curl_targets_match_digests(
+        self, expected_digests: Mapping[str, str]
+    ) -> bool:
+        try:
+            for path in self.curl_files:
+                target = Path(path)
+                expected = expected_digests.get(str(target))
+                if not expected:
+                    return False
+                if hashlib.sha256(target.read_bytes()).hexdigest() != expected:
+                    return False
+        except OSError:
+            return False
+        return True
+
+    def _curl_sync_evidence_path(self) -> Path:
+        return self.state_path.with_name(
+            f"{self.state_path.name}.curl_sync_evidence.json"
+        )
+
+    @staticmethod
+    def _normalized_sync_task(
+        task: Mapping[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        if task is None:
+            return None
+        if not isinstance(task, Mapping):
+            raise CnncAuthError(
+                CnncAuthStatus.CURL_SYNC_FAILED,
+                "cURL 同步期望证据任务标识无效",
+            )
+        attempt_id = task.get("attempt_id")
+        generation = task.get("generation")
+        scope_key = task.get("scope_key")
+        if (
+            not isinstance(attempt_id, str)
+            or not attempt_id.strip()
+            or not isinstance(scope_key, str)
+            or not scope_key.strip()
+            or isinstance(generation, bool)
+            or not isinstance(generation, int)
+            or generation < 1
+        ):
+            raise CnncAuthError(
+                CnncAuthStatus.CURL_SYNC_FAILED,
+                "cURL 同步期望证据任务标识无效",
+            )
+        return {
+            "attempt_id": attempt_id,
+            "generation": generation,
+            "scope_key": scope_key,
+        }
+
+    def _write_curl_sync_evidence(
+        self,
+        *,
+        state_version: str,
+        token: str,
+        expected_digests: Mapping[str, str],
+        task: Mapping[str, Any] | None,
+    ) -> None:
+        normalized_task = self._normalized_sync_task(task)
+        targets = [
+            {
+                "path": str(Path(path)),
+                "sha256": str(expected_digests[str(Path(path))]),
+            }
+            for path in self.curl_files
+        ]
+        payload = {
+            "schema": CURL_SYNC_EVIDENCE_SCHEMA,
+            "kind": "cnnc_curl_sync_expected_digests",
+            "state_version": str(state_version),
+            "token_sha256": hashlib.sha256(token.encode("utf-8")).hexdigest(),
+            "task": normalized_task,
+            "targets": targets,
+        }
+        evidence_path = self._curl_sync_evidence_path()
+        temporary = evidence_path.with_name(
+            f"{evidence_path.name}.{uuid4().hex}.tmp"
+        )
+        try:
+            evidence_path.parent.mkdir(parents=True, exist_ok=True)
+            with temporary.open("x", encoding="utf-8", newline="\n") as output:
+                json.dump(payload, output, ensure_ascii=False, indent=2)
+                output.write("\n")
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary, evidence_path)
+        except OSError as exc:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise CnncAuthError(
+                CnncAuthStatus.CURL_SYNC_FAILED,
+                f"cURL 同步期望证据落盘失败: {type(exc).__name__}",
+            ) from exc
+
+    def _load_curl_sync_evidence(
+        self,
+        token: str,
+        *,
+        expected_state_version: str | None = None,
+        expected_task: Mapping[str, Any] | None = None,
+    ) -> dict[str, str]:
+        if not token:
+            return {}
+        try:
+            state = self._require_readable_state()
+            if _valid_persisted_token(state) != token:
+                return {}
+            state_version = credential_version(state)
+            if (
+                expected_state_version is not None
+                and (
+                    not isinstance(expected_state_version, str)
+                    or not expected_state_version
+                    or expected_state_version != state_version
+                )
+            ):
+                return {}
+            payload = json.loads(
+                self._curl_sync_evidence_path().read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError, UnicodeError, CnncAuthError):
+            return {}
+        if (
+            not isinstance(payload, dict)
+            or payload.get("schema") != CURL_SYNC_EVIDENCE_SCHEMA
+            or payload.get("kind") != "cnnc_curl_sync_expected_digests"
+            or str(payload.get("state_version") or "") != state_version
+        ):
+            return {}
+        token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        stored_digest = str(payload.get("token_sha256") or "")
+        if len(stored_digest) != 64 or not hmac.compare_digest(
+            stored_digest, token_digest
+        ):
+            return {}
+        try:
+            evidence_task = self._normalized_sync_task(payload.get("task"))
+            if expected_task is not None and evidence_task != self._normalized_sync_task(
+                expected_task
+            ):
+                return {}
+        except CnncAuthError:
+            return {}
+        configured = [str(Path(path)) for path in self.curl_files]
+        targets = payload.get("targets")
+        if (
+            not configured
+            or not isinstance(targets, list)
+            or len(targets) != len(configured)
+        ):
+            return {}
+        expected: dict[str, str] = {}
+        for item, configured_path in zip(targets, configured):
+            if not isinstance(item, dict) or item.get("path") != configured_path:
+                return {}
+            digest = item.get("sha256")
+            if (
+                not isinstance(digest, str)
+                or len(digest) != 64
+                or any(ch not in "0123456789abcdef" for ch in digest)
+            ):
+                return {}
+            expected[configured_path] = digest
+        return expected
+
+    def curl_sync_digests_for_publish(
+        self,
+        token: str,
+        *,
+        expected_state_version: str,
+        task: Mapping[str, Any] | None = None,
+    ) -> dict[str, str]:
+        if (
+            not isinstance(expected_state_version, str)
+            or not expected_state_version.strip()
+        ):
+            return {}
+        return self._load_curl_sync_evidence(
+            token,
+            expected_state_version=expected_state_version,
+            expected_task=task,
+        )
+
+    def curl_sync_digests_from_backups(self, token: str) -> dict[str, str]:
+        """兼容入口名：只读取当前发布版本、目标集合绑定的期望证据。
+
+        旧的 ``.bak_*`` 文件及时间戳不参与推导，缺证据一律返回空。
+        """
+
+        return self._load_curl_sync_evidence(token)
 
     @staticmethod
     def _cleanup_tmps(tmp_paths: list[Path]) -> None:
@@ -2480,6 +3148,7 @@ class CnncAuthProvider:
         """
 
         verified_version: list[str] = []
+        verified_state_version: list[str] = []
 
         def mutator(state: dict[str, Any]) -> None:
             state["last_verify_at"] = _utc_now_iso()
@@ -2493,6 +3162,7 @@ class CnncAuthProvider:
             verified_version[:] = [
                 str(state.get("obtained_at") or state.get("last_refresh_at") or "")
             ]
+            verified_state_version[:] = [credential_version(state)]
 
         loaded = self._state_read()
         if loaded.condition == STATE_MISSING:
@@ -2506,11 +3176,17 @@ class CnncAuthProvider:
         # 成功验证是可靠的恢复证据：立即解除已存在的 durable Prewarm 暂停，
         # 不再依赖下一次 gate 的时间戳比较（时钟回拨/未来时间戳也能恢复）。
         self._resume_prewarm_pause_if_present(
-            credential_version=verified_version[0] if verified_version else ""
+            credential_version=verified_version[0] if verified_version else "",
+            expected_state_version=(
+                verified_state_version[0] if verified_state_version else ""
+            ),
         )
 
     def _resume_prewarm_pause_if_present(
-        self, *, credential_version: str = ""
+        self,
+        *,
+        credential_version: str = "",
+        expected_state_version: str | None = None,
     ) -> None:
         """Token 发布/验证成功时解除已存在的 durable Prewarm 暂停。
 
@@ -2522,6 +3198,13 @@ class CnncAuthProvider:
         pause_path = getattr(self, "prewarm_pause_path", None)
         if pause_path is None:
             return
+        if expected_state_version:
+            try:
+                current_state = self._read_state()
+                if self.current_credential_version_from_state(current_state) != expected_state_version:
+                    return
+            except Exception:  # noqa: BLE001 — stale/unknown generation must not resume
+                return
         path = Path(pause_path)
         try:
             from app.services.customer_prewarm_auth_pause import PrewarmAuthPause
@@ -2536,6 +3219,12 @@ class CnncAuthProvider:
             self._safe_log_warning(
                 "cnnc auth prewarm pause resume failed (%s)", type(exc).__name__
             )
+
+    @staticmethod
+    def current_credential_version_from_state(state: dict[str, Any] | None) -> str:
+        """Public-safe pure wrapper used by the prewarm recovery generation fence."""
+
+        return credential_version(state)
 
     def _log(self, message: str) -> None:
         if self.logger:

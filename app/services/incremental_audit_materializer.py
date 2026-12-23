@@ -82,6 +82,7 @@ class WorkbookProjection:
     keys: tuple[tuple[str, str, str], ...]
     record_results_sha256: str
     summary_business_sha256: str
+    display_version: str = "legacy"
 
 
 def _text(value: object) -> str:
@@ -148,6 +149,10 @@ def _sum_ms(timing: Mapping[str, Any], *keys: str) -> float | None:
 
 
 class LegacyWorkbookMaterializer:
+    display_version = "legacy"
+    writer_contract_version = WRITER_CONTRACT_VERSION
+    layout_sheet = "record_results"
+
     def __init__(
         self,
         *,
@@ -208,7 +213,7 @@ class LegacyWorkbookMaterializer:
         return _canonical_hash(
             {
                 "schema_version": MANIFEST_SCHEMA_VERSION,
-                "writer_contract_version": WRITER_CONTRACT_VERSION,
+                "writer_contract_version": self.writer_contract_version,
                 "business_date": _text(artifact.business_date),
                 "scope": {"tenant_id": TENANT_ID, "commodity_pool_id": COMMODITY_POOL_ID},
                 "output_identity": _text(artifact.output_identity),
@@ -314,10 +319,10 @@ class LegacyWorkbookMaterializer:
     def _validate_workbook(self, path: Path, artifact: FrozenAuditArtifact) -> WorkbookProjection:
         workbook = load_workbook(path, read_only=True, data_only=True)
         try:
-            required_sheets = {"summary", "record_results"}
+            required_sheets = {"summary", self.layout_sheet}
             if not required_sheets.issubset(set(workbook.sheetnames)):
                 raise MaterializationValidationError("legacy workbook required sheets are missing")
-            sheet = workbook["record_results"]
+            sheet = workbook[self.layout_sheet]
             iterator = sheet.iter_rows(values_only=True)
             try:
                 headers = [_text(value) for value in next(iterator)]
@@ -352,6 +357,7 @@ class LegacyWorkbookMaterializer:
             tuple(actual_keys),
             _canonical_hash(record_matrix),
             _canonical_hash(summary_projection),
+            self.display_version,
         )
 
     @staticmethod
@@ -377,7 +383,7 @@ class LegacyWorkbookMaterializer:
             "record_results_sha256": projection.record_results_sha256,
             "summary_business_sha256": projection.summary_business_sha256,
             "business_date": _text(artifact.business_date),
-            "writer_contract_version": WRITER_CONTRACT_VERSION,
+            "writer_contract_version": self.writer_contract_version,
             "scope": {"tenant_id": TENANT_ID, "commodity_pool_id": COMMODITY_POOL_ID},
             "output_identity": _text(artifact.output_identity),
             "frozen_snapshot_id": _text(artifact.frozen_snapshot_id),
@@ -385,6 +391,8 @@ class LegacyWorkbookMaterializer:
         }
         if completeness is not None:
             payload["completeness"] = _jsonable(dict(completeness))
+        if self.display_version != "legacy":
+            payload["display_version"] = self.display_version
         return payload
 
     @staticmethod
@@ -437,8 +445,10 @@ class LegacyWorkbookMaterializer:
                 raise ArtifactConflictError("published artifact workbook hash differs from its manifest")
             if manifest.get("ordered_key_sha256") != self._ordered_key_hash(projection.keys):
                 raise ArtifactConflictError("published artifact ordered keys differ from its manifest")
-            if manifest.get("writer_contract_version") != WRITER_CONTRACT_VERSION:
+            if manifest.get("writer_contract_version") != self.writer_contract_version:
                 raise ArtifactConflictError("published artifact writer contract differs from this materializer")
+            if manifest.get("display_version", "legacy") != self.display_version:
+                raise ArtifactConflictError("published artifact display version differs from this materializer")
             if manifest.get("record_results_sha256") != projection.record_results_sha256:
                 raise ArtifactConflictError("published artifact record_results matrix differs from its manifest")
             if manifest.get("summary_business_sha256") != projection.summary_business_sha256:
@@ -723,3 +733,73 @@ class LegacyWorkbookMaterializer:
             except BaseException:  # noqa: BLE001 - never replace the real failure
                 pass
             raise
+
+
+class FormalV2WorkbookMaterializer(LegacyWorkbookMaterializer):
+    """Opt-in isolated writer for the separately identified record_results_v2 layout."""
+
+    display_version = "formal_final_v2"
+    writer_contract_version = "formal-workbook-v2"
+    layout_sheet = "record_results_v2"
+
+    def _default_writer(
+        self,
+        path: Path,
+        headers: list[str],
+        rows: list[dict[str, Any]],
+        enriched: list[dict[str, Any]],
+        audit_response: Any,
+        *,
+        not_same_highlight: Any | None = None,
+    ) -> None:
+        from app.services.audit_display_v2 import write_formal_final_v2
+
+        write_formal_final_v2(
+            path,
+            headers,
+            rows,
+            enriched,
+            audit_response,
+            not_same_highlight=not_same_highlight,
+        )
+
+    def _validate_workbook(self, path: Path, artifact: FrozenAuditArtifact) -> WorkbookProjection:
+        projection = super()._validate_workbook(path, artifact)
+        from app.services.audit_display_v2 import validate_formal_final_v2_fill
+        from app.services.cnnc_file_identity import inspect_audit_workbook
+
+        identity = inspect_audit_workbook(path)
+        if identity.kind != "formal_final_v2" or identity.approval_allowed:
+            raise MaterializationValidationError("formal_final_v2 identity marker is missing/conflicting")
+        try:
+            validate_formal_final_v2_fill(path, records=self._audit_records(artifact.audit_response))
+        except ValueError as exc:
+            raise MaterializationValidationError(str(exc)) from exc
+        return WorkbookProjection(
+            projection.keys,
+            projection.record_results_sha256,
+            projection.summary_business_sha256,
+            self.display_version,
+        )
+
+
+def materializer_for_display_version(display_version: str = "legacy") -> LegacyWorkbookMaterializer:
+    """Explicit selection; production default remains legacy."""
+
+    if display_version == "legacy":
+        return LegacyWorkbookMaterializer()
+    if display_version == "formal_final_v2":
+        return FormalV2WorkbookMaterializer()
+    raise ValueError("unsupported workbook display version")
+
+
+__all__ = [
+    "ArtifactConflictError",
+    "FormalV2WorkbookMaterializer",
+    "FrozenAuditArtifact",
+    "LegacyWorkbookMaterializer",
+    "MaterializationResult",
+    "MaterializationValidationError",
+    "WorkbookProjection",
+    "materializer_for_display_version",
+]

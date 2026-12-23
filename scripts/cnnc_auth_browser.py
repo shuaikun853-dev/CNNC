@@ -84,6 +84,7 @@ import time
 import urllib.request
 import uuid
 from pathlib import Path
+from urllib.parse import urlparse
 
 import psutil
 
@@ -599,6 +600,73 @@ def _find_new_portal_token(ctx):
     return None, ""
 
 
+def _isolated_login_page_ready(page, timeout_seconds: float = 20.0):
+    """Confirm a fresh, owned window actually reached the target login page.
+
+    Host/path alone is insufficient: the document must be fully loaded, have a
+    non-empty title and meaningful rendered text.  Returns ``(ok, detail)``
+    where detail is a short, non-sensitive diagnostic code.
+    """
+
+    deadline = time.monotonic() + max(0.1, float(timeout_seconds))
+    last = "NOT_READY"
+    while time.monotonic() < deadline:
+        try:
+            info = page.evaluate(
+                "() => ({href: location.href, ready: document.readyState, "
+                "title: document.title || '', text: "
+                "((document.body && document.body.innerText) || '').slice(0,4096)})"
+            )
+            href = str((info or {}).get("href") or "")
+            parsed = urlparse(href)
+            ready = str((info or {}).get("ready") or "")
+            title = str((info or {}).get("title") or "").strip()
+            text = str((info or {}).get("text") or "").strip()
+            if parsed.scheme != "https" or parsed.hostname != "one.cnncecp.com":
+                last = "WRONG_ORIGIN"
+            elif ready != "complete":
+                last = "DOCUMENT_NOT_COMPLETE"
+            elif not title:
+                last = "TITLE_EMPTY"
+            elif len(text) < 20:
+                last = "LOGIN_CONTENT_NOT_RENDERED"
+            else:
+                return True, "READY"
+        except Exception as exc:  # noqa: BLE001 - browser may still be navigating
+            last = "PAGE_EVALUATE_" + type(exc).__name__
+        time.sleep(0.4)
+    return False, last
+
+
+def _focus_commands():
+    """Read only the private pipe of this worker, never attach to other pages."""
+    import queue
+    import threading
+    pending = queue.SimpleQueue()
+
+    def read_pipe():
+        try:
+            while chunk := os.read(0, 256):
+                for line in chunk.splitlines():
+                    fields = line.split()
+                    if len(fields) == 2 and fields[0] == b"FOCUS" and fields[1].isdigit():
+                        pending.put(int(fields[1]))
+        except (OSError, ValueError):
+            return
+
+    threading.Thread(target=read_pipe, daemon=True).start()
+    return pending
+
+
+def _focus_login_page(page, seq):
+    try:
+        page.bring_to_front()
+        ok = bool(page.evaluate("document.hasFocus()"))
+    except Exception:
+        ok = False
+    print("FOCUS_RESULT", seq, "OK" if ok else "FAILED", flush=True)
+
+
 def cmd_login(args):
     """打开/接管门户 Chrome，捕获 ``AT-`` token 并以 stdout 单行交接。
 
@@ -608,8 +676,25 @@ def cmd_login(args):
     - 捕获 token 后**不关闭**该窗口，用户可继续使用门户。
     """
     persistent = bool(getattr(args, "persistent", False))
+    isolated_root_arg = getattr(args, "isolated_profile_root", None)
+    isolated = bool(isolated_root_arg)
+    if isolated and persistent:
+        print("LOGIN_ARGUMENT_CONFLICT：isolated 与 persistent 不能同时使用", file=sys.stderr)
+        return 1
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    if persistent:
+    isolated_root = None
+    succeeded = False
+    if isolated:
+        isolated_root = _e_path(Path(isolated_root_arg))
+        if is_reparse_point(isolated_root):
+            print("LOGIN_PROFILE_UNSAFE：隔离 Profile 根不得为链接", file=sys.stderr)
+            return 1
+        isolated_root.mkdir(parents=True, exist_ok=True)
+        login_dir = isolated_root / ("owned_" + uuid.uuid4().hex)
+        login_dir.mkdir(exist_ok=False)
+        print("正在启动本任务专属空 Profile 窗口…请在窗口中人工完成 CNNC 登录",
+              flush=True)
+    elif persistent:
         login_dir = _e_path(PERSISTENT_PROFILE_DIR)
         login_dir.mkdir(parents=True, exist_ok=True)
         print("正在连接/启动门户专用 Chrome（窗口会保持打开）…", flush=True)
@@ -647,16 +732,31 @@ def cmd_login(args):
                 page.bring_to_front()
             except Exception:
                 pass
-            if persistent:
+            if persistent and not isolated:
                 try:
                     if "one.cnncecp.com" not in (page.url or ""):
                         page.goto(LOGIN_ENTRY, wait_until="commit", timeout=30000)
                 except Exception as exc:
                     print("WARN persistent goto: %s" % type(exc).__name__,
                           file=sys.stderr)
+        if isolated:
+            if page is None:
+                print("LOGIN_PAGE_UNOBSERVED：未观察到本任务登录页", file=sys.stderr)
+                return 1
+            ready, detail = _isolated_login_page_ready(page)
+            if not ready:
+                print("LOGIN_PAGE_NOT_READY：%s" % detail, file=sys.stderr)
+                return 1
+            # This receipt is emitted only after the newly created window has
+            # rendered the target document.  Worker STARTING -> WAITING_USER
+            # depends on it, never on process creation alone.
+            focus_commands = _focus_commands()
+            print("LOGIN_WINDOW_READY", flush=True)
         deadline = time.time() + LOGIN_TIMEOUT_SEC
         autofiller = create_login_autofiller()
         while time.time() < deadline:
+            if isolated and not focus_commands.empty():
+                _focus_login_page(page, focus_commands.get_nowait())
             closed = False
             try:
                 if proc is not None and proc.poll() is not None:
@@ -679,14 +779,15 @@ def cmd_login(args):
             if token:
                 # 持久窗口停在 login 页时，旧 token cookie 可能是失效残留；
                 # 等用户完成登录、URL 离开 /login 后再捕获。
-                if persistent and page is not None and "/login" in (page.url or ""):
+                if (persistent or isolated) and page is not None and "/login" in (page.url or ""):
                     token = None
             if token:
                 print("LOGIN_OK 已捕获新门户 token source=%s" % source, flush=True)
                 # 单行交接：父进程 capture stdout 后只放内存，不写日志/文件。
                 print("AT=%s" % token, flush=True)
-                if persistent:
+                if persistent or isolated:
                     print("BROWSER_KEPT_OPEN profile=%s" % login_dir, flush=True)
+                succeeded = True
                 return 0
             # 登录表单自动填充：限速尝试（不点击不提交；异常已内部吞掉）
             if autofiller is not None:
@@ -700,7 +801,7 @@ def cmd_login(args):
         print("LOGIN_CANCELLED：用户中断", file=sys.stderr)
         return 130
     finally:
-        if persistent:
+        if persistent or (isolated and succeeded):
             # 只断开 Playwright/驱动；绝不关 Chrome、绝不清 Profile。
             if pw is not None:
                 try:
@@ -709,7 +810,20 @@ def cmd_login(args):
                     pass
         else:
             _close_cdp(proc, browser, pw)
-            _remove_browser_profile(login_dir)
+            if isolated:
+                # Only the fresh directory created above by this process is
+                # eligible.  Chrome was closed before removal.
+                if (
+                    isolated_root is not None
+                    and login_dir.parent == isolated_root
+                    and not is_reparse_point(login_dir)
+                ):
+                    try:
+                        shutil.rmtree(login_dir)
+                    except OSError:
+                        pass
+            else:
+                _remove_browser_profile(login_dir)
 
 
 def cmd_harvest(args):
@@ -1019,6 +1133,9 @@ def main():
     lp.add_argument(
         "--persistent", action="store_true",
         help="使用门户专用持久 Profile：已有窗口则接管；捕获后不关闭，用户可继续使用")
+    lp.add_argument(
+        "--isolated-profile-root", default=None,
+        help="受控重登：只在此 E 盘目录下新建本任务空的独立 Profile，不复用/接管旧页")
 
     hp = sub.add_parser(
         "harvest",
