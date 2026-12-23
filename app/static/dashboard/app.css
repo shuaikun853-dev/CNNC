@@ -153,3 +153,8 @@ td.mono{max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowra
 #perf-card .perf-row { display: flex; justify-content: space-between; gap: 10px; padding: 4px 0; border-bottom: 1px dashed var(--line, #e5e7eb); font-size: 12px; }
 #perf-card .perf-row span { color: var(--muted, #64748b); }
 #perf-card .perf-row b { font-weight: 600; text-align: right; }
+
+.live-growth { display: inline-block; padding: 5px 10px; margin: 8px 0; border-radius: 6px; }
+.live-growth.tone-warn { background: #ffe3a3; color: #753400; font-weight: 700; }
+.live-growth.tone-ok { background: #dcfce7; color: #14532d; }
+.live-growth.tone-stale, .live-growth.tone-unknown { background: #edf1f5; color: #374151; }

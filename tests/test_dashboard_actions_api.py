@@ -116,7 +116,10 @@ def test_post_with_same_origin_passes_guard(client, monkeypatch):
     monkeypatch.setattr("app.dashboard_api.get_action_runner", lambda: fake)
     r = client.post("/dashboard/api/actions/closeout", json={"business_date": BUSINESS_DATE},
                     headers=_auth(client, Origin="http://testserver"))
-    assert r.status_code == 202, r.text
+    # Guard passed; the retired ordinary closeout endpoint now demands a UI update.
+    assert r.status_code == 409, r.text
+    assert r.json()["detail"]["error_code"] == "CLOSEOUT_UI_UPDATE_REQUIRED"
+    assert fake.starts == []
 
 
 # ---- 4. closeout ----
@@ -127,29 +130,23 @@ def test_closeout_accepted_and_in_flight(client, monkeypatch):
     headers = _auth(client)
     r = client.post("/dashboard/api/actions/closeout",
                     json={"business_date": BUSINESS_DATE}, headers=headers)
-    assert r.status_code == 202, r.text
-    body = r.json()
-    assert body["action_id"] == "act-1"
-    assert body["status"] == "RUNNING"
-    assert body["poll"] == "/dashboard/api/actions/act-1"
-    assert fake.starts[0]["action_type"] == "closeout"
-    assert fake.starts[0]["business_date"] == BUSINESS_DATE
-
-    fake.in_flight = True
+    assert r.status_code == 409, r.text
+    assert r.json()["detail"]["error_code"] == "CLOSEOUT_UI_UPDATE_REQUIRED"
+    assert fake.starts == []
     r = client.post("/dashboard/api/actions/closeout",
                     json={"business_date": BUSINESS_DATE}, headers=headers)
     assert r.status_code == 409
-    detail = r.json()["detail"]
-    assert detail["error_code"] == "ACTION_IN_FLIGHT"
-    assert detail["existing_action_id"] == "prior-act"
+    assert r.json()["detail"]["error_code"] == "CLOSEOUT_UI_UPDATE_REQUIRED"
+    assert fake.starts == []
 
 
 def test_closeout_bad_business_date_400(client, monkeypatch):
     monkeypatch.setattr("app.dashboard_api.get_action_runner", lambda: _FakeRunner())
     r = client.post("/dashboard/api/actions/closeout",
                     json={"business_date": "2026-02-31"}, headers=_auth(client))
-    assert r.status_code == 400
-    assert r.json()["detail"]["error_code"] == "BAD_BUSINESS_DATE"
+    # Old clients receive a deterministic upgrade instruction before any work.
+    assert r.status_code == 409
+    assert r.json()["detail"]["error_code"] == "CLOSEOUT_UI_UPDATE_REQUIRED"
 
 
 def test_force_closeout_requires_confirm_and_fresh_bounded_count(client, monkeypatch):

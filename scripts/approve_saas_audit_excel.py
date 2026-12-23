@@ -13,6 +13,7 @@ from urllib.parse import urlparse, urlunparse
 from openpyxl import load_workbook
 
 try:
+    from app.services.cnnc_file_identity import require_legacy_action_workbook
     from scripts.auth_manager import AuthManager
     from scripts.curl_utils import (
         apply_curl_headers,
@@ -21,6 +22,12 @@ try:
     )
     from scripts.reject_saas_audit_excel import fetch_pending_pairs
 except ModuleNotFoundError:  # Direct invocation: python scripts/approve_saas_audit_excel.py
+    import sys
+
+    _repo_root = str(Path(__file__).resolve().parents[1])
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
+    from app.services.cnnc_file_identity import require_legacy_action_workbook
     from auth_manager import AuthManager
     from curl_utils import apply_curl_headers, internal_direct_opener, load_curl_command
     from reject_saas_audit_excel import fetch_pending_pairs
@@ -82,6 +89,7 @@ def load_approve_candidates(
     require_customer_price: bool = False,
 ) -> list[ApproveCandidate]:
     workbook = load_workbook(input_xlsx, data_only=True, read_only=False)
+    require_legacy_action_workbook(workbook, "approve")
     if "record_results" not in workbook.sheetnames:
         raise ValueError("Workbook is missing record_results sheet")
     worksheet = workbook["record_results"]

@@ -313,7 +313,10 @@ def test_cache_expiry_triggers_fresh_read():
         "crawl2_search_flags": [],
     }, clock=clock)
     service.get_diagnostic("2026-08-27")
-    clock.advance(61)
+    clock.advance(57)
+    cached = service.get_diagnostic("2026-08-27")
+    assert cached["cache_age_seconds"] == 57 and 3000 <= cached["next_refresh_ms"] < 3200
+    clock.advance(4)
     service.get_diagnostic("2026-08-27")
     assert calls["connect"] == 2
 
