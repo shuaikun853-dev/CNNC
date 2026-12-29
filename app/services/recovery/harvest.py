@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from app.services.daily_audit_store import DailyAuditStore, LeaseToken, ProcessLock
+from app.services.page_price_semantics import remote_post_evidence_confirmed
 from app.services.legacy_zhaoshang_adapter import (
     CnncLegacyZhaoshangAdapter,
     CrawlRequest,
@@ -194,10 +195,7 @@ def is_priority_unconfirmed_manual_family(job: Mapping[str, Any]) -> bool:
     """
     if str(job.get("state") or "") != "MANUAL_REQUIRED":
         return False
-    try:
-        if int(job.get("post_attempted") or 0) != 1:
-            return False
-    except (TypeError, ValueError):
+    if not remote_post_evidence_confirmed(job):
         return False
     if (
         str(job.get("error_text") or "").strip()
@@ -219,10 +217,7 @@ def is_terminal_nonretryable_priority_manual_family(job: Mapping[str, Any]) -> b
     """
     if str(job.get("state") or "") != "MANUAL_REQUIRED":
         return False
-    try:
-        if int(job.get("post_attempted") or 0) != 1:
-            return False
-    except (TypeError, ValueError):
+    if not remote_post_evidence_confirmed(job):
         return False
     if str(job.get("error_text") or "").strip() != "highest priority was not confirmed":
         return False
@@ -295,7 +290,7 @@ def run_local_remote_harvest_recovery(
             raise RecoveryRejected(
                 f"remote job id {remote_job_id} is not MANUAL_REQUIRED: {job['state']}"
             )
-        if not int(job["post_attempted"]):
+        if not remote_post_evidence_confirmed(job):
             raise RecoveryRejected("manual remote recovery requires durable POST evidence")
         if str(job.get("remote_identity") or "").strip() != expected_identity:
             raise RecoveryRejected("remote identity does not exactly match durable state")
@@ -459,7 +454,7 @@ def run_partial_exact_harvest_recovery(
             raise RecoveryRejected(
                 f"remote job id {remote_job_id} is not manual/completed: {job['state']}"
             )
-        if not int(job["post_attempted"]):
+        if not remote_post_evidence_confirmed(job):
             raise RecoveryRejected("partial harvest requires durable POST evidence")
         if str(job.get("remote_identity") or "").strip() != expected_identity:
             raise RecoveryRejected("remote identity does not exactly match durable state")
@@ -777,7 +772,7 @@ def _existing_remote_harvest_core(
                 raise RecoveryRejected(
                     f"remote job id {remote_job_id} is not harvestable: {job['state']}"
                 )
-        if not int(job["post_attempted"]):
+        if not remote_post_evidence_confirmed(job):
             raise RecoveryRejected(f"{operation} requires durable POST evidence")
         if str(job.get("remote_identity") or "").strip() != expected_identity:
             raise RecoveryRejected("remote identity does not exactly match durable state")

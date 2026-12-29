@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from app.services.daily_audit_store import DailyAuditStore, LeaseToken, ProcessLock
+from app.services.page_price_semantics import remote_post_evidence_confirmed
 from app.services.legacy_zhaoshang_adapter import (
     CnncLegacyZhaoshangAdapter,
     CrawlRequest,
@@ -97,7 +98,7 @@ def run_remote_wait_export_recovery(
             raise RecoveryRejected(f"remote job id {remote_job_id} is not MANUAL_REQUIRED: {job['state']}")
         if str(job.get("error_text") or "").strip() not in WAIT_EXPORT_RECOVERY_ACCEPTED_ERRORS:
             raise RecoveryRejected("remote job manual error is not the wait-export diagnostic")
-        if not int(job["post_attempted"]):
+        if not remote_post_evidence_confirmed(job):
             raise RecoveryRejected("wait-export recovery requires durable POST evidence")
         if str(job.get("remote_identity") or "").strip() != expected_identity:
             raise RecoveryRejected("remote identity does not exactly match durable state")

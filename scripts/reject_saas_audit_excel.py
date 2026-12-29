@@ -13,6 +13,7 @@ from urllib.parse import urlparse, urlunparse
 from openpyxl import load_workbook
 
 try:
+    from app.services.formal_action_gate import require_registered_formal_action_workbook
     from scripts.auth_manager import AuthManager
     from scripts.curl_utils import (
         apply_curl_headers,
@@ -20,6 +21,12 @@ try:
         load_curl_command,
     )
 except ModuleNotFoundError:  # Direct invocation: python scripts/reject_saas_audit_excel.py
+    import sys
+
+    _repo_root = str(Path(__file__).resolve().parents[1])
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
+    from app.services.formal_action_gate import require_registered_formal_action_workbook
     from auth_manager import AuthManager
     from curl_utils import apply_curl_headers, internal_direct_opener, load_curl_command
 
@@ -80,8 +87,8 @@ def _cell_is_nonempty(value: Any) -> bool:
     return not isinstance(value, str) or bool(value.strip())
 
 
-def load_reject_candidates(
-    input_xlsx: Path,
+def _extract_reject_candidates(
+    workbook: Any,
     *,
     allowed_colors: set[str] | None = None,
     require_customer_price: bool = False,
@@ -91,7 +98,6 @@ def load_reject_candidates(
     unsupported_colors = selected_colors - set(REJECT_FILL_COLORS.values())
     if not selected_colors or unsupported_colors:
         raise ValueError(f"Unsupported reject colors: {sorted(unsupported_colors)}")
-    workbook = load_workbook(input_xlsx, data_only=True, read_only=False)
     if "record_results" not in workbook.sheetnames:
         raise ValueError("Workbook is missing record_results sheet")
     worksheet = workbook["record_results"]
@@ -163,6 +169,29 @@ def load_reject_candidates(
     if not candidates:
         raise ValueError("Workbook has no reject candidates for the selected filters")
     return candidates
+
+
+def load_reject_candidates(
+    input_xlsx: Path,
+    *,
+    allowed_colors: set[str] | None = None,
+    require_customer_price: bool = False,
+    require_customer_match: bool = False,
+    runtime_root: Path | str | None = None,
+) -> list[RejectCandidate]:
+    registered = require_registered_formal_action_workbook(
+        input_xlsx, "reject", runtime_root=runtime_root
+    )
+    workbook = registered.workbook
+    try:
+        return _extract_reject_candidates(
+            workbook,
+            allowed_colors=allowed_colors,
+            require_customer_price=require_customer_price,
+            require_customer_match=require_customer_match,
+        )
+    finally:
+        workbook.close()
 
 
 def build_reject_payload(candidates: Sequence[RejectCandidate]) -> dict[str, Any]:
@@ -459,6 +488,7 @@ def run_main(
     argv: Sequence[str] | None = None,
     *,
     auth_manager: AuthManager | None = None,
+    runtime_root: Path | str | None = None,
 ) -> int:
     args = build_parser().parse_args(argv)
     allowed_colors = FILL_COLOR_MODES[args.fill_colors]
@@ -467,6 +497,7 @@ def run_main(
         allowed_colors=allowed_colors,
         require_customer_price=args.require_customer_price,
         require_customer_match=args.require_customer_match,
+        runtime_root=runtime_root,
     )
     parsed_curl = load_curl_command(args.curl_file)
     reject_url_from_curl(parsed_curl)

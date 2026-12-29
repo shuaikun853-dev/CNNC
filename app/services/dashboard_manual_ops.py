@@ -33,6 +33,12 @@ from app.services.legacy_zhaoshang_adapter import (
     RestartStatus,
     SubmitStatus,
 )
+from app.services.page_price_semantics import (
+    POST_ATTEMPTED_BURNED,
+    POST_ATTEMPTED_INVALID,
+    POST_ATTEMPTED_UNSET,
+    classify_post_attempted,
+)
 from app.services.recovery.common import RecoveryRejected, _acquire_recovery_lease
 from app.services.recovery.harvest import (
     _existing_remote_harvest_core,
@@ -811,7 +817,20 @@ def _resume_replaced_rebuild(
         "rebuild_action_id": resume_action_id,
         "rebuild_resumed": True,
     }
-    if int(new_job["post_attempted"]) != 0:
+    new_post_state = classify_post_attempted(new_job.get("post_attempted"))
+    if new_post_state == POST_ATTEMPTED_INVALID:
+        # Invalid evidence proves neither dispatch nor a safe re-send.  Do not
+        # convert it to SUBMIT_UNKNOWN or claim it; leave the row untouched.
+        return {
+            **result,
+            "outcome": "REBUILD_REJECTED",
+            "error_code": "INVALID_REMOTE_STATE",
+            "reason": (
+                "replacement post_attempted evidence is invalid; manual review"
+            ),
+            "remote_calls": remote_calls,
+        }
+    if new_post_state == POST_ATTEMPTED_BURNED:
         # Crash after the claim burned but before the create outcome was
         # durably recorded: the create may already have left this process.
         # Never re-submit -- hand the exact truth to the tick reconciler.
@@ -1027,8 +1046,15 @@ def _run_manual_rebuild_once(
                 breakdown=breakdown,
             )
         job_state = str(job["state"])
-        post_attempted = int(job["post_attempted"])
-        if job_state not in REBUILD_ALLOWED_SOURCE_STATES or post_attempted != 1:
+        post_state = classify_post_attempted(job.get("post_attempted"))
+        post_attempted = (
+            1
+            if post_state == POST_ATTEMPTED_BURNED
+            else 0
+            if post_state == POST_ATTEMPTED_UNSET
+            else 2
+        )
+        if job_state not in REBUILD_ALLOWED_SOURCE_STATES or post_state != POST_ATTEMPTED_BURNED:
             return {
                 **base,
                 "outcome": "REBUILD_NOT_ALLOWED",

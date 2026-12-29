@@ -1346,9 +1346,11 @@ def test_project_resources_and_default_runtime_root_do_not_depend_on_cwd(
     captured = {}
 
     class SnapshotAdapterSpy:
-        def __init__(self, saas_path, cnnc_path, *, auth_manager, cnnc_provider=None):
+        def __init__(self, saas_path, cnnc_path, *, auth_manager, cnnc_provider=None, policy):
             captured["saas"] = Path(saas_path)
             captured["cnnc"] = Path(cnnc_path)
+            assert policy.saas_page_size == 100_000
+            assert policy.customer_page_size == 100_000
 
     monkeypatch.setattr(runtime_module, "CnncSaasSnapshotAdapter", SnapshotAdapterSpy)
     monkeypatch.setattr(
@@ -2948,10 +2950,13 @@ def test_finalize_updates_batch_state_and_preserves_external_events(tmp_path):
 
     assert result.publication is not None
     batch_state = (paths.run_dir / "BATCH_STATE.md").read_text(encoding="utf-8")
-    assert "status: COMPLETE" in batch_state
+    # WP6: a mocked publication carries no durable completeness evidence, so the
+    # day must be labelled legacy-unverified instead of a silent COMPLETE.
+    assert "status: COMPLETE_LEGACY_UNVERIFIED" in batch_state
     assert "authorization: zhaoshang_create=enabled" in batch_state
     assert f"output: {output.resolve()}" in batch_state
-    assert "blocker: none" in batch_state
+    assert "blocker: none" not in batch_state
+    assert "legacy final without completeness evidence" in batch_state
     assert external_event in batch_state
 
 
@@ -3559,7 +3564,7 @@ def test_incremental_model_tuning_defaults_without_env_or_model_env(tmp_path, mo
 
     assert len(captured) == 1
     assert captured[0].model_batch_size == 1
-    assert captured[0].model_max_concurrency == 12
+    assert captured[0].model_max_concurrency == 256
 
 
 def test_incremental_model_tuning_model_env_override_reaches_tick_config(tmp_path, monkeypatch):
@@ -3604,7 +3609,7 @@ def test_incremental_model_tuning_ignores_work01_batch_size_key_in_model_env(tmp
     )
 
     assert captured[0].model_batch_size == 1
-    assert captured[0].model_max_concurrency == 12
+    assert captured[0].model_max_concurrency == 256
 
 
 def test_incremental_model_tuning_ignores_work01_batch_size_key_in_process_env(tmp_path, monkeypatch):

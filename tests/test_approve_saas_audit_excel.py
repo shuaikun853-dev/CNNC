@@ -11,6 +11,25 @@ from openpyxl import Workbook
 from openpyxl.styles import PatternFill
 
 
+@pytest.fixture(autouse=True)
+def _selection_logic_uses_registered_shape(monkeypatch):
+    """These legacy tests target candidate selection; fix06 gate tests cover authorization."""
+
+    import scripts.approve_saas_audit_excel as module
+    from app.services.formal_action_gate import RegisteredFormalWorkbook
+    from openpyxl import load_workbook
+
+    def fake(path, action, runtime_root=None):
+        data = Path(path).read_bytes()
+        workbook = load_workbook(path, data_only=True, read_only=False)
+        return RegisteredFormalWorkbook(
+            Path(path), data, hashlib.sha256(data).hexdigest(), workbook,
+            {"kind": "test_stub_only"},
+        )
+
+    monkeypatch.setattr(module, "require_registered_formal_action_workbook", fake)
+
+
 def _module():
     try:
         return importlib.import_module("scripts.approve_saas_audit_excel")

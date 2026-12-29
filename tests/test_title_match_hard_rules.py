@@ -11,7 +11,10 @@ import json
 
 import pytest
 
-from app.services.title_match_hard_rules import evaluate_same_hard_rules
+from app.services.title_match_hard_rules import (
+    evaluate_binary_contract_guard,
+    evaluate_same_hard_rules,
+)
 from app.services.title_match_model_adapter import (
     TitleMatchModelRequest,
     _legacy_call_title_match_model as call_title_match_model,
@@ -671,3 +674,56 @@ def test_separator_equivalent_same_survives_both_paths(monkeypatch):
     )
     assert single.match_result == "SAME"
     assert batched.match_result == "SAME"
+
+
+# ---------------------------------------------------------------------------
+# WP5: deterministic packaging contract guard for the binary policy path.
+#
+# The frozen prompt lists 包装规格/销售单位 as a mandatory identity dimension,
+# but the binary model call has no post-validation hook.  This guard is the
+# enforceable side: it only implements the frozen packaging clause and only
+# ever downgrades a model SAME, so the legacy R1/substitute guards are not
+# reintroduced.
+# ---------------------------------------------------------------------------
+
+_BAOKE_QUERY = "宝克 中性笔 PC1888 12支/盒 销售单位：盒 （中性笔） （计量单位：个）"
+_BAOKE_TITLE_NO_PACK = "宝克 PC1888中性笔 黑色签字水笔0.7mm粗头办公学习写字用"
+
+
+def _packaging_attrs():
+    return [
+        {"propName": "包装规格", "propValue": "12支/盒"},
+        {"propName": "销售单位", "propValue": "盒"},
+        {"propName": "单位换算系数", "propValue": "1:12"},
+        {"propName": "基本计量单位名称", "propValue": "个"},
+    ]
+
+
+def test_binary_contract_guard_vetoes_missing_packaging_quantity():
+    reason = evaluate_binary_contract_guard(
+        _BAOKE_QUERY, _BAOKE_TITLE_NO_PACK, _packaging_attrs()
+    )
+    assert reason is not None
+    assert "包装" in reason
+    assert "12" in reason
+
+
+def test_binary_contract_guard_keeps_packaging_expressed_same():
+    assert (
+        evaluate_binary_contract_guard(
+            _BAOKE_QUERY, "宝克 PC1888中性笔 黑色 12支/盒 0.7mm", _packaging_attrs()
+        )
+        is None
+    )
+
+
+def test_binary_contract_guard_uses_customer_attribute_when_title_omits_it():
+    reason = evaluate_binary_contract_guard(
+        "宝克 中性笔 PC1888", _BAOKE_TITLE_NO_PACK, _packaging_attrs()
+    )
+    assert reason is not None
+    assert "包装" in reason
+
+
+def test_binary_contract_guard_without_packaging_evidence_never_vetoes():
+    assert evaluate_binary_contract_guard("阀门 DN20", "阀门 DN20 内丝球阀", []) is None

@@ -8,13 +8,21 @@ from pathlib import Path
 from app.schemas.workflow import SaasSameProductApprovalItem
 from app.services.title_match_calibration import CALIBRATED_MODEL, build_calibrated_payload
 from app.services.title_match_model_adapter import (
+    BINARY_PROMPT_VERSION,
+    BINARY_SCHEMA_VERSION,
     TITLE_MATCH_PROMPT_VERSION,
     TITLE_MATCH_SCHEMA_VERSION,
     TitleMatchModelRequest,
     TitleMatchModelResult,
+    _binary_model_payload,
+    _parse_binary_response,
     _parse_calibrated_response,
 )
-from app.workflows.work_01_saas_approval_json_audit import _title_model_cache_key
+from app.services.same_product_match_policy import BINARY_POLICY_VERSION
+from app.workflows.work_01_saas_approval_json_audit import (
+    _model_evidence_required,
+    _title_model_cache_key,
+)
 
 
 class TitleModelCheckpointError(RuntimeError):
@@ -60,18 +68,50 @@ def _strict_json(text):
     return json.loads(text, object_pairs_hook=pairs, parse_constant=invalid_constant)
 
 
-def _manifest(path, records):
-    keys = sorted({_title_model_cache_key(record) for record in records})
+def _checkpoint_records(records):
+    by_key = {}
+    for record in records:
+        if _model_evidence_required(record):
+            by_key.setdefault(_title_model_cache_key(record), record)
+    return by_key
+
+
+def _manifest(path, records, *, model=None):
+    binary = any(record.matchingPolicy == BINARY_POLICY_VERSION for record in records)
+    if binary and not all(record.matchingPolicy == BINARY_POLICY_VERSION for record in records):
+        raise TitleModelCheckpointError("Mixed strategies are invalid in a file checkpoint")
+    keys = sorted(_checkpoint_records(records))
+    model_name = model or os.environ.get("TITLE_MATCH_MODEL_NAME", "").strip() or CALIBRATED_MODEL
     return {
-        "format_version": 1,
+        "format_version": 2 if binary else 1,
         "checkpoint_path": str(path),
-        "model": CALIBRATED_MODEL,
-        "policy_version": TITLE_MATCH_PROMPT_VERSION,
-        "schema_version": TITLE_MATCH_SCHEMA_VERSION,
+        "model": model_name if binary else CALIBRATED_MODEL,
+        "policy_version": BINARY_PROMPT_VERSION if binary else TITLE_MATCH_PROMPT_VERSION,
+        "schema_version": BINARY_SCHEMA_VERSION if binary else TITLE_MATCH_SCHEMA_VERSION,
         "input_sha256": _sha([record.model_dump(mode="json") for record in records]),
         "record_count": len(records),
         "keys": [list(key) for key in keys],
     }
+
+
+def _verified_checkpoint_result(key, value, record, manifest):
+    if manifest["format_version"] == 1:
+        return _verified_result(key, value)
+    result = TitleMatchModelResult.model_validate(value)
+    req = TitleMatchModelRequest(
+        query_str=record.queryStr,
+        sku_name=record.skuName,
+        customer_attributes=record.customerAttributes,
+        policy_version=BINARY_POLICY_VERSION,
+    )
+    payload = _binary_model_payload(req, manifest["model"])
+    request_sha = hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode("utf-8")).hexdigest()
+    if not result.raw_response or result.request_sha256 != request_sha:
+        raise TitleModelCheckpointError("Missing or mismatched binary checkpoint request evidence")
+    parsed = _parse_binary_response(result.raw_response)
+    if result != parsed.model_copy(update={"request_sha256": request_sha}):
+        raise TitleModelCheckpointError("Binary checkpoint result differs from its raw model response")
+    return result
 
 
 def _verified_result(key, value):
@@ -95,7 +135,7 @@ class TitleModelCheckpoint:
     def __init__(self, path, records, *, reserved=False):
         self.path = _e_path(path)
         self.manifest = _manifest(self.path, records)
-        self.keys = {tuple(key) for key in self.manifest["keys"]}
+        self.records_by_key = _checkpoint_records(records)
         self.completed = set()
         if reserved:
             if not self.path.is_dir():
@@ -116,9 +156,9 @@ class TitleModelCheckpoint:
 
     def record(self, key, result):
         key = tuple(key)
-        if key not in self.keys or key in self.completed:
+        if key not in self.records_by_key or key in self.completed:
             raise TitleModelCheckpointError("Unexpected or duplicate checkpoint result")
-        verified = _verified_result(key, result)
+        verified = _verified_checkpoint_result(key, result, self.records_by_key[key], self.manifest)
         entry = {"key": list(key), "result": verified.model_dump(mode="json")}
         entry["sha256"] = _sha(entry)
         line = _json_bytes(entry) + b"\n"
@@ -139,7 +179,9 @@ def load_title_model_checkpoint(path, records=None):
         if not isinstance(saved, dict) or not isinstance(inputs, list) or saved.get("input_sha256") != _sha(inputs):
             raise TitleModelCheckpointError("Checkpoint frozen input fingerprint mismatch")
         frozen_records = [SaasSameProductApprovalItem.model_validate(record) for record in inputs]
-        expected = _manifest(path, frozen_records if records is None else records)
+        expected_records = frozen_records if records is None else records
+        expected = _manifest(path, expected_records, model=saved.get("model"))
+        records_by_key = _checkpoint_records(expected_records)
         if saved != expected:
             raise TitleModelCheckpointError("Checkpoint batch, input, or policy fingerprint mismatch")
         raw = _e_path(path / "results.jsonl").read_bytes()
@@ -155,12 +197,12 @@ def load_title_model_checkpoint(path, records=None):
             if checksum != _sha(entry):
                 raise TitleModelCheckpointError("Damaged checkpoint result")
             key_value = entry["key"]
-            if not isinstance(key_value, list) or len(key_value) != 4 or any(not isinstance(value, str) for value in key_value):
+            if not isinstance(key_value, list) or any(not isinstance(value, str) for value in key_value):
                 raise TitleModelCheckpointError("Malformed checkpoint input key")
             key = tuple(key_value)
             if key not in expected_keys or key in results:
                 raise TitleModelCheckpointError("Unexpected or duplicate checkpoint result")
-            results[key] = _verified_result(key, entry["result"])
+            results[key] = _verified_checkpoint_result(key, entry["result"], records_by_key[key], expected)
         if set(results) != expected_keys:
             raise TitleModelCheckpointError("Incomplete title model checkpoint")
         return results

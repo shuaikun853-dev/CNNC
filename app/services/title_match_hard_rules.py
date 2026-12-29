@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Mapping
+from typing import Any, Sequence
 
 # ---------------------------------------------------------------------------
 # normalization
@@ -407,4 +409,163 @@ def evaluate_same_hard_rules(query_str: str, sku_name: str) -> str | None:
     reason = _multipack_veto(query, sku)
     if reason is not None:
         return f"R2:{reason}"
+    return None
+
+
+# ---------------------------------------------------------------------------
+# binary-policy packaging contract guard
+# ---------------------------------------------------------------------------
+
+#: Version of the deterministic packaging guard.  It is evidence-only (not a
+#: model input), so it never changes the frozen prompt/contract hashes.
+BINARY_GUARD_VERSION = "packaging-guard-v1"
+
+_PACKAGING_ATTRIBUTE_NAMES = ("包装规格", "销售单位", "单位换算系数")
+
+
+def _packaging_attribute_values(
+    customer_attributes: "Sequence[Mapping[str, Any]] | None",
+) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for item in customer_attributes or ():
+        if not isinstance(item, Mapping):
+            continue
+        name = str(item.get("propName") or "").strip()
+        if name not in _PACKAGING_ATTRIBUTE_NAMES:
+            continue
+        raw = item.get("propValue")
+        value = str(raw).strip() if raw is not None else ""
+        if value:
+            values.setdefault(name, value)
+    return values
+
+
+def _attribute_pack_counts(customer_attributes: "Sequence[Mapping[str, Any]] | None") -> set[int]:
+    values = _packaging_attribute_values(customer_attributes)
+    counts: set[int] = set()
+    for name in ("单位换算系数", "包装规格", "销售单位"):
+        text = values.get(name, "")
+        if not text:
+            continue
+        for count in _pack_counts(text):
+            counts.add(count)
+        match = re.search(r"(\d+)\s*[:：]\s*(\d+)", _to_halfwidth(text))
+        if match:
+            try:
+                sale_side = int(match.group(1))
+                base_side = int(match.group(2))
+            except ValueError:
+                continue
+            if sale_side > 0 and base_side > sale_side and base_side % sale_side == 0:
+                count = base_side // sale_side
+                if count > 1:
+                    counts.add(count)
+    return counts
+
+
+def _candidate_expresses_packaging(sku_name: str) -> bool:
+    """The candidate title itself proves *some* packaging evidence.
+
+    Only text actually present in the mall title counts; a packaging word or a
+    pack-quantity expression both qualify (the exact quantity is cross-checked
+    by the caller when the customer side records one).
+    """
+    normalized = _to_halfwidth(str(sku_name or ""))
+    if _pack_counts(normalized):
+        return True
+    return bool(re.search(rf"[{_PACKAGE_LEVELS}]", normalized))
+
+
+def _customer_packaging_requires_mall_evidence(
+    customer_attributes: "Sequence[Mapping[str, Any]] | None",
+) -> tuple[bool, dict[str, str]]:
+    """Does the customer side carry a *packaging multiplier* the mall must prove?
+
+    A recorded packaging attribute is not automatically an identity requirement.
+    Single-piece / base-unit configurations (``1片/片``, 销售单位=片,
+    单位换算系数=1:1) describe the product's base unit, so demanding that the
+    mall title repeat them would fail most normal products closed.  Only a real
+    multi-piece multiplier (handled earlier by ``_attribute_pack_counts``) or an
+    unambiguous package-level word (盒/箱/包 ...) makes mall packaging evidence
+    mandatory.  Returns ``(requires_evidence, packaging_values)``.
+    """
+    values = _packaging_attribute_values(customer_attributes)
+    if not values:
+        return False, values
+    spec = _to_halfwidth(values.get("包装规格", ""))
+    if spec:
+        numbers = [int(raw) for raw in re.findall(r"\d+", spec)]
+        if numbers and all(number <= 1 for number in numbers):
+            # "1片/片" / "1件/件" = the base unit, not a packaging multiplier.
+            return False, values
+        if re.search(rf"[{_PACKAGE_LEVELS}]", spec):
+            return True, values
+        return bool(numbers), values
+    factor = _to_halfwidth(values.get("单位换算系数", ""))
+    if factor:
+        match = re.search(r"(\d+)\s*[:：]\s*(\d+)", factor)
+        if match and int(match.group(2)) > int(match.group(1)):
+            return True, values
+        return False, values
+    # Only 销售单位 / base-unit attributes: no packaging multiplier to verify.
+    return False, values
+
+
+def evaluate_binary_contract_guard(
+    query_str: str,
+    sku_name: str,
+    customer_attributes: "Sequence[Mapping[str, Any]] | None" = None,
+) -> str | None:
+    """Deterministic packaging veto for the binary (``attributes_binary_v1``) path.
+
+    The frozen instruction already lists 包装规格/销售单位 as a mandatory
+    identity dimension, but the binary model call has no legacy post-validation
+    hook, so a model SAME can ignore packaging entirely.  This guard implements
+    exactly that frozen clause (and nothing else, to avoid reintroducing the
+    legacy R1/substitute guards):
+
+    * required packaging evidence comes from the standard title's explicit pack
+      quantity, else from the verified customer attributes (包装规格 / 单位换算系数);
+    * the mall side is verified only from text the candidate title actually
+      expresses — customer attributes are never treated as mall evidence;
+    * when the customer carries a packaging requirement and the candidate title
+      proves nothing, the verdict fails closed (包装未核验不得判同款).
+
+    ``None`` means the packaging requirement is satisfied or absent.
+    """
+    query = str(query_str or "").strip()
+    sku = str(sku_name or "").strip()
+    if not query or not sku:
+        return None
+    required = _pack_counts(query)
+    source = "标准标题"
+    if not required:
+        required = _attribute_pack_counts(customer_attributes)
+        source = "中核属性"
+    candidate_counts = _pack_counts(sku)
+    if required:
+        missing = [
+            count
+            for count in sorted(required)
+            if count not in candidate_counts and not _expressed_same_count(sku, count)
+        ]
+        if missing:
+            return (
+                f"R2:包装规格单边核实失败(来源={source}，标准={sorted(required)}，"
+                f"候选={sorted(candidate_counts) or '未表达'}，商城标题缺少包装数量 "
+                f"{missing})"
+            )
+        return None
+    requires_packaging, values = _customer_packaging_requires_mall_evidence(
+        customer_attributes
+    )
+    if requires_packaging:
+        # The customer side records a packaging multiplier, the mall side proves none.
+        if not _candidate_expresses_packaging(sku):
+            return (
+                "R2:包装规格未核验(中核属性="
+                + "；".join(f"{name}={value}" for name, value in sorted(values.items()))
+                + "，商城标题未表达任何包装数量/销售单位)"
+            )
+        return None
     return None

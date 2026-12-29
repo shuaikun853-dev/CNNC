@@ -23,16 +23,15 @@
     - 精确可信 Origin 门禁（deny-by-default，加固项）：抽取前任何 frame
       都可能被填充；现在只填 Origin 精确等于白名单的 frame
 
-可信 Origin 白名单证据（2026-09-10 评审确认）：
-    SSO 登录表单只出现在 sso.cnncecp.com 上——cnnc_auth_browser 的
-    AUTHORIZE_URL（sso.cnncecp.com/esc-sso/oauth2.0/authorize）、harvest
-    入口 HARVEST_ENTRY（sso.cnncecp.com/）、storage_state 会话 cookie 白
-    名单（SESSION_COOKIE_NAMES 均为 sso.cnncecp.com 域）三方一致；
-    login 入口 LOGIN_ENTRY 是 one.cnncecp.com 门户（重定向到 SSO，本身
-    无登录表单）。因此白名单精确为 {"https://sso.cnncecp.com"}：scheme
-    必须 https 且 (host, port) 规范化后精确相等（显式 :443 与缺省等价）；
-    禁止 endswith/子域通配——sso.cnncecp.com.evil.com、http 明文、
-    about:blank、data:、第三方域一律拒绝。
+可信 Origin 白名单证据（2026-12-07 更新）：
+    中核新门户登录页位于 https://one.cnncecp.com/cnnc-web/login（账号/手机/
+    滑块/短信），登录成功后写 one.cnncecp.com 的 token cookie；旧 SSO
+    sso.cnncecp.com 已整体重定向到新门户。旧白名单仅含
+    https://sso.cnncecp.com，导致新门户登录页被 origin 门禁跳过、不再自动
+    填充。现保留旧 origin（历史兼容）并新增 https://one.cnncecp.com：
+    scheme 必须 https 且 (host, port) 规范化后精确相等；禁止
+    endswith/子域通配——one.cnncecp.com.evil.com、http 明文、about:blank、
+    data:、第三方域一律拒绝。
 """
 
 from __future__ import annotations
@@ -48,7 +47,10 @@ ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT / "data"
 
 # 可信登录 Origin 白名单：精确字符串匹配（证据链见模块 docstring）
-TRUSTED_LOGIN_ORIGINS: frozenset[str] = frozenset({"https://sso.cnncecp.com"})
+TRUSTED_LOGIN_ORIGINS: frozenset[str] = frozenset({
+    "https://one.cnncecp.com",
+    "https://sso.cnncecp.com",
+})
 
 # 凭证文件：{"username": "...", "password": "...", "auto_fill_enabled": true}
 CREDENTIALS_FILE = DATA_DIR / "cnnc_login_credentials.json"

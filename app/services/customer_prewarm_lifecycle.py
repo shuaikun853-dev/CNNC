@@ -84,7 +84,13 @@ from app.services.customer_prewarm_store import (
 )
 from app.services.daily_audit_store import DailyAuditStore, LeaseToken, LeaseUnavailable, ProcessLock
 from app.services.incremental_audit_runtime import runtime_paths
-from app.services.page_price_semantics import is_local_fallback_success
+from app.services.page_price_semantics import (
+    POST_ATTEMPTED_BURNED,
+    POST_ATTEMPTED_INVALID,
+    POST_ATTEMPTED_UNSET,
+    classify_post_attempted,
+    is_local_fallback_success,
+)
 from app.services.remote_diagnostics import sanitize_remote_diagnostic
 
 def harvest_existing_customer_prewarm_job(**kwargs: Any) -> dict[str, Any]:
@@ -287,12 +293,17 @@ def _read_job_row_readonly(state_db_path: str | Path, job_id: int) -> dict[str, 
 
 def _job_is_dead(job_row: Mapping[str, Any], dead_threshold: int) -> bool:
     state = str(job_row.get("state") or "")
+    post_state = classify_post_attempted(job_row.get("post_attempted"))
+    if post_state == POST_ATTEMPTED_INVALID:
+        # Malformed evidence is never proof that a job is dead/safe to
+        # replace -- regardless of state or whether an identity is present.
+        return False
     if state == "MANUAL_REQUIRED":
         if str(job_row.get("error_text") or "").startswith(_RECONCILE_MANUAL_BLOCKER):
             return False
         if int(job_row.get("harvest_attempts") or 0):
             return False  # remote export was attempted but could not be proven safe
-        if int(job_row.get("post_attempted") or 0) and not str(
+        if post_state != POST_ATTEMPTED_UNSET and not str(
             job_row.get("remote_identity") or ""
         ).strip():
             return False
@@ -1272,7 +1283,8 @@ def _redispatch_mall_group(
         if prior is None or not request_keys.issubset(prior_keys):
             phase_errors.append(f"redispatch mall {mall_key}: prior crawl job {prior_id} not proven; manual review")
             return 0
-        if prior_state == "SUBMIT_INTENT" and not int(prior.get("post_attempted") or 0):
+        prior_post_state = classify_post_attempted((prior or {}).get("post_attempted"))
+        if prior_state == "SUBMIT_INTENT" and prior_post_state == POST_ATTEMPTED_UNSET:
             if request_keys != prior_keys:
                 def unresolved_marker(entry: Mapping[str, Any]) -> bool:
                     marker = prewarm_store.latest_redispatch_intent_for_candidate(
@@ -1304,11 +1316,11 @@ def _redispatch_mall_group(
                 )
             resume_unposted = prior
         else:
-            if prior_state == "SUBMIT_INTENT" and int(prior.get("post_attempted") or 0):
+            if prior_state == "SUBMIT_INTENT" and prior_post_state == POST_ATTEMPTED_BURNED:
                 store.mark_submit_unknown(token, prior_id, "interrupted after redispatch POST claim")
                 prior_state = "SUBMIT_UNKNOWN"
             if (
-                not int(prior.get("post_attempted") or 0)
+                prior_post_state != POST_ATTEMPTED_BURNED
                 or prior_state not in {"SUBMIT_UNKNOWN", "PRIORITY_PENDING", "SUBMITTED", "RUNNING", "EXPORTED", "COMPLETED"}
                 or (prior_state != "SUBMIT_UNKNOWN" and not str(prior.get("remote_identity") or "").strip())
             ):
@@ -1548,9 +1560,10 @@ def _redispatch_mall_group(
         # candidate binding. Reattach only its proven durable identity; never POST twice.
         existing = store.get_remote_job(job_id)
         existing_state = str((existing or {}).get("state") or "")
+        existing_post_state = classify_post_attempted((existing or {}).get("post_attempted"))
         if (
             existing is not None
-            and int(existing.get("post_attempted") or 0)
+            and existing_post_state == POST_ATTEMPTED_BURNED
             and existing_state in {"SUBMIT_UNKNOWN", "PRIORITY_PENDING", "SUBMITTED", "RUNNING", "EXPORTED", "COMPLETED"}
             and (existing_state == "SUBMIT_UNKNOWN" or str(existing.get("remote_identity") or "").strip())
         ):

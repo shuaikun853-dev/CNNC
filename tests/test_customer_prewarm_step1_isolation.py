@@ -218,7 +218,7 @@ def test_case7_hook_receives_discovered_rows(tmp_path):
 
 def test_default_dependencies_wire_prewarm_intake(tmp_path, monkeypatch):
     class SnapshotAdapterSpy:
-        def __init__(self, saas_path, cnnc_path, *, auth_manager, cnnc_provider=None):
+        def __init__(self, saas_path, cnnc_path, *, auth_manager, cnnc_provider=None, policy=None):
             pass
 
     monkeypatch.setattr(runtime_module, "CnncSaasSnapshotAdapter", SnapshotAdapterSpy)
@@ -258,7 +258,7 @@ def test_default_dependencies_construct_prewarm_store_lazily(tmp_path, monkeypat
             raise sqlite3.DatabaseError("corrupt")
 
     class SnapshotAdapterSpy:
-        def __init__(self, saas_path, cnnc_path, *, auth_manager, cnnc_provider=None):
+        def __init__(self, saas_path, cnnc_path, *, auth_manager, cnnc_provider=None, policy=None):
             pass
 
     monkeypatch.setattr(runtime_module, "CustomerPrewarmStore", ExplodingPrewarmStore)

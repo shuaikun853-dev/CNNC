@@ -12,16 +12,28 @@ import json
 import math
 import os
 import sqlite3
+import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from time import time_ns
+from time import perf_counter, time_ns
 from typing import Any, Iterator, Mapping, Sequence
 
 from app.services.customer_price_semantics import CUSTOMER_PRICE_RETRYABLE_DETAIL_STATUSES
 from app.services.crawl_url_identity import is_placeholder_code
-from app.services.page_price_semantics import valid_page_price_result
+from app.services.completion_integrity import (
+    COUNT_KEYS as COMPLETENESS_COUNT_KEYS,
+    THRESHOLD_KEYS as COMPLETENESS_THRESHOLD_KEYS,
+    assert_counts_snapshot_binding,
+    validate_durable_completeness,
+)
+from app.services.page_price_semantics import (
+    POST_ATTEMPTED_BURNED,
+    POST_ATTEMPTED_UNSET,
+    classify_post_attempted,
+    valid_page_price_result,
+)
 from app.services.snapshot_membership import membership_source_id
 
 
@@ -45,7 +57,87 @@ _REQUIRED_FORCE_FINAL_METRICS = frozenset({
     "force_finalize_reason", "frozen_snapshot_id", "frozen_row_count",
     "blocker_summary_at_force_finalize", "force_finalize_incomplete_tasks",
 })
+#: WP6: a publication that carries completeness evidence must carry the full
+#: block.  Legacy publications (no completeness key) stay readable.
+_REQUIRED_COMPLETENESS_METRICS = frozenset({
+    "completeness", "final_state",
+    "remote_incomplete_job_count", "unresolved_remote_task_count",
+    "unaccounted_input_rows", "missing_page_price_rows",
+})
+#: WP6: durable completeness evidence and its flat/derived keys are immutable
+#: once the run is FINALIZED.  Legacy publications without these keys are
+#: unaffected (the immutable check only fires when the incoming value differs).
+_IMMUTABLE_COMPLETENESS_METRICS = frozenset(
+    {"completeness", "final_state", "business_skip_rows", "input_scope_proven"}
+    | set(COMPLETENESS_COUNT_KEYS)
+    | {"remote_incomplete_job_count", "unresolved_remote_task_count"}
+    | set(COMPLETENESS_THRESHOLD_KEYS)
+)
 FINALIZATION_INTENT_KEY = "_finalization_intent"
+
+# Latest-pass counters are a snapshot, never an append-only history.  The
+# workflow always builds every TickSummary from ``_empty_counters()`` which
+# includes this marker.  When such a complete snapshot is persisted, optional
+# keys that belonged only to the previous pass must disappear instead of being
+# carried forward by the generic merge below.  Durable final/completeness
+# metrics, matching-contract pins, submit_pass_snapshot_id and the separate
+# latest-full-tick diagnostic blocks are deliberately not in this set.
+_LATEST_TICK_SNAPSHOT_MARKER = "crawl_submit_flush_events"
+_LATEST_TICK_OPTIONAL_KEYS = frozenset({
+    "harvest_conflicts",
+    "late_remote_ignored",
+    "model_late_results",
+    "model_batches",
+    "model_success_batches",
+    "model_rate_limited",
+    "model_abandoned",
+    "model_settle_timeouts",
+    "model_max_inflight",
+    "model_claim_ms",
+    "model_complete_ms",
+    "model_persist_ms",
+    "model_persist_batches",
+    "model_reserved_seconds",
+    "model_reservation_short",
+    "model_tick_failed",
+    "provider_quota_read_retries",
+    "provider_quota_read_failures",
+    "provider_quota_write_retries",
+    "provider_quota_write_failures",
+    "drain_iterations",
+    "drain_completed",
+    "detail_auth_unavailable",
+    "recovery_probes",
+    "recovery_probe_attempts",
+    "recovery_restarts",
+    "recovery_exhausted",
+    "recovery_reconciled",
+    "recovery_identity_manual",
+    "local_fallback",
+})
+_LATEST_TICK_OPTIONAL_PREFIXES = (
+    "crawl_submit_flush_reason_",
+    "crawl_submit_budget_stop_",
+    "harvest_read_",
+    "prewarm_intake_",
+    "local_fallback_",
+)
+
+#: ``PRAGMA journal_mode = WAL`` is a *persistent property of the database file*,
+#: yet executing it costs several milliseconds on the production host (SQLite
+#: takes a lock and inspects the file header; measured by
+#: ``tools/capacity_lab/persistence_profile.py``).  The store deliberately opens
+#: one short-lived connection per operation (see
+#: ``test_each_store_operation_opens_its_own_connection``), so re-running the
+#: pragma there dominated the MODEL hot path: three stage-work transactions per
+#: row each paid it.  Remember which database files this process already put
+#: into WAL mode and skip the redundant pragma; the mode lives in the file and
+#: is shared by every process/connection.  A database recreated at the same path
+#: inside one process may fall back to SQLite's default journal mode, which is
+#: still correct (only slower) - durable runtime state databases are never
+#: deleted or replaced in place.
+_WAL_DATABASES: set[str] = set()
+_WAL_LOCK = threading.Lock()
 
 
 class LeaseUnavailable(RuntimeError):
@@ -238,41 +330,188 @@ class DailyAuditStore:
 
     def __init__(self, path: str | Path, *, reuse_snapshot_membership: bool | None = None) -> None:
         self.path = Path(path)
+        raw_path = str(self.path)
+        self._wal_identity = (
+            None if raw_path in {":memory:", ""} else str(self.path.resolve())
+        )
         # Shared runtime directories may still have old direct SQL readers.
         # Activate only after every reader understands membership_source_id.
         self.reuse_snapshot_membership = (
             os.environ.get("CNNC_REUSE_SNAPSHOT_MEMBERSHIP", "") == "1"
             if reuse_snapshot_membership is None else reuse_snapshot_membership
         )
+        # Lightweight in-process SQLite observability.  These counters are
+        # written to a small sidecar only when a tick already persists its
+        # day metrics (never per row), so monitoring adds no business write.
+        self._sqlite_metrics_lock = threading.Lock()
+        self._sqlite_metrics: dict[str, float] = {
+            "tx_count": 0,
+            "committed_tx_count": 0,
+            "tx_total_ms_sum": 0.0,
+            "lock_wait_ms_sum": 0.0,
+            "lock_wait_ms_max": 0.0,
+            "commit_ms_sum": 0.0,
+            "commit_ms_max": 0.0,
+            "busy_count": 0,
+        }
         if self.path != Path(":memory:"):
             self.path.parent.mkdir(parents=True, exist_ok=True)
         self._initialize()
 
     # Connections are intentionally never cached: a tick may be interrupted or
     # invoked from another thread, and SQLite connections must not be shared.
+    # Only the (persistent, file-level) WAL mode activation is remembered
+    # per database file; see :data:`_WAL_DATABASES`.
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(str(self.path), timeout=5, isolation_level=None)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
         connection.execute("PRAGMA busy_timeout = 5000")
-        try:
-            connection.execute("PRAGMA journal_mode = WAL")
-        except sqlite3.DatabaseError:
-            pass
+        self._enable_wal_once(connection)
         return connection
+
+    def _enable_wal_once(self, connection: sqlite3.Connection) -> None:
+        identity = self._wal_identity
+        if identity is None or identity in _WAL_DATABASES:
+            return
+        with _WAL_LOCK:
+            if identity in _WAL_DATABASES:
+                return
+            try:
+                connection.execute("PRAGMA journal_mode = WAL")
+            except sqlite3.DatabaseError:
+                return
+            _WAL_DATABASES.add(identity)
 
     @contextmanager
     def _transaction(self, immediate: bool = False) -> Iterator[sqlite3.Connection]:
         connection = self._connect()
+        started = perf_counter()
+        lock_wait_ms = 0.0
+        commit_ms = 0.0
+        committed = False
+        busy = False
         try:
-            connection.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+            try:
+                connection.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+            except sqlite3.OperationalError as exc:
+                if "locked" in str(exc).lower() or "busy" in str(exc).lower():
+                    busy = True
+                raise
+            lock_wait_ms = (perf_counter() - started) * 1000.0
             yield connection
-            connection.commit()
+            commit_started = perf_counter()
+            try:
+                connection.commit()
+            except sqlite3.OperationalError as exc:
+                if "locked" in str(exc).lower() or "busy" in str(exc).lower():
+                    busy = True
+                raise
+            commit_ms = (perf_counter() - commit_started) * 1000.0
+            committed = True
         except BaseException:
             connection.rollback()
             raise
         finally:
+            total_ms = (perf_counter() - started) * 1000.0
+            try:
+                self._record_sqlite_transaction(
+                    total_ms=total_ms,
+                    lock_wait_ms=lock_wait_ms,
+                    commit_ms=commit_ms,
+                    committed=committed,
+                    busy=busy,
+                )
+            except Exception:  # pragma: no cover - telemetry never breaks a write
+                pass
             connection.close()
+
+    def _record_sqlite_transaction(
+        self,
+        *,
+        total_ms: float,
+        lock_wait_ms: float,
+        commit_ms: float,
+        committed: bool,
+        busy: bool,
+    ) -> None:
+        with self._sqlite_metrics_lock:
+            metrics = self._sqlite_metrics
+            metrics["tx_count"] += 1
+            metrics["tx_total_ms_sum"] += max(0.0, total_ms)
+            metrics["lock_wait_ms_sum"] += max(0.0, lock_wait_ms)
+            metrics["lock_wait_ms_max"] = max(
+                metrics["lock_wait_ms_max"], max(0.0, lock_wait_ms)
+            )
+            if committed:
+                metrics["committed_tx_count"] += 1
+                metrics["commit_ms_sum"] += max(0.0, commit_ms)
+                metrics["commit_ms_max"] = max(
+                    metrics["commit_ms_max"], max(0.0, commit_ms)
+                )
+            if busy:
+                metrics["busy_count"] += 1
+
+    def sqlite_metrics_snapshot(self) -> dict[str, Any]:
+        """Per-instance (one command/process) SQLite transaction telemetry."""
+        with self._sqlite_metrics_lock:
+            metrics = dict(self._sqlite_metrics)
+        committed = int(metrics["committed_tx_count"])
+        transactions = int(metrics["tx_count"])
+        total_ms = float(metrics["tx_total_ms_sum"])
+        return {
+            "scope": "current_process_store_instance",
+            "tx_count": transactions,
+            "committed_tx_count": committed,
+            "tx_total_ms": round(total_ms, 3),
+            "tx_avg_ms": round(total_ms / transactions, 3) if transactions else None,
+            "tx_per_second": (
+                round(transactions / (total_ms / 1000.0), 3) if total_ms > 0 else None
+            ),
+            "commit_ms_sum": round(float(metrics["commit_ms_sum"]), 3),
+            "commit_ms_avg": (
+                round(float(metrics["commit_ms_sum"]) / committed, 3) if committed else None
+            ),
+            "commit_ms_max": round(float(metrics["commit_ms_max"]), 3),
+            "lock_wait_ms_sum": round(float(metrics["lock_wait_ms_sum"]), 3),
+            "lock_wait_ms_avg": (
+                round(float(metrics["lock_wait_ms_sum"]) / transactions, 3)
+                if transactions else None
+            ),
+            "lock_wait_ms_max": round(float(metrics["lock_wait_ms_max"]), 3),
+            "busy_count": int(metrics["busy_count"]),
+        }
+
+    def _write_sqlite_metrics_sidecar(self) -> None:
+        """Persist one small telemetry sidecar for the dashboard (best effort).
+
+        Called from ``update_daily_metrics`` (once per tick/pass), never from
+        the per-row transaction path.  Failure here must never fail the tick.
+        """
+        if str(self.path) in {":memory:", ""}:
+            return
+        temporary: Path | None = None
+        try:
+            snapshot = self.sqlite_metrics_snapshot()
+            snapshot["pid"] = os.getpid()
+            snapshot["updated_at"] = self._utcnow()
+            target = self.path.with_name("sqlite_metrics.json")
+            temporary = target.with_name(
+                f".{target.name}.{os.getpid()}.{time_ns()}.tmp"
+            )
+            with temporary.open("x", encoding="utf-8", newline="\n") as stream:
+                json.dump(snapshot, stream, ensure_ascii=False, sort_keys=True)
+                stream.write("\n")
+                stream.flush()
+            os.replace(temporary, target)
+        except OSError:
+            pass
+        finally:
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     @contextmanager
     def _reader(self) -> Iterator[sqlite3.Connection]:
@@ -388,6 +627,18 @@ class DailyAuditStore:
                     remote_job_id INTEGER REFERENCES remote_jobs(id),
                     result_json TEXT,
                     error_text TEXT,
+                    -- Additive WP4 identity provenance: the crawler-returned
+                    -- identity is persisted even when it does not match the
+                    -- submitted identity.  All columns are nullable so old
+                    -- databases and old rows stay readable.
+                    returned_url TEXT,
+                    page_sku_id TEXT,
+                    page_goods_no TEXT,
+                    identity_evidence_json TEXT,
+                    identity_checked_at TEXT,
+                    review_status TEXT,
+                    pending_since TEXT,
+                    source_row_json TEXT,
                     updated_at TEXT NOT NULL,
                     UNIQUE(run_id, mall_key, source_id, sku_id, exact_url, backend_version)
                 );
@@ -448,6 +699,31 @@ class DailyAuditStore:
                 );
                 """
             )
+            # Additive WP4 migration: older daily stores predate crawl identity
+            # provenance.  Only ALTER ... ADD COLUMN is used and every new column
+            # is nullable, so existing rows/readers keep working unchanged.
+            crawl_columns = {row["name"] for row in connection.execute("PRAGMA table_info(crawl_work)")}
+            for column_name, column_type in (
+                ("returned_url", "TEXT"),
+                ("page_sku_id", "TEXT"),
+                ("page_goods_no", "TEXT"),
+                ("identity_evidence_json", "TEXT"),
+                ("identity_checked_at", "TEXT"),
+                ("review_status", "TEXT"),
+                # Crawl-submit aggregation anchor: when this crawl first became
+                # PENDING/eligible for remote submission.  Additive + nullable
+                # for old databases; NULL is treated as "already due".
+                ("pending_since", "TEXT"),
+                # Snapshot of the source row that first created this crawl work.
+                # A deferred (not yet submitted) crawl must remain recoverable even
+                # if a later snapshot no longer contains the row; the submit
+                # aggregation pass uses this to include orphaned pending work.
+                ("source_row_json", "TEXT"),
+            ):
+                if column_name not in crawl_columns:
+                    connection.execute(
+                        f"ALTER TABLE crawl_work ADD COLUMN {column_name} {column_type}"
+                    )
             columns = {row["name"] for row in connection.execute("PRAGMA table_info(remote_jobs)")}
             if "harvest_attempts" not in columns:
                 connection.execute("ALTER TABLE remote_jobs ADD COLUMN harvest_attempts INTEGER NOT NULL DEFAULT 0")
@@ -596,14 +872,57 @@ class DailyAuditStore:
     def _fingerprint(cls, value: Any) -> str:
         return hashlib.sha256(cls._canonical_json(value).encode("utf-8")).hexdigest()
 
+    @classmethod
+    def _crawl_identity_values(cls, identity_evidence: Mapping[str, Any] | None) -> tuple[Any, ...]:
+        """Map one identity-evidence document to the additive crawl_work columns.
+
+        The evidence document is written by the batch SQL adapter and contains
+        only public product fields (submitted identity, returned candidates,
+        diff and verdict).  Missing evidence keeps every column NULL so old
+        rows and non-batch malls are untouched.
+        """
+        if not identity_evidence:
+            return (None, None, None, None, None, None)
+        document = dict(identity_evidence)
+        returned = document.get("returned_candidates") or ()
+        first: Mapping[str, Any] = {}
+        if isinstance(returned, (list, tuple)) and returned and isinstance(returned[0], Mapping):
+            first = returned[0]
+        review_status = document.get("review_status")
+        if review_status is None:
+            verdict = str(document.get("verdict") or "")
+            review_status = "MANUAL_REQUIRED" if verdict == "IDENTITY_CONFLICT" else None
+        return (
+            str(first.get("url") or "").strip() or None,
+            str(first.get("sku_id") or "").strip() or None,
+            str(first.get("goods_no") or "").strip() or None,
+            cls._canonical_json(document),
+            datetime.now(UTC).isoformat(timespec="seconds"),
+            str(review_status or "").strip() or None,
+        )
+
     @staticmethod
     def _row(row: sqlite3.Row | None) -> dict[str, Any] | None:
         if row is None:
             return None
         result = dict(row)
-        for name in ("post_attempted", "retryable"):
-            if name in result:
-                result[name] = bool(result[name])
+        if "retryable" in result:
+            result["retryable"] = bool(result["retryable"])
+        if "post_attempted" in result:
+            # Historical API represents the canonical SQLite 0/1 as bool.
+            # Do not truth-coerce corrupt values (2, -1, text, float): expose
+            # them unchanged so the shared durable-POST predicate can reject
+            # them instead of silently turning every non-zero into True.
+            raw_post_attempted = result["post_attempted"]
+            if type(raw_post_attempted) is int and raw_post_attempted in (0, 1):
+                result["post_attempted"] = bool(raw_post_attempted)
+            elif type(raw_post_attempted) is not int or raw_post_attempted not in (0, 1):
+                # Noncanonical numeric/float/text corruption: preserve the
+                # distinction from a clean "not attempted" 0 with the truthy
+                # non-one sentinel 2.  Strict shared predicates reject it,
+                # arithmetic guards see uncertainty (not false) and existing
+                # int(...) callers cannot crash on corrupt text.
+                result["post_attempted"] = 2
         return result
 
     def table_names(self) -> set[str]:
@@ -991,6 +1310,32 @@ class DailyAuditStore:
         with self._reader() as connection:
             return self._row(connection.execute("SELECT * FROM stage_work WHERE id=?", (work_id,)).fetchone())
 
+    def invalidate_stage_work(self, token: LeaseToken, work_id: int, *, reason: str) -> dict[str, Any]:
+        """Re-open a SUCCESS row whose evidence no longer matches its input.
+
+        Used when a persisted MODEL result lacks the markers of the currently
+        pinned contract (or was copied from another input): leaving it SUCCESS
+        would make every later finalize fail forever, so the row goes back to
+        PENDING with a fresh bounded attempt budget and the reason recorded as
+        failure evidence.  No schema change, no manual SQL.
+        """
+        reason_text = str(reason or "").strip() or "stage evidence is stale"
+        with self._transaction(immediate=True) as connection:
+            self._validate_stage_lease(connection, token, work_id)
+            work = connection.execute("SELECT * FROM stage_work WHERE id=?", (work_id,)).fetchone()
+            assert work is not None
+            if str(work["state"]) != "SUCCESS":
+                return self._row(work)  # type: ignore[return-value]
+            connection.execute(
+                """UPDATE stage_work SET state='PENDING', attempts=0, elapsed_seconds=0,
+                   retryable=1, error_text=?, result_json=NULL, claimed_at=NULL, updated_at=?
+                   WHERE id=?""",
+                (reason_text, self._utcnow(), work_id),
+            )
+            return self._row(
+                connection.execute("SELECT * FROM stage_work WHERE id=?", (work_id,)).fetchone()
+            )  # type: ignore[return-value]
+
     def list_stage_work(
         self, token: LeaseToken, *, stage: str | None = None, states: set[str] | None = None
     ) -> list[dict[str, Any]]:
@@ -1124,17 +1469,39 @@ class DailyAuditStore:
                 for work_id in ids
             ]  # type: ignore[list-item]
 
-    def fail_stage_work(self, token: LeaseToken, work_id: int, *, elapsed_seconds: float, error: str, retryable: bool, max_attempts: int, max_elapsed_seconds: float) -> dict[str, Any]:
+    def fail_stage_work(self, token: LeaseToken, work_id: int, *, elapsed_seconds: float, error: str, retryable: bool, max_attempts: int, max_elapsed_seconds: float, refund_attempt: bool = False) -> dict[str, Any]:
         with self._transaction(immediate=True) as connection:
             self._validate_stage_lease(connection, token, work_id)
             work = connection.execute("SELECT * FROM stage_work WHERE id=?", (work_id,)).fetchone()
             assert work is not None
             if work["state"] != "CLAIMED":
                 raise ValueError("only claimed stage work can be failed")
+            attempts = int(work["attempts"])
             total = float(work["elapsed_seconds"]) + max(0, elapsed_seconds)
-            terminal = not retryable or int(work["attempts"]) >= max_attempts or total >= max_elapsed_seconds
-            state = "TERMINAL_FAILED" if terminal else "RETRYABLE_FAILED"
-            connection.execute("UPDATE stage_work SET state=?, elapsed_seconds=?, retryable=?, error_text=?, claimed_at=NULL, updated_at=? WHERE id=?", (state, total, 0 if terminal else 1, error, self._utcnow(), work_id))
+            # ``refund_attempt``: the failure was a tick-level condition that is
+            # not this row's fault (a CNNC auth outage).  The claim must not
+            # consume the row's retry attempt or its cumulative elapsed budget,
+            # otherwise an outage longer than ``max_attempts`` scheduler passes
+            # terminalises a perfectly healthy backlog.  The diagnostic still
+            # lands in ``error_text`` (with the previous elapsed/attempts left
+            # untouched) so the outage stays auditable.
+            if refund_attempt:
+                consumed_attempts = max(0, attempts - 1)
+                consumed_elapsed = max(0.0, float(work["elapsed_seconds"]))
+                terminal = (
+                    not retryable
+                    or consumed_attempts >= max_attempts
+                    or consumed_elapsed >= max_elapsed_seconds
+                )
+                state = "TERMINAL_FAILED" if terminal else "RETRYABLE_FAILED"
+                connection.execute(
+                    "UPDATE stage_work SET state=?, elapsed_seconds=?, retryable=?, error_text=?, claimed_at=NULL, attempts=?, updated_at=? WHERE id=?",
+                    (state, consumed_elapsed, 0 if terminal else 1, error, consumed_attempts, self._utcnow(), work_id),
+                )
+            else:
+                terminal = not retryable or attempts >= max_attempts or total >= max_elapsed_seconds
+                state = "TERMINAL_FAILED" if terminal else "RETRYABLE_FAILED"
+                connection.execute("UPDATE stage_work SET state=?, elapsed_seconds=?, retryable=?, error_text=?, claimed_at=NULL, updated_at=? WHERE id=?", (state, total, 0 if terminal else 1, error, self._utcnow(), work_id))
             return self._row(connection.execute("SELECT * FROM stage_work WHERE id=?", (work_id,)).fetchone())  # type: ignore[return-value]
 
     def requeue_invalid_business_success_details(self, token: LeaseToken, snapshot_id: int) -> int:
@@ -1253,12 +1620,44 @@ class DailyAuditStore:
                 results[work_id] = self._row(connection.execute("SELECT * FROM stage_work WHERE id=?", (work_id,)).fetchone())
         return results
 
-    def claim_stage_work_batch(self, token: LeaseToken, work_ids: Sequence[int], *, max_attempts: int, max_elapsed_seconds: float) -> list[dict[str, Any]]:
-        """Batched claim_stage_work; returns only the rows actually claimed, in order."""
+    def claim_stage_work_batch(
+        self,
+        token: LeaseToken,
+        work_ids: Sequence[int],
+        *,
+        max_attempts: int,
+        max_elapsed_seconds: float,
+        renew_lease_ttl: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Batched claim_stage_work; returns only the rows actually claimed, in order.
+
+        When ``renew_lease_ttl`` is given, the lease is revalidated and extended
+        (same monotonic ``max`` rule as :meth:`renew_lease`) inside this same
+        immediate transaction.  The MODEL hot path uses this to remove the
+        separate per-batch claim -> renew -> complete commit while preserving
+        exact owner/generation/expiry fencing: an expired or superseded lease
+        raises ``StaleLease`` and rolls the whole claim back before any row
+        changes state.
+        """
         now = self._utcnow()
         claimed: list[dict[str, Any]] = []
         with self._transaction(immediate=True) as connection:
-            self._validate_lease(connection, token)
+            run = self._validate_lease(connection, token)
+            if renew_lease_ttl is not None:
+                renewed_expiry = max(
+                    str(run["lease_expires_at"]), self._expiry(renew_lease_ttl)
+                )
+                connection.execute(
+                    "UPDATE daily_runs SET lease_expires_at=?, updated_at=? "
+                    "WHERE id=? AND lease_owner=? AND lease_generation=?",
+                    (
+                        renewed_expiry,
+                        self._utcnow(),
+                        token.run_id,
+                        token.owner,
+                        token.generation,
+                    ),
+                )
             for work_id in work_ids:
                 work = connection.execute("SELECT s.*, a.run_id FROM stage_work s JOIN audit_items a ON a.id=s.audit_item_id WHERE s.id=?", (work_id,)).fetchone()
                 if work is None or int(work["run_id"]) != token.run_id:
@@ -1754,10 +2153,48 @@ class DailyAuditStore:
         with self._transaction(immediate=True) as connection:
             self._validate_lease(connection, token)
             job = self._job_for_lease(connection, token, job_id)
-            if job["state"] != "SUBMIT_INTENT" or int(job["post_attempted"]):
+            raw_post_attempted = job["post_attempted"]
+            # Raw SQLite boundary: only an actual INTEGER 0 may be burned to
+            # 1.  Mapped bool False (which _row legitimately exposes for raw
+            # int 0) is intentionally NOT accepted here: this read is the raw
+            # sqlite3.Row, so a float/text/bool-ish value must fail closed.
+            # Existing remote identity proves a dispatch is already bound and
+            # also makes a fresh claim unsafe even when the marker says zero.
+            if (
+                job["state"] != "SUBMIT_INTENT"
+                or type(raw_post_attempted) is not int
+                or raw_post_attempted != 0
+                or str(job["remote_identity"] or "").strip()
+            ):
                 return None
-            connection.execute("UPDATE remote_jobs SET post_attempted=1, updated_at=? WHERE id=?", (self._utcnow(), job_id))
-            return self._row(connection.execute("SELECT * FROM remote_jobs WHERE id=?", (job_id,)).fetchone())
+            cursor = connection.execute(
+                """UPDATE remote_jobs
+                      SET post_attempted=1, updated_at=?
+                    WHERE id=? AND run_id=? AND state='SUBMIT_INTENT'
+                      AND typeof(post_attempted)='integer' AND post_attempted=0
+                      AND (remote_identity IS NULL OR TRIM(remote_identity)='')""",
+                (self._utcnow(), job_id, token.run_id),
+            )
+            if cursor.rowcount != 1:
+                raise RemoteIntentConflict(
+                    "remote submission claim did not match exactly one durable intent"
+                )
+            claimed = connection.execute(
+                "SELECT * FROM remote_jobs WHERE id=? AND run_id=?",
+                (job_id, token.run_id),
+            ).fetchone()
+            if (
+                claimed is None
+                or claimed["state"] != "SUBMIT_INTENT"
+                or type(claimed["post_attempted"]) is not int
+                or claimed["post_attempted"] != 1
+            ):
+                raise RemoteIntentConflict(
+                    "remote submission claim did not persist its durable evidence"
+                )
+            # The transaction commits only after this verified UPDATE; callers
+            # cannot receive a claim dict before BEGIN IMMEDIATE persisted it.
+            return self._row(claimed)
 
     def mark_submit_unknown(self, token: LeaseToken, job_id: int, error: str) -> dict[str, Any]:
         from app.services.remote_diagnostics import sanitize_remote_diagnostic
@@ -1868,11 +2305,23 @@ class DailyAuditStore:
                 raise RemoteIntentConflict("pre-send release requires the un-dispatched submit intent state")
             if str(job["remote_identity"] or "").strip():
                 raise RemoteIntentConflict("pre-send release requires no confirmed remote identity")
-            if int(job["post_attempted"]):
-                connection.execute(
-                    "UPDATE remote_jobs SET post_attempted=0, error_text=?, updated_at=? WHERE id=?",
-                    (error, self._utcnow(), job_id),
+            if classify_post_attempted(job["post_attempted"]) == POST_ATTEMPTED_BURNED:
+                cursor = connection.execute(
+                    """UPDATE remote_jobs
+                          SET post_attempted=0, error_text=?, updated_at=?
+                        WHERE id=? AND run_id=? AND state='SUBMIT_INTENT'
+                          AND typeof(post_attempted)='integer' AND post_attempted=1
+                          AND (remote_identity IS NULL OR TRIM(remote_identity)='')""",
+                    (error, self._utcnow(), job_id, token.run_id),
                 )
+                if cursor.rowcount != 1:
+                    raise RemoteIntentConflict(
+                        "pre-send release did not match exactly one burned claim"
+                    )
+            # Canonical unset stays an idempotent no-op (error_text untouched).
+            # Invalid markers (sentinel 2 after mapping, or raw malformed
+            # values) are never reset to zero: they may represent a POST that
+            # already left the process.
             return self._row(connection.execute("SELECT * FROM remote_jobs WHERE id=?", (job_id,)).fetchone())
 
     def supersede_unposted_prewarm_intent(
@@ -1884,7 +2333,7 @@ class DailyAuditStore:
             job = self._job_for_lease(connection, token, job_id)
             if (
                 str(job["state"]) != "SUBMIT_INTENT"
-                or int(job["post_attempted"] or 0)
+                or classify_post_attempted(job["post_attempted"]) != POST_ATTEMPTED_UNSET
                 or str(job["remote_identity"] or "").strip()
             ):
                 return False
@@ -2047,7 +2496,7 @@ class DailyAuditStore:
             remote_identity = str(remote_identity or "").strip()
             if (
                 job["state"] != "MANUAL_REQUIRED"
-                or not int(job["post_attempted"])
+                or classify_post_attempted(job["post_attempted"]) != POST_ATTEMPTED_BURNED
                 or not remote_identity
                 or str(job["remote_identity"] or "").strip() != remote_identity
             ):
@@ -2072,7 +2521,7 @@ class DailyAuditStore:
             remote_identity = str(remote_identity or "").strip()
             if (
                 job["state"] != "MANUAL_REQUIRED"
-                or not int(job["post_attempted"])
+                or classify_post_attempted(job["post_attempted"]) != POST_ATTEMPTED_BURNED
                 or not remote_identity
                 or str(job["remote_identity"] or "").strip() != remote_identity
             ):
@@ -2093,7 +2542,8 @@ class DailyAuditStore:
             self._validate_lease(connection, token)
             result = connection.execute(
                 """UPDATE remote_jobs SET state='SUBMIT_UNKNOWN', error_text=COALESCE(error_text, 'interrupted after POST dispatch'), updated_at=?
-                   WHERE run_id=? AND state='SUBMIT_INTENT' AND post_attempted=1""",
+                   WHERE run_id=? AND state='SUBMIT_INTENT'
+                     AND typeof(post_attempted)='integer' AND post_attempted=1""",
                 (self._utcnow(), token.run_id),
             )
             return result.rowcount
@@ -2104,7 +2554,7 @@ class DailyAuditStore:
         with self._transaction(immediate=True) as connection:
             self._validate_lease(connection, token)
             job = self._job_for_lease(connection, token, job_id)
-            if not int(job["post_attempted"]):
+            if classify_post_attempted(job["post_attempted"]) != POST_ATTEMPTED_BURNED:
                 raise RemoteIntentConflict("remote reconciliation requires durable post_attempted evidence")
             remote_identity = str(remote_identity or "").strip()
             if not remote_identity:
@@ -2156,7 +2606,7 @@ class DailyAuditStore:
             job = self._job_for_lease(connection, token, job_id)
             if str(job["state"]) != "SUBMIT_UNKNOWN" or str(job["remote_identity"] or "").strip():
                 raise RemoteIntentConflict("atomic unknown reconciliation requires an identity-less SUBMIT_UNKNOWN job")
-            if not int(job["post_attempted"]):
+            if classify_post_attempted(job["post_attempted"]) != POST_ATTEMPTED_BURNED:
                 raise RemoteIntentConflict("remote reconciliation requires durable post_attempted evidence")
             try:
                 connection.execute(
@@ -2171,7 +2621,7 @@ class DailyAuditStore:
             connection.execute(
                 """UPDATE crawl_work SET state='PRIORITY_PENDING', updated_at=?
                    WHERE run_id=? AND remote_job_id=?
-                     AND state NOT IN ('SUCCESS', 'NO_RESULT', 'TERMINAL_FAILED')""",
+                     AND state NOT IN ('SUCCESS', 'NO_RESULT', 'TERMINAL_FAILED', 'MANUAL_REQUIRED')""",
                 (self._utcnow(), token.run_id, job_id),
             )
             return self._row(
@@ -2208,7 +2658,7 @@ class DailyAuditStore:
             connection.execute(
                 """UPDATE crawl_work SET state='SUBMITTED', updated_at=?
                    WHERE run_id=? AND remote_job_id=?
-                     AND state NOT IN ('SUCCESS', 'NO_RESULT', 'TERMINAL_FAILED')""",
+                     AND state NOT IN ('SUCCESS', 'NO_RESULT', 'TERMINAL_FAILED', 'MANUAL_REQUIRED')""",
                 (self._utcnow(), token.run_id, job_id),
             )
             return self._row(
@@ -2261,7 +2711,7 @@ class DailyAuditStore:
                 raise RemoteIntentConflict(
                     "atomic batch reconciliation requires an identity-less SUBMIT_UNKNOWN job"
                 )
-            if not int(job["post_attempted"]):
+            if classify_post_attempted(job["post_attempted"]) != POST_ATTEMPTED_BURNED:
                 raise RemoteIntentConflict(
                     "batch reconciliation requires durable post_attempted evidence"
                 )
@@ -2284,7 +2734,7 @@ class DailyAuditStore:
             connection.execute(
                 """UPDATE crawl_work SET state='PRIORITY_PENDING', updated_at=?
                    WHERE run_id=? AND remote_job_id=?
-                     AND state NOT IN ('SUCCESS', 'NO_RESULT', 'TERMINAL_FAILED')""",
+                     AND state NOT IN ('SUCCESS', 'NO_RESULT', 'TERMINAL_FAILED', 'MANUAL_REQUIRED')""",
                 (self._utcnow(), token.run_id, job_id),
             )
             return self._row(
@@ -2326,7 +2776,7 @@ class DailyAuditStore:
             connection.execute(
                 """UPDATE crawl_work SET state='SUBMITTED', updated_at=?
                    WHERE run_id=? AND remote_job_id=?
-                     AND state NOT IN ('SUCCESS', 'NO_RESULT', 'TERMINAL_FAILED')""",
+                     AND state NOT IN ('SUCCESS', 'NO_RESULT', 'TERMINAL_FAILED', 'MANUAL_REQUIRED')""",
                 (self._utcnow(), token.run_id, job_id),
             )
             return self._row(
@@ -2404,7 +2854,16 @@ class DailyAuditStore:
             )
             state = "MANUAL_REQUIRED" if manual else str(job["state"])
             stored_error = error
-            if state == "SUBMIT_UNKNOWN" and error is None:
+            if state == "MANUAL_REQUIRED" and error is None:
+                # A job may already carry the diagnostic that moved it to
+                # MANUAL_REQUIRED (priority scope conflict, unresolved
+                # provenance, ...).  A later harvest summary with no new error
+                # must not erase that evidence.  If this call itself reaches
+                # a retry cap without a cause, persist a stable explicit label.
+                stored_error = job["error_text"] or (
+                    "priority limit reached" if priority_phase else "harvest limit reached"
+                )
+            elif state == "SUBMIT_UNKNOWN" and error is None:
                 stored_error = job["error_text"]
             connection.execute(
                 f"UPDATE remote_jobs SET state=?, {elapsed_column}=?, error_text=?, updated_at=? WHERE id=?",
@@ -2711,7 +3170,7 @@ class DailyAuditStore:
         with self._transaction(immediate=True) as connection:
             self._validate_lease(connection, token)
             job = self._job_for_lease(connection, token, job_id)
-            if require_post_attempted and not int(job["post_attempted"]):
+            if require_post_attempted and classify_post_attempted(job["post_attempted"]) != POST_ATTEMPTED_BURNED:
                 raise ValueError("cannot record uncertain submit before durable post_attempted evidence")
             connection.execute("UPDATE remote_jobs SET state=?, error_text=?, updated_at=? WHERE id=?", (state, error, self._utcnow(), job_id))
             return self._row(connection.execute("SELECT * FROM remote_jobs WHERE id=?", (job_id,)).fetchone())  # type: ignore[return-value]
@@ -2733,14 +3192,29 @@ class DailyAuditStore:
         fingerprint: str,
         *,
         source_id: str = "",
+        pending_since: str | None = None,
+        source_row: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         normalized_url = exact_url.strip()
         now = self._utcnow()
+        # Wall-clock anchor used only by the submit aggregation policy.  The
+        # caller passes deps.wall_clock() time so the virtual-clock capacity lab
+        # and production agree; absent callers fall back to the store clock.
+        anchor = (
+            self._utc_timestamp(pending_since, field="pending_since")
+            if pending_since is not None
+            else now
+        )
+        encoded_source_row = (
+            self._canonical_json(dict(source_row))
+            if source_row is not None
+            else None
+        )
         with self._transaction(immediate=True) as connection:
             self._validate_lease(connection, token)
             work = connection.execute("SELECT * FROM crawl_work WHERE run_id=? AND mall_key=? AND source_id=? AND sku_id=? AND exact_url=? AND backend_version=?", (token.run_id, mall_key, source_id, sku_id, normalized_url, backend_version)).fetchone()
             if work is None:
-                cursor = connection.execute("INSERT INTO crawl_work(run_id, mall_key, source_id, sku_id, exact_url, backend_version, fingerprint, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (token.run_id, mall_key, source_id, sku_id, normalized_url, backend_version, fingerprint, now))
+                cursor = connection.execute("INSERT INTO crawl_work(run_id, mall_key, source_id, sku_id, exact_url, backend_version, fingerprint, updated_at, pending_since, source_row_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (token.run_id, mall_key, source_id, sku_id, normalized_url, backend_version, fingerprint, now, anchor, encoded_source_row))
                 work = connection.execute("SELECT * FROM crawl_work WHERE id=?", (cursor.lastrowid,)).fetchone()
             elif (
                 work["remote_job_id"] is None
@@ -2749,13 +3223,21 @@ class DailyAuditStore:
                 and is_placeholder_code(sku_id)
             ):
                 connection.execute(
-                    "UPDATE crawl_work SET fingerprint=?, state='PENDING', result_json=NULL, error_text=NULL, updated_at=? WHERE id=?",
-                    (fingerprint, now, work["id"]),
+                    "UPDATE crawl_work SET fingerprint=?, state='PENDING', result_json=NULL, error_text=NULL, updated_at=?, pending_since=?, source_row_json=COALESCE(?, source_row_json) WHERE id=?",
+                    (fingerprint, now, anchor, encoded_source_row, work["id"]),
                 )
                 work = connection.execute("SELECT * FROM crawl_work WHERE id=?", (work["id"],)).fetchone()
             elif work["fingerprint"] != fingerprint:
                 if work["remote_job_id"] is None and work["state"] in {"PENDING", "RETRYABLE_FAILED"}:
-                    connection.execute("UPDATE crawl_work SET fingerprint=?, state='PENDING', result_json=NULL, error_text=NULL, updated_at=? WHERE id=?", (fingerprint, now, work["id"]))
+                    connection.execute("UPDATE crawl_work SET fingerprint=?, state='PENDING', result_json=NULL, error_text=NULL, updated_at=?, pending_since=?, source_row_json=COALESCE(?, source_row_json) WHERE id=?", (fingerprint, now, anchor, encoded_source_row, work["id"]))
+                work = connection.execute("SELECT * FROM crawl_work WHERE id=?", (work["id"],)).fetchone()
+            elif work["source_row_json"] is None and encoded_source_row is not None:
+                # Pre-migration pending rows gain a recoverable row snapshot on
+                # the first pass after deployment without changing state/time.
+                connection.execute(
+                    "UPDATE crawl_work SET source_row_json=? WHERE id=?",
+                    (encoded_source_row, work["id"]),
+                )
                 work = connection.execute("SELECT * FROM crawl_work WHERE id=?", (work["id"],)).fetchone()
             return self._row(work)  # type: ignore[return-value]
 
@@ -3229,7 +3711,22 @@ class DailyAuditStore:
                 (token.run_id,)
             ).fetchall()]  # type: ignore[list-item]
 
-    def complete_crawl_work(self, token: LeaseToken, crawl_work_id: int, result: Any) -> dict[str, Any]:
+    def complete_crawl_work(
+        self,
+        token: LeaseToken,
+        crawl_work_id: int,
+        result: Any,
+        *,
+        identity_evidence: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Persist one crawl success; identity provenance is additive evidence.
+
+        ``identity_evidence`` (WP4) records the submitted/returned identity
+        comparison of the exact SQL result.  It never changes success semantics:
+        callers only persist it for already-validated results, and a repeated
+        success keeps the first non-NULL provenance (COALESCE).
+        """
+        identity_values = self._crawl_identity_values(identity_evidence)
         with self._transaction(immediate=True) as connection:
             self._validate_crawl_lease(connection, token, crawl_work_id)
             work = connection.execute("SELECT * FROM crawl_work WHERE id=?", (crawl_work_id,)).fetchone()
@@ -3238,11 +3735,191 @@ class DailyAuditStore:
             if work["state"] == "SUCCESS":
                 if work["result_json"] != encoded:
                     raise RemoteIntentConflict("successful crawl evidence is immutable")
-                return self._row(work)  # type: ignore[return-value]
+                if identity_evidence is not None:
+                    connection.execute(
+                        """UPDATE crawl_work SET
+                               returned_url=COALESCE(returned_url, ?),
+                               page_sku_id=COALESCE(page_sku_id, ?),
+                               page_goods_no=COALESCE(page_goods_no, ?),
+                               identity_evidence_json=COALESCE(identity_evidence_json, ?),
+                               identity_checked_at=COALESCE(identity_checked_at, ?),
+                               review_status=COALESCE(review_status, ?)
+                           WHERE id=?""",
+                        (*identity_values, crawl_work_id),
+                    )
+                return self._row(connection.execute("SELECT * FROM crawl_work WHERE id=?", (crawl_work_id,)).fetchone())  # type: ignore[return-value]
             if work["state"] in {"NO_RESULT", "TERMINAL_FAILED"}:
                 raise RemoteIntentConflict("terminal crawl cannot become successful")
-            connection.execute("UPDATE crawl_work SET state='SUCCESS', result_json=?, error_text=NULL, updated_at=? WHERE id=?", (encoded, self._utcnow(), crawl_work_id))
+            connection.execute(
+                """UPDATE crawl_work SET state='SUCCESS', result_json=?, error_text=NULL,
+                       returned_url=COALESCE(returned_url, ?),
+                       page_sku_id=COALESCE(page_sku_id, ?),
+                       page_goods_no=COALESCE(page_goods_no, ?),
+                       identity_evidence_json=COALESCE(identity_evidence_json, ?),
+                       identity_checked_at=COALESCE(identity_checked_at, ?),
+                       review_status=COALESCE(review_status, ?),
+                       updated_at=?
+                   WHERE id=?""",
+                (encoded, *identity_values, self._utcnow(), crawl_work_id),
+            )
             return self._row(connection.execute("SELECT * FROM crawl_work WHERE id=?", (crawl_work_id,)).fetchone())  # type: ignore[return-value]
+
+    def complete_crawl_work_from_job_sibling(
+        self,
+        token: LeaseToken,
+        crawl_work_id: int,
+        *,
+        remote_job_id: int,
+    ) -> dict[str, Any] | None:
+        """Copy exact same-job success evidence onto one uncovered sibling row.
+
+        WP3 recovery primitive: when a remote job completed and a linked crawl
+        row is missing from the harvest fan-out, the row is only resolvable when
+        the SAME job already holds a SUCCESS result for the exact same backend
+        request identity (mall/sku/exact_url/backend_version).  Anything else
+        returns ``None`` and the caller must fail closed to manual review.  No
+        identity semantics are widened: the four identity components must match
+        verbatim.
+        """
+        with self._transaction(immediate=True) as connection:
+            self._validate_crawl_lease(connection, token, crawl_work_id)
+            target = connection.execute("SELECT * FROM crawl_work WHERE id=?", (crawl_work_id,)).fetchone()
+            assert target is not None
+            job = self._job_for_lease(connection, token, int(remote_job_id))
+            if int(target["remote_job_id"] or 0) != int(remote_job_id):
+                raise RemoteIntentConflict("sibling completion requires the exact linked job")
+            if str(target["state"]) in {"SUCCESS", "NO_RESULT", "TERMINAL_FAILED", "MANUAL_REQUIRED"}:
+                return None
+            if classify_post_attempted(job["post_attempted"]) != POST_ATTEMPTED_BURNED:
+                raise RemoteIntentConflict("sibling completion requires durable POST evidence")
+            source = connection.execute(
+                """SELECT * FROM crawl_work
+                    WHERE run_id=? AND remote_job_id=? AND mall_key=? AND sku_id=?
+                      AND exact_url=? AND backend_version=?
+                      AND state='SUCCESS' AND result_json IS NOT NULL AND id<>?
+                    ORDER BY id LIMIT 1""",
+                (
+                    token.run_id,
+                    int(remote_job_id),
+                    str(target["mall_key"]),
+                    str(target["sku_id"]),
+                    str(target["exact_url"]),
+                    str(target["backend_version"]),
+                    crawl_work_id,
+                ),
+            ).fetchone()
+            if source is None:
+                return None
+            connection.execute(
+                """UPDATE crawl_work SET state='SUCCESS', result_json=?, error_text=NULL,
+                       returned_url=COALESCE(returned_url, ?),
+                       page_sku_id=COALESCE(page_sku_id, ?),
+                       page_goods_no=COALESCE(page_goods_no, ?),
+                       identity_evidence_json=COALESCE(identity_evidence_json, ?),
+                       identity_checked_at=COALESCE(identity_checked_at, ?),
+                       review_status=COALESCE(review_status, ?),
+                       updated_at=?
+                   WHERE id=?""",
+                (
+                    source["result_json"],
+                    source["returned_url"],
+                    source["page_sku_id"],
+                    source["page_goods_no"],
+                    source["identity_evidence_json"],
+                    source["identity_checked_at"],
+                    source["review_status"],
+                    self._utcnow(),
+                    crawl_work_id,
+                ),
+            )
+            return self._row(connection.execute("SELECT * FROM crawl_work WHERE id=?", (crawl_work_id,)).fetchone())  # type: ignore[return-value]
+
+    def mark_crawl_work_unresolved_manual(
+        self,
+        token: LeaseToken,
+        crawl_work_id: int,
+        *,
+        remote_job_id: int,
+        reason: str,
+    ) -> dict[str, Any]:
+        """Fail closed: a missing per-crawl result becomes manual review, never success.
+
+        WP3 contract: a crawl row linked to a terminal remote job must never be
+        left in a job-completion state with ``result_json IS NULL``.  When the
+        result cannot be proven, the row is parked in ``MANUAL_REQUIRED`` with
+        the durable diagnostic and no price evidence.  Terminal rows remain
+        immutable.
+        """
+        normalized_reason = str(reason or "").strip()
+        if not normalized_reason:
+            raise ValueError("unresolved crawl manual review requires a reason")
+        with self._transaction(immediate=True) as connection:
+            self._validate_crawl_lease(connection, token, crawl_work_id)
+            work = connection.execute("SELECT * FROM crawl_work WHERE id=?", (crawl_work_id,)).fetchone()
+            assert work is not None
+            job = self._job_for_lease(connection, token, int(remote_job_id))
+            if int(work["remote_job_id"] or 0) != int(remote_job_id):
+                raise RemoteIntentConflict("unresolved crawl manual review requires the exact linked job")
+            if classify_post_attempted(job["post_attempted"]) != POST_ATTEMPTED_BURNED or not str(job["remote_identity"] or "").strip():
+                raise RemoteIntentConflict("unresolved crawl manual review requires durable remote evidence")
+            if str(work["state"]) in {"SUCCESS", "NO_RESULT", "TERMINAL_FAILED"}:
+                return self._row(work)  # type: ignore[return-value]
+            if str(work["state"]) == "MANUAL_REQUIRED" and str(work["error_text"] or "") == normalized_reason:
+                return self._row(work)  # type: ignore[return-value]
+            connection.execute(
+                "UPDATE crawl_work SET state='MANUAL_REQUIRED', result_json=NULL, error_text=?, updated_at=? WHERE id=?",
+                (normalized_reason, self._utcnow(), crawl_work_id),
+            )
+            return self._row(connection.execute("SELECT * FROM crawl_work WHERE id=?", (crawl_work_id,)).fetchone())  # type: ignore[return-value]
+
+    def list_terminal_job_unresolved_crawl_rows(
+        self,
+        token: LeaseToken,
+        *,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Rows whose remote job is terminal but whose crawl work is not.
+
+        WP3 recovery sweep input.  Only attempted crawl states are returned: a
+        never-submitted ``PENDING`` row is a separate planning backlog and is not
+        the "remote finished, local result lost" failure family.  Terminal crawl
+        states and manual-review rows are deliberately excluded (idempotence).
+        """
+        if limit < 1:
+            raise ValueError("terminal-job sweep limit must be positive")
+        terminal_job_states = ("COMPLETED", "SUPERSEDED", "RECOVERY_EXHAUSTED")
+        attempted_crawl_states = (
+            "SUBMITTED",
+            "RUNNING",
+            "EXPORTED",
+            "RETRYABLE_FAILED",
+            "SUBMIT_UNKNOWN",
+        )
+        job_placeholders = ",".join("?" for _ in terminal_job_states)
+        crawl_placeholders = ",".join("?" for _ in attempted_crawl_states)
+        with self._transaction(immediate=False) as connection:
+            self._validate_lease(connection, token)
+            rows = connection.execute(
+                f"""SELECT c.*, j.state AS remote_state,
+                           j.remote_identity AS remote_identity,
+                           j.task_name AS task_name,
+                           j.post_attempted AS job_post_attempted
+                      FROM crawl_work c
+                      JOIN remote_jobs j ON j.id=c.remote_job_id
+                     WHERE c.run_id=? AND j.run_id=?
+                       AND j.state IN ({job_placeholders})
+                       AND c.state IN ({crawl_placeholders})
+                     ORDER BY j.id, c.id
+                     LIMIT ?""",
+                (
+                    token.run_id,
+                    token.run_id,
+                    *terminal_job_states,
+                    *attempted_crawl_states,
+                    int(limit),
+                ),
+            ).fetchall()
+            return [self._row(row) for row in rows]  # type: ignore[list-item]
 
     def complete_terminal_crawl_from_final_remote_check(
         self, token: LeaseToken, crawl_work_id: int, remote_job_id: int, result: Mapping[str, Any]
@@ -3287,7 +3964,7 @@ class DailyAuditStore:
                 int(work["remote_job_id"] or 0) != int(remote_job_id)
                 or str(job["remote_identity"] or "").strip()
                 != str(remote_identity or "").strip()
-                or not int(job["post_attempted"])
+                or classify_post_attempted(job["post_attempted"]) != POST_ATTEMPTED_BURNED
                 or job["state"] not in {"MANUAL_REQUIRED", "COMPLETED"}
             ):
                 raise RemoteIntentConflict(
@@ -3347,7 +4024,7 @@ class DailyAuditStore:
                 int(work["remote_job_id"] or 0) != int(remote_job_id)
                 or str(job["remote_identity"] or "").strip()
                 != str(remote_identity or "").strip()
-                or not int(job["post_attempted"])
+                or classify_post_attempted(job["post_attempted"]) != POST_ATTEMPTED_BURNED
                 or job["state"] not in {
                     "PRIORITY_PENDING",
                     "SUBMITTED",
@@ -3385,10 +4062,20 @@ class DailyAuditStore:
         remote_job_id: int,
         remote_identity: str,
         error: str,
+        identity_evidence: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
+        """Park one unresolved crawl identity in manual review, never success.
+
+        WP4: when the batch SQL result could not be matched to the submitted
+        identity, the adapter's structured evidence (submitted identity,
+        returned candidates, diff, verdict) is persisted atomically with the
+        ``MANUAL_REQUIRED`` transition.  ``result_json`` stays NULL: a mismatch
+        can never enter the normal success results.
+        """
         normalized_error = str(error or "").strip()
         if not normalized_error:
             raise RemoteIntentConflict("partial crawl manual state requires a reason")
+        identity_values = self._crawl_identity_values(identity_evidence)
         with self._transaction(immediate=True) as connection:
             self._validate_crawl_lease(connection, token, crawl_work_id)
             work = connection.execute(
@@ -3405,11 +4092,23 @@ class DailyAuditStore:
                 raise RemoteIntentConflict("partial crawl manual state requires the exact manual job")
             if work["state"] in {"SUCCESS", "NO_RESULT", "TERMINAL_FAILED"}:
                 return self._row(work)  # type: ignore[return-value]
-            if work["state"] == "MANUAL_REQUIRED" and work["error_text"] == normalized_error:
+            if (
+                work["state"] == "MANUAL_REQUIRED"
+                and work["error_text"] == normalized_error
+                and work["identity_evidence_json"] is not None
+            ):
                 return self._row(work)  # type: ignore[return-value]
             connection.execute(
-                "UPDATE crawl_work SET state='MANUAL_REQUIRED', result_json=NULL, error_text=?, updated_at=? WHERE id=?",
-                (normalized_error, self._utcnow(), crawl_work_id),
+                """UPDATE crawl_work SET state='MANUAL_REQUIRED', result_json=NULL, error_text=?,
+                       returned_url=COALESCE(?, returned_url),
+                       page_sku_id=COALESCE(?, page_sku_id),
+                       page_goods_no=COALESCE(?, page_goods_no),
+                       identity_evidence_json=COALESCE(?, identity_evidence_json),
+                       identity_checked_at=COALESCE(?, identity_checked_at),
+                       review_status=COALESCE(?, review_status),
+                       updated_at=?
+                   WHERE id=?""",
+                (normalized_error, *identity_values, self._utcnow(), crawl_work_id),
             )
             return self._row(
                 connection.execute(
@@ -3435,7 +4134,7 @@ class DailyAuditStore:
             job = self._job_for_lease(connection, token, int(remote_job_id))
             if (
                 str(job["remote_identity"] or "").strip() != normalized_identity
-                or not int(job["post_attempted"])
+                or classify_post_attempted(job["post_attempted"]) != POST_ATTEMPTED_BURNED
                 or job["state"] not in {"MANUAL_REQUIRED", "COMPLETED"}
                 or str(job["result_path"] or "").strip() != normalized_path
             ):
@@ -3510,7 +4209,7 @@ class DailyAuditStore:
             result_path = str(job["result_path"] or "").strip()
             if (
                 job["state"] != "COMPLETED"
-                or not int(job["post_attempted"])
+                or classify_post_attempted(job["post_attempted"]) != POST_ATTEMPTED_BURNED
                 or not remote_identity
                 or not result_path
                 or job["result_json"] is None
@@ -3575,7 +4274,7 @@ class DailyAuditStore:
             if (
                 int(work["remote_job_id"] or 0) != int(remote_job_id)
                 or str(job["remote_identity"] or "").strip() != str(remote_identity or "").strip()
-                or not int(job["post_attempted"])
+                or classify_post_attempted(job["post_attempted"]) != POST_ATTEMPTED_BURNED
                 or job["state"] not in {"MANUAL_REQUIRED", "COMPLETED"}
             ):
                 raise RemoteIntentConflict(
@@ -3617,7 +4316,7 @@ class DailyAuditStore:
             job = self._job_for_lease(connection, token, int(job_id))
             if (
                 str(job["remote_identity"] or "").strip() != normalized_identity
-                or not int(job["post_attempted"])
+                or classify_post_attempted(job["post_attempted"]) != POST_ATTEMPTED_BURNED
             ):
                 raise RemoteIntentConflict(
                     "export no-price completion requires the exact confirmed remote job"
@@ -3655,7 +4354,7 @@ class DailyAuditStore:
         with self._transaction(immediate=True) as connection:
             self._validate_lease(connection, token)
             self._job_for_lease(connection, token, job_id)
-            result = connection.execute("UPDATE crawl_work SET state=?, updated_at=? WHERE run_id=? AND remote_job_id=? AND state NOT IN ('SUCCESS', 'NO_RESULT', 'TERMINAL_FAILED')", (state, self._utcnow(), token.run_id, job_id))
+            result = connection.execute("UPDATE crawl_work SET state=?, updated_at=? WHERE run_id=? AND remote_job_id=? AND state NOT IN ('SUCCESS', 'NO_RESULT', 'TERMINAL_FAILED', 'MANUAL_REQUIRED')", (state, self._utcnow(), token.run_id, job_id))
             return result.rowcount
 
     def _validate_crawl_lease(self, connection: sqlite3.Connection, token: LeaseToken, crawl_work_id: int) -> None:
@@ -3673,13 +4372,29 @@ class DailyAuditStore:
             run = self._validate_lease(connection, token)
             existing = json.loads(run["metrics_json"] or "{}")
             if run["state"] == "FINALIZED":
-                immutable = _REQUIRED_FINAL_METRICS | _REQUIRED_FORCE_FINAL_METRICS | {FINALIZATION_INTENT_KEY}
+                immutable = (
+                    _REQUIRED_FINAL_METRICS
+                    | _REQUIRED_FORCE_FINAL_METRICS
+                    | _IMMUTABLE_COMPLETENESS_METRICS
+                    | {FINALIZATION_INTENT_KEY}
+                )
                 if any(key in immutable and (key not in existing or existing[key] != value)
                        for key, value in metrics.items()):
                     raise FrozenSnapshotConflict("finalized metrics are immutable")
+            if _LATEST_TICK_SNAPSHOT_MARKER in metrics:
+                for previous_key in list(existing):
+                    if previous_key in metrics:
+                        continue
+                    if (
+                        previous_key in _LATEST_TICK_OPTIONAL_KEYS
+                        or previous_key.startswith(_LATEST_TICK_OPTIONAL_PREFIXES)
+                    ):
+                        existing.pop(previous_key, None)
             existing.update(metrics)
             connection.execute("UPDATE daily_runs SET metrics_json=?, updated_at=? WHERE id=?", (self._canonical_json(existing), self._utcnow(), token.run_id))
-            return self._row(connection.execute("SELECT * FROM daily_runs WHERE id=?", (token.run_id,)).fetchone())  # type: ignore[return-value]
+            updated = self._row(connection.execute("SELECT * FROM daily_runs WHERE id=?", (token.run_id,)).fetchone())
+        self._write_sqlite_metrics_sidecar()
+        return updated  # type: ignore[return-value]
 
     def freeze_snapshot(self, token: LeaseToken, snapshot_id: int) -> dict[str, Any]:
         with self._transaction(immediate=True) as connection:
@@ -3780,9 +4495,20 @@ class DailyAuditStore:
                 if final_metrics.get("forced") is not True or final_metrics.get("force_finalize") is not True:
                     raise ValueError("force finalization markers must both be true")
                 required = required | _REQUIRED_FORCE_FINAL_METRICS
+            if "completeness" in final_metrics:
+                required = required | _REQUIRED_COMPLETENESS_METRICS
             missing = required - final_metrics.keys()
             if missing:
                 raise ValueError(f"finalization metrics missing required keys: {', '.join(sorted(missing))}")
+            if "completeness" in final_metrics:
+                # WP6 store-level anti-bypass: a COMPLETE publication can never
+                # carry a non-zero count; CWX must carry a full exception digest;
+                # the counts must be bound to this run's frozen snapshot.
+                validate_durable_completeness(final_metrics)
+                assert_counts_snapshot_binding(
+                    final_metrics,
+                    frozen_snapshot_id=int(run["frozen_snapshot_id"]),
+                )
             existing_metrics = json.loads(run["metrics_json"] or "{}")
             if not isinstance(existing_metrics, dict):
                 raise ValueError("daily metrics must be a JSON object")

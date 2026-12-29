@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "CNNC Token Bridge (local)",
+  "version": "1.0.1",
+  "description": "读取当前 Chrome 的中核门户 token，仅发送到本机 Dashboard，用于共享登录态。",
+  "permissions": ["cookies", "storage"],
+  "host_permissions": [
+    "https://one.cnncecp.com/*",
+    "http://127.0.0.1:8765/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "CNNC Token Bridge",
+    "default_popup": "popup.html"
+  }
+}

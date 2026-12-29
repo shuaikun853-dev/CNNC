@@ -3615,3 +3615,169 @@ def test_final_pending_metric_matches_status_computed_pending(tmp_path):
     assert status["metrics"]["final_pending"] == 1
     assert status["final"]["computed_pending"] == 1
     assert status["final"]["computed_pending"] == status["metrics"]["final_pending"]
+
+
+def _seed_remote_job_with_all_success_prices(tmp_path, state: str):
+    """One real-store remote job plus one exact-price SUCCESS linked crawl."""
+    store = DailyAuditStore(tmp_path / "state.sqlite")
+    store.ensure_run("2026-08-11")
+    token = store.acquire_lease("2026-08-11", "remote-state-test", 600)
+    job = store.prepare_remote_intent(
+        token, "mall:state", f"task-{state.lower()}", f"payload-{state}", mall_key="mall"
+    )
+    identity = f"mall|remote-{state}|number-{state}"
+    if state != "SUBMIT_INTENT":
+        store.claim_remote_submission(token, int(job["id"]))
+        if state == "SUBMIT_UNKNOWN":
+            job = store.mark_submit_unknown(token, int(job["id"]), "submission uncertain")
+        elif state == "PRIORITY_PENDING":
+            job = store.reconcile_remote_job(
+                token, int(job["id"]), remote_identity=identity, state="PRIORITY_PENDING"
+            )
+        else:
+            job = store.reconcile_remote_job(
+                token, int(job["id"]), remote_identity=identity, state="SUBMITTED"
+            )
+            if state in {"RUNNING", "EXPORTED"}:
+                job = store.reconcile_remote_job(
+                    token, int(job["id"]), remote_identity=identity, state="RUNNING"
+                )
+            if state == "EXPORTED":
+                job = store.reconcile_remote_job(
+                    token, int(job["id"]), remote_identity=identity, state="EXPORTED"
+                )
+            if state == "MANUAL_REQUIRED":
+                job = store.mark_remote_manual(token, int(job["id"]), "row is not highest priority")
+    crawl = store.ensure_crawl_work(
+        token, "mall", "sku-1", "https://mall.example/item-1", "legacy-v1", "crawl-fp",
+        source_id="doc-1",
+    )
+    store.link_crawl_work_to_remote_job(token, int(crawl["id"]), int(job["id"]))
+    store.complete_crawl_work(
+        token, int(crawl["id"]),
+        {
+            "page_price_value": "12.30",
+            "page_price_status": "OK",
+            "page_price_source": "batch_sql:mall",
+        },
+    )
+    return store, token, job
+
+
+@pytest.mark.parametrize(
+    "state,blocking_bucket",
+    [
+        ("PRIORITY_PENDING", "remote_pending"),
+        ("SUBMITTED", "remote_pending"),
+        ("RUNNING", "remote_pending"),
+        ("EXPORTED", "remote_pending"),
+        ("SUBMIT_UNKNOWN", "remote_unknown"),
+        ("SUBMIT_INTENT", "remote_intent"),
+    ],
+)
+def test_backlog_keeps_unsettled_jobs_blocking_even_when_all_prices_succeeded(
+    tmp_path, state, blocking_bucket
+):
+    """B3: _backlog must pass the real job/state into the shared predicate."""
+    store, token, job = _seed_remote_job_with_all_success_prices(tmp_path, state)
+    try:
+        backlog = _backlog(store, token, [])
+        assert backlog[blocking_bucket] == 1, (state, backlog)
+        assert backlog["remote_pending"] == (1 if blocking_bucket == "remote_pending" else 0)
+        assert backlog["remote_unknown"] == (1 if state == "SUBMIT_UNKNOWN" else 0)
+        assert store.get_remote_job(int(job["id"]))["state"] == state
+    finally:
+        store.release_lease(token)
+
+
+def test_backlog_still_closes_job88_manual_with_complete_identity_and_success_prices(tmp_path):
+    store, token, job = _seed_remote_job_with_all_success_prices(tmp_path, "MANUAL_REQUIRED")
+    try:
+        backlog = _backlog(store, token, [])
+        assert backlog["remote_manual"] == 0
+        assert backlog["remote_pending"] == 0
+        assert backlog["remote_unknown"] == 0
+        # The historical state is never rewritten to fake remote completion.
+        assert store.get_remote_job(int(job["id"]))["state"] == "MANUAL_REQUIRED"
+        assert int(store.get_remote_job(int(job["id"]))["post_attempted"]) == 1
+        assert store.get_remote_job(int(job["id"]))["remote_identity"]
+    finally:
+        store.release_lease(token)
+
+
+def test_existing_remote_drain_calls_harvest_for_running_job_with_successful_prices(tmp_path):
+    """B3 reproduction: RUNNING + all prices successful must not return 0-call DRAINED."""
+    store, seed_token, job = _seed_remote_job_with_all_success_prices(tmp_path, "RUNNING")
+    store.release_lease(seed_token)
+    clock = Clock()
+    deps = _deps([], [], clock)
+    observed: list[int] = []
+
+    def harvest(jobs, _timeout):
+        observed.extend(int(item["id"]) for item in jobs)
+        return {
+            int(job["id"]): {
+                "state": "COMPLETED",
+                "remote_identity": job["remote_identity"],
+                "crawl_results": {},
+            }
+        }
+
+    deps.harvest = harvest
+    summary = run_existing_remote_drain(
+        store,
+        ProcessLock(tmp_path / "drain.lock"),
+        TickConfig(
+            business_date="2026-08-11",
+            runtime_budget_seconds=60,
+            heavy_work_reserve_seconds=5,
+            lease_ttl_seconds=60,
+        ),
+        deps,
+        max_iterations=5,
+    )
+
+    assert observed == [int(job["id"])]
+    assert summary.counters["drain_iterations"] == 1
+    assert summary.counters["drain_completed"] == 1
+    assert summary.outcome == "DRAINED"
+    assert store.get_remote_job(int(job["id"]))["state"] == "COMPLETED"
+
+
+def test_orphan_crawl_job_reference_blocks_backlog_drain_and_tick_as_remote_invalid(tmp_path):
+    import sqlite3
+
+    store, token, job = _seed_remote_job_with_all_success_prices(tmp_path, "SUBMITTED")
+    try:
+        # Simulate a damaged/legacy state where a successful crawl still points
+        # to a missing remote job row.  Raw SQLite connection has FK off.
+        with sqlite3.connect(store.path) as connection:
+            connection.execute(
+                "UPDATE crawl_work SET remote_job_id=? WHERE remote_job_id=?",
+                (999999, int(job["id"])),
+            )
+            connection.execute("DELETE FROM remote_jobs WHERE id=?", (int(job["id"]),))
+        backlog = _backlog(store, token, [])
+        assert backlog["remote_invalid"] == 1
+        assert backlog["remote_pending"] == 0
+        assert backlog["remote_unknown"] == 0
+    finally:
+        store.release_lease(token)
+    seen: list[int] = []
+    deps = _deps([], [], Clock())
+    deps.harvest = lambda jobs, _timeout: seen.extend(int(j["id"]) for j in jobs) or {}
+    summary = run_existing_remote_drain(
+        store,
+        ProcessLock(tmp_path / "orphan-drain.lock"),
+        TickConfig(
+            business_date="2026-08-11",
+            runtime_budget_seconds=60,
+            heavy_work_reserve_seconds=5,
+            lease_ttl_seconds=60,
+        ),
+        deps,
+        max_iterations=3,
+    )
+    assert seen == []
+    assert summary.outcome == "MANUAL_REVIEW_REQUIRED"
+    assert summary.backlog["remote_invalid"] == 1

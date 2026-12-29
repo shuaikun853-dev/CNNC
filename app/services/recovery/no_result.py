@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from app.services.daily_audit_store import DailyAuditStore, LeaseToken, ProcessLock
+from app.services.page_price_semantics import remote_post_evidence_confirmed
 from app.services.legacy_zhaoshang_adapter import (
     CnncLegacyZhaoshangAdapter,
     CrawlRequest,
@@ -89,7 +90,7 @@ def resolve_exported_no_result(
             )
         if (
             job["state"] != "COMPLETED"
-            or not int(job["post_attempted"])
+            or not remote_post_evidence_confirmed(job)
             or job.get("result_json") is None
         ):
             raise RecoveryRejected(
@@ -282,7 +283,7 @@ def run_remote_export_no_price_resolution(
             raise RecoveryRejected(f"remote job id does not exist in this run: {remote_job_id}")
         if str(job.get("remote_identity") or "").strip() != expected_identity:
             raise RecoveryRejected("remote identity does not exactly match durable state")
-        if not int(job["post_attempted"]):
+        if not remote_post_evidence_confirmed(job):
             raise RecoveryRejected("export no-price resolution requires durable POST evidence")
 
         try:

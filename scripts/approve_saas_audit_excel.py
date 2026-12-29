@@ -13,6 +13,7 @@ from urllib.parse import urlparse, urlunparse
 from openpyxl import load_workbook
 
 try:
+    from app.services.formal_action_gate import require_registered_formal_action_workbook
     from scripts.auth_manager import AuthManager
     from scripts.curl_utils import (
         apply_curl_headers,
@@ -21,6 +22,12 @@ try:
     )
     from scripts.reject_saas_audit_excel import fetch_pending_pairs
 except ModuleNotFoundError:  # Direct invocation: python scripts/approve_saas_audit_excel.py
+    import sys
+
+    _repo_root = str(Path(__file__).resolve().parents[1])
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
+    from app.services.formal_action_gate import require_registered_formal_action_workbook
     from auth_manager import AuthManager
     from curl_utils import apply_curl_headers, internal_direct_opener, load_curl_command
     from reject_saas_audit_excel import fetch_pending_pairs
@@ -80,68 +87,75 @@ def load_approve_candidates(
     input_xlsx: Path,
     *,
     require_customer_price: bool = False,
+    runtime_root: Path | str | None = None,
 ) -> list[ApproveCandidate]:
-    workbook = load_workbook(input_xlsx, data_only=True, read_only=False)
-    if "record_results" not in workbook.sheetnames:
-        raise ValueError("Workbook is missing record_results sheet")
-    worksheet = workbook["record_results"]
-    header_columns = {
-        _cell_text(worksheet.cell(1, column).value): column
-        for column in range(1, worksheet.max_column + 1)
-    }
-    missing_headers = REQUIRED_HEADERS - set(header_columns)
-    if require_customer_price and "客户价" not in header_columns:
-        missing_headers.add("客户价")
-    if missing_headers:
-        raise ValueError(f"Workbook is missing required headers: {sorted(missing_headers)}")
+    registered = require_registered_formal_action_workbook(
+        input_xlsx, "approve", runtime_root=runtime_root
+    )
+    workbook = registered.workbook
+    try:
+        if "record_results" not in workbook.sheetnames:
+            raise ValueError("Workbook is missing record_results sheet")
+        worksheet = workbook["record_results"]
+        header_columns = {
+            _cell_text(worksheet.cell(1, column).value): column
+            for column in range(1, worksheet.max_column + 1)
+        }
+        missing_headers = REQUIRED_HEADERS - set(header_columns)
+        if require_customer_price and "客户价" not in header_columns:
+            missing_headers.add("客户价")
+        if missing_headers:
+            raise ValueError(f"Workbook is missing required headers: {sorted(missing_headers)}")
 
-    title_column = header_columns["互联网标题"]
-    candidates: list[ApproveCandidate] = []
-    candidate_indexes: dict[tuple[str, str], int] = {}
-    for row in range(2, worksheet.max_row + 1):
-        fill_color = _cell_text(worksheet.cell(row, title_column).fill.fgColor.rgb)
-        if fill_color in EXCLUDED_FILL_COLORS:
-            continue
-        if require_customer_price and not _cell_is_nonempty(
-            worksheet.cell(row, header_columns["客户价"]).value
-        ):
-            continue
-        v_commodity_id = _cell_text(
-            worksheet.cell(row, header_columns["SaaS商品ID"]).value
-        )
-        sku_id = _cell_text(worksheet.cell(row, header_columns["SKU编号"]).value)
-        model_audit_result = _cell_text(
-            worksheet.cell(row, header_columns["模型审核结果"]).value
-        )
-        if not v_commodity_id or not sku_id:
-            raise ValueError(f"Row {row} has a blank vCommodityId or skuId")
-        if model_audit_result != "1":
-            raise ValueError(
-                f"Row {row} has unsupported modelAuditResult={model_audit_result!r}"
+        title_column = header_columns["互联网标题"]
+        candidates: list[ApproveCandidate] = []
+        candidate_indexes: dict[tuple[str, str], int] = {}
+        for row in range(2, worksheet.max_row + 1):
+            fill_color = _cell_text(worksheet.cell(row, title_column).fill.fgColor.rgb)
+            if fill_color in EXCLUDED_FILL_COLORS:
+                continue
+            if require_customer_price and not _cell_is_nonempty(
+                worksheet.cell(row, header_columns["客户价"]).value
+            ):
+                continue
+            v_commodity_id = _cell_text(
+                worksheet.cell(row, header_columns["SaaS商品ID"]).value
             )
-        business_key = (v_commodity_id, sku_id)
-        if business_key in candidate_indexes:
-            index = candidate_indexes[business_key]
-            existing = candidates[index]
-            candidates[index] = replace(
-                existing,
-                source_cells=existing.source_cells + ((row, fill_color),),
+            sku_id = _cell_text(worksheet.cell(row, header_columns["SKU编号"]).value)
+            model_audit_result = _cell_text(
+                worksheet.cell(row, header_columns["模型审核结果"]).value
             )
-            continue
-        candidate_indexes[business_key] = len(candidates)
-        candidates.append(
-            ApproveCandidate(
-                v_commodity_id=v_commodity_id,
-                sku_id=sku_id,
-                model_audit_result=model_audit_result,
-                fill_color=fill_color,
-                excel_row=row,
-                source_cells=((row, fill_color),),
+            if not v_commodity_id or not sku_id:
+                raise ValueError(f"Row {row} has a blank vCommodityId or skuId")
+            if model_audit_result != "1":
+                raise ValueError(
+                    f"Row {row} has unsupported modelAuditResult={model_audit_result!r}"
+                )
+            business_key = (v_commodity_id, sku_id)
+            if business_key in candidate_indexes:
+                index = candidate_indexes[business_key]
+                existing = candidates[index]
+                candidates[index] = replace(
+                    existing,
+                    source_cells=existing.source_cells + ((row, fill_color),),
+                )
+                continue
+            candidate_indexes[business_key] = len(candidates)
+            candidates.append(
+                ApproveCandidate(
+                    v_commodity_id=v_commodity_id,
+                    sku_id=sku_id,
+                    model_audit_result=model_audit_result,
+                    fill_color=fill_color,
+                    excel_row=row,
+                    source_cells=((row, fill_color),),
+                )
             )
-        )
-    if not candidates:
-        raise ValueError("Workbook has no approve candidates for the selected filters")
-    return candidates
+        if not candidates:
+            raise ValueError("Workbook has no approve candidates for the selected filters")
+        return candidates
+    finally:
+        workbook.close()
 
 
 def select_pending_candidates(
@@ -289,11 +303,13 @@ def run_main(
     argv: Sequence[str] | None = None,
     *,
     auth_manager: AuthManager | None = None,
+    runtime_root: Path | str | None = None,
 ) -> int:
     args = build_parser().parse_args(argv)
     source_candidates = load_approve_candidates(
         args.input_xlsx,
         require_customer_price=args.require_customer_price,
+        runtime_root=runtime_root,
     )
     parsed_curl = load_curl_command(args.curl_file)
     approve_url_from_curl(parsed_curl)

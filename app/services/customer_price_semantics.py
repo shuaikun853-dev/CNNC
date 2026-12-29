@@ -300,6 +300,27 @@ def customer_price_business_state(
     return CustomerPriceBusinessState(PENDING, "", state, True, "WAIT_WORK")
 
 
+def effective_page_price_required(
+    row: Mapping[str, Any], price_state: CustomerPriceBusinessState
+) -> bool:
+    """Whether this business row needs a page price after customer evidence.
+
+    Only the authoritative ``CUSTOMER_ABSENT_SKIPPED`` state removes the
+    crawl/page-price requirement.  A real missing price, failed API, unknown
+    evidence or a contradictory positive price with an absent status keeps
+    the original requirement.  Finalize, status projections and
+    ``crawl_unplanned`` all use this one predicate; frozen source rows are
+    never rewritten.
+    """
+    required = bool(
+        row.get(
+            "__crawl_required",
+            bool(str(row.get("extLink") or "").strip()),
+        )
+    )
+    return required and price_state.key != CUSTOMER_ABSENT_SKIPPED
+
+
 def customer_price_required(row: Mapping[str, Any] | None) -> bool:
     """Every audited row needs a customer price as its price-review baseline.
 

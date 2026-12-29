@@ -8,6 +8,10 @@
 
 ## 当前入口与状态
 
+完整快照拉取后，同款二元策略为模型保留最多 180 秒的执行时间，上限还受本轮可用时间的一半约束。详情证据已验证的行当轮可以进入模型，其余详情和模型工作从生产检查点继续。开场招商局回收最多使用 90 秒，且不超过本轮可用时间的一半。已回收的任务保持去重，剩余任务在模型之后按剩余预算处理。
+
+增量第一步的 SaaS 待审 queryAll 每页上限为 100,000 条。中核客户侧每页上限同为 100,000 条，并继续校验文档 ID 唯一性。独立预爬扫描沿用默认分页。两侧都须核对分页总数。任一页总数变化时继续作废该轮并从第一页重拉，不能将不完整数据写入快照。
+
 从仓库根目录运行。直接脚本与模块形式等价；Windows Task Scheduler 可采用前者：
 
 ```powershell
@@ -73,7 +77,7 @@ IgnoreNew 丢弃重叠 trigger）。不再保留 17:55 harvest-only 特例。18:
 
 远端已确定失败时不再等上述时钟：exact URL 的 `NO_RESULT` / `TERMINAL_FAILED`，以及由 exact SQL 零匹配引起的 `MANUAL_REQUIRED`，在固定 8 站范围内立即进入最终只读安全检查；身份冲突仍保留人工判定。最终检查的结果分别是远端有效结果优先、可本地接管、远端仍在途、提交身份不明、查询失败，不再用“查询成功”误作“允许本地”。`SUBMIT_UNKNOWN` 的 POST 若可能已发出，必须先由既有 exact reconcile 累积 4 次确定性无任务证据，启动脚本前再做一次只读精确核查；FOUND/诊断性失败不接管。`harvest-only` 不新建远端任务，但预算足够时可推进已符合门禁的本地兜底。所有本地 crawler 调用方使用 `runtime/_locks/global-crawler.lock`；抢不到锁则本轮延期，不消耗尝试次数。
 
-自动范围固定为 `nbdeli / guangbo / ofs / lxwlmall / qstbg / ycw / comix / tima`。大江 `b.zdet.net` 不支持招商局，不伪造 sourceId，也不进入依赖 remote job 的增量自动兜底；它只在完整 STEP_1 的人工 multi-site manifest 候选数/SHA-256 二次授权后直接运行固定 revision 的 `zdet` 脚本。每个 exact URL 原子 claim，partial job 只发送仍未取得可信价格的 URL；remote `NO_RESULT` / `TERMINAL_FAILED` 是无有效价格的证据，仍可进入本地兜底。最终远端查询若重新取得有效招商局价格则先用远端价格解决该 exact URL，不启动本地爬虫。本地 SUCCESS 可用 `本地兜底:<site>` 价格覆盖该 exact URL 的 remote 终态；本地失败或崩溃保留原 remote 终态及证据，本地 ledger 最多尝试 2 次且耗尽后不再 claim，同一轮不 tight-loop。验证码、登录墙、风控、外来/重复 URL、manifest 不一致和非法价格均 fail-closed，输入预检与输出解析均按站隔离，不把单站错误扩散到其他站。multi-site child 的 exit 2/3 不抹去其他站已严格校验的成功 XLSX；缺失或损坏的站点单独失败/风控停止。最终远端检查后、逐项 claim 时以及真正启动 child 前都重新检查 live tick 预算；扣除 heavy-work reserve 后不足 60 秒不启动 child，未启动的 claim 退还尝试次数、留待下轮，child timeout 不超过启动时剩余可用预算。招商局迟到结果不得覆盖 local SUCCESS；若远端状态仍为 `SUBMIT_UNKNOWN` 或 `MANUAL_REQUIRED`，但其关联 URL 已全部由可信结果解决，该陈旧任务状态不再阻塞 finalization。最终失败链接投影也按 exact `(mall, original_url)` 判定：`SUCCESS`、结果 JSON 可解析、价格语义有效且来源为 `本地兜底:*` 的 URL 不再追加“爬取失败”，同一 remote job 的其他 `NO_RESULT`、terminal 或仍未解决 URL 继续分别输出失败行。
+自动范围固定为 `nbdeli / guangbo / ofs / lxwlmall / qstbg / ycw / comix / tima`。大江 `b.zdet.net` 不支持招商局，不伪造 sourceId，也不进入依赖 remote job 的增量自动兜底；它只在完整 STEP_1 的人工 multi-site manifest 候选数/SHA-256 二次授权后直接运行固定 revision 的 `zdet` 脚本。每个 exact URL 原子 claim，partial job 只发送仍未取得可信价格的 URL；remote `NO_RESULT` / `TERMINAL_FAILED` 是无有效价格的证据，仍可进入本地兜底。最终远端查询若重新取得有效招商局价格则先用远端价格解决该 exact URL，不启动本地爬虫。本地 SUCCESS 可用 `本地兜底:<site>` 价格覆盖该 exact URL 的 remote 终态；本地失败或崩溃保留原 remote 终态及证据，本地 ledger 最多尝试 2 次且耗尽后不再 claim，同一轮不 tight-loop。验证码、登录墙、风控、外来/重复 URL、manifest 不一致和非法价格均 fail-closed，输入预检与输出解析均按站隔离，不把单站错误扩散到其他站。multi-site child 的 exit 2/3 不抹去其他站已严格校验的成功 XLSX；缺失或损坏的站点单独失败/风控停止。最终远端检查后、逐项 claim 时以及真正启动 child 前都重新检查 live tick 预算；扣除 heavy-work reserve 后不足 60 秒不启动 child，未启动的 claim 退还尝试次数、留待下轮，child timeout 不超过启动时剩余可用预算。招商局迟到结果不得覆盖 local SUCCESS。价格阻塞解除只按明确正向条件：①旧有本地兜底授权，`SUBMITTED`/`SUBMIT_UNKNOWN`/`MANUAL_REQUIRED` 的每条关联 crawl 均为有效精确 `SUCCESS` 且至少一条来源为 `本地兜底:*`；这是价格就绪及旧授权证据，不表示远端已对账或完成；②job-88 安全例外，仅 `MANUAL_REQUIRED` 且同一 job 的每条关联 crawl 均为有效精确 `SUCCESS`、job 持久化 `post_attempted=1` 和非空 `remote_identity`（保持历史 state 不改写）。其他状态（含 `SUBMIT_INTENT`、`PRIORITY_PENDING`、无本地兜底证据的 `SUBMITTED`、`RUNNING`、`EXPORTED`、`COMPLETED`、`SUPERSEDED`、`RECOVERY_EXHAUSTED`、空/未知、缺失 job/孤儿关联）一律继续阻断；不得按状态黑名单或数量相等推断关闭。最终失败链接投影也按 exact `(mall, original_url)` 判定：`SUCCESS`、结果 JSON 可解析、价格语义有效且来源为 `本地兜底:*` 的 URL 不再追加“爬取失败”，同一 remote job 的其他 `NO_RESULT`、terminal 或仍未解决 URL 继续分别输出失败行。
 商城爬虫对已锁定 exact URL 明确返回 `NOT_FOUND`（商品不存在/已下架且无认证、风控或网络错误）时，增量与完整 STEP_1 共用同一业务判定：价格记为 0、状态为 `PRICE_IS_ZERO`，来源保留 `NOT_FOUND:原因`，经既有 `SUCCESS` 完成通道落账。该 URL 不再进入缺价/人工处理，也不再因关联远端陈旧状态阻塞收口；其他尚未解决的 URL 仍独立阻塞。`FAILED`/`UNKNOWN`、空输出、超时、登录/验证码或 401/403/405 仍不是业务零价，不得用错误文本中的“下架”冒充确认结果。已 FINALIZED 的历史日期不迁移、不重写。
 
 ### 客户参考链接预爬结果字段契约
@@ -84,12 +88,20 @@ IgnoreNew 丢弃重叠 trigger）。不再保留 17:55 harvest-only 特例。18:
 
 closeout 在一个进程内持续推进，不为下一个 5 分钟唤醒等待：SaaS 稳定观察最快每 300 秒一次，
 招商局 full sweep 最快每 600 秒一次（单批最多 6 个，一轮覆盖全部 eligible remote jobs）。18:00 后只要
-最近 authoritative 观测的 `row_count` 与 `ordered_hash` 连续 600 秒一致且本次分页完整，即可 freeze
+最近 authoritative 观测的 `(row_count, ordered_hash, content_hash)` 连续 600 秒一致、双侧观测时间偏移在
+`max_cross_side_offset_seconds`（默认 120s）内且 `snapshot_observation_provable=true`，即可 freeze
 最新 snapshot（17:45 与 18:00 相同则 18:00 直接 freeze，无需等到 18:10；期间变化则窗口重新计时）。
+分页完整性现在同时校验 count 漂移、整页/非相邻重放（digest set）、跨页边界重叠和每页 payload digest；
+34 条 `duplicate_ordinal>0` 的合法重复原样保留，禁止唯一键去重。检测到漂移时 closeout 有界重试
+（同一签名最多 3 pass，retryable 总预算 8 pass），重试耗尽以 `FAILED`（exit 2）与
+`retry_exhausted=true` 明确报告；不得静默 `CLOSEOUT_DEADLINE` 成功。无法证明完整性
+（coherent truncation 等上游不提供 total/cursor 的形态）必须在 evidence 标 `unverifiable_total=true`
+并禁止 freeze/发布。
 `customer_count` 只作为独立观测指标，不参与 freeze equality gate。已 frozen 后不再 discover，
 只继续 Detail/Model/Submit/Priority/Harvest/backfill/readiness/materialize；blocker 清零后同一进程立即
 materialize final.xlsx。`state=FINALIZED` 后任何 Scheduler 或手工 tick/closeout/finalize 都在发出
-SaaS/招商局/remote submit 请求前直接 `ALREADY_FINALIZED` NOOP。
+SaaS/招商局/remote submit 请求前直接 `ALREADY_FINALIZED` NOOP，并从 durable metrics 复用原始
+completeness 状态（不得按实时 readiness 重算成 COMPLETE）。
 
 高频窗口只提高空闲后的响应速度，不改变并发语义：任务级 `IgnoreNew` 保证任意时刻至多一个生产
 writer。例如 17:30 的 tick 运行 9 分钟时，17:35 的 trigger 被自动丢弃，17:40 正常启动；18:00 的
@@ -105,12 +117,16 @@ Scheduler 默认仅周一至周五运行。周六、周日中核不产生业务�
 按 `runtime_root + business_date` 建立的非阻塞 OS file lock 是手工 CLI 与 Scheduler 共用的第一层
 生产互斥；它在 SQLite、priority、export、download、harvest、backfill、readiness/freeze 和正式物化前取得，
 并覆盖整个命令生命周期。`tick`、`closeout`、`finalize`、`drain-only`、`harvest-only` 竞争同一把锁；拿不到时立即输出
-`SKIPPED_ALREADY_RUNNING` 并以 0 正常退出，不等待也不进入 lifecycle。Windows Task Scheduler 的
+`SKIPPED_ALREADY_RUNNING` 并以 0 正常退出，不等待也不进入 lifecycle。**整轮跳过不再是无痕的**：
+runtime root 下持久化 `skip_state.json`（连续跳过次数、最近原因、最近 skipped_at、next_action），
+`status` 暴露 `scheduler_overlap` 与自上次成功以来的跳过次数；被跳过的工作由下一次调度唤醒继续，
+运维可据此判断是否需要人工补跑。Windows Task Scheduler 的
 `IgnoreNew` 是额外的 no-overlap 防护，内部 fenced DB lease 继续保留。预算接近末尾
 reserve 时不会领取新重工作，下一次调度唤醒继续 backlog（白天最多 15 分钟、17 点高峰与
-closeout 窗口最多 5 分钟）。Python wall-clock budget 无法强行中断卡在
-操作系统或第三方库里的单次调用，所以 Scheduler 在 32 分钟作硬兜底。若硬停止恰逢 POST，
-已落库的 immutable intent 会在下一 tick 进入精确对账，而不是重发。调度日志按业务日写入
+closeout 窗口最多 5 分钟）。每个 worker 有单任务 deadline、全局 tick deadline 和 join deadline；
+超时 worker 的结果被隔离为不可发布（abandoned tombstone），并持久化诊断，绝不静默发布。
+Python wall-clock budget 无法强行中断卡在操作系统或第三方库里的单次调用，所以 Scheduler 在 32 分钟作硬兜底。
+若硬停止恰逢 POST，已落库的 immutable intent 会在下一 tick 进入精确对账，而不是重发。调度日志按业务日写入
 `runtime\incremental_price_audit\scheduler_logs\YYYY-MM-DD.log`。
 
 注册脚本默认只打印计划，下面第一条命令不会修改系统。本阶段验证通过且获得启用确认后，才执行
@@ -131,20 +147,63 @@ powershell -NoProfile -File scripts\register_incremental_price_audit_tasks.ps1 `
 
 ### 模型吞吐调参(可选,2026-08-28 Review Round 2 收口;Round 3 拆分两世界键名)
 
-增量 STEP_1 有界并发模型批处理(tick 内 MODEL 阶段)支持两个可选调参键:
+增量 STEP_1 有界并发模型批处理(tick 内 MODEL 阶段)支持以下可选调参键:
 
 | 键 | 默认 | 生效位置与优先级 |
 |---|---|---|
-| `TITLE_MATCH_MODEL_MAX_CONCURRENCY` | 6 | 进程环境变量 > `data/model.env` > 默认;只作用于增量流水线 |
-| `TITLE_MATCH_MODEL_INCREMENTAL_BATCH_SIZE` | 10 | 进程环境变量 > `data/model.env` > 默认;增量专属键,work_01 不识别 |
+| `TITLE_MATCH_MODEL_MAX_CONCURRENCY` | 未设置时默认 256（代码硬上限；受 Provider 配额约束） | 进程环境变量 > `data/model.env` > 默认;只作用于增量流水线；配置值 >256/≤0/非整数启动即失败。注意：该值只是启动 seed；生产 `attributes_binary_v1` 路径在 MODEL 阶段前由 `_config_for_policy` 改用批次策略的 `max_concurrency`（`config/same_product_match.json`，当前 256），本键不能单独把 binary tick 降并发。2026-12-13 起 `model_config_effective.effective_concurrency` 直接打印**真实 bound**，该 seed 保留在 `tuning_concurrency`，并在 `concurrency_notes` 标注 `binary_policy_overrides_tuning` / `tuning_below_hard_ceiling_without_provider_quota` |
+| `TITLE_MATCH_MODEL_PROVIDER_MAX_CONCURRENCY` | 未设置（不限额） | 进程环境变量 > `data/model.env`（tick/closeout/`audit_saas_excel_file.py` 会读取并导出）；Provider 契约配额，只降不升；有效并发 = `min(配置值, Provider 配额, 256)`。首次显式值成为该 Provider scope 的权威 `provider_quota.json`；其他入口显式值不一致时 fail closed，未显式设置则采用共享值。变更须停入口、无在途槽位后走 `set_provider_quota()` |
+| `ZHAOSHANG_BATCH_HARVEST_READ_CONCURRENCY` | 3 | 进程环境变量 > 默认；只允许 1..3；非法值启动即失败；只作用于 batch-bridge harvest 的**只读**段（progress/probe/SQL 结果读取），创建/提交/priority 写保持串行 |
+| `TITLE_MATCH_MODEL_INCREMENTAL_BATCH_SIZE` | 未设置（无论取值，实际派发都强制单 target=1） | 进程环境变量 > `data/model.env` > 默认;仅校验正整数、不改变批大小;增量专属键,work_01 不识别 |
 
 要点:
 
-* 这两个键是 **optional runtime tuning**,不属于"API_KEY/BASE_URL/MODEL_NAME 三键必须齐"的 required 配置门;缺省完全合法。
+* 这些调参键是 **optional runtime tuning**,不属于"API_KEY/BASE_URL/MODEL_NAME 三键必须齐"的 required 配置门;缺省完全合法。
 * 无效值(非数字、0、负数)一律 **fail closed**:tick 构建 `TickConfig` 时直接抛 `RuntimeConfigurationError`,不会静默回退。
-* **批大小键名两世界隔离(Round 3)**:work_01 旧路径的批大小键是 `TITLE_MATCH_MODEL_BATCH_SIZE`(仅进程环境变量,默认 30),增量流水线**不读该键**——历史 `data/model.env` 里为 work_01 写入的旧值不会在增量代码升级后被静默激活(增量批大小不会从 10 意外变成 30)。增量只认 `TITLE_MATCH_MODEL_INCREMENTAL_BATCH_SIZE`。
-* work_01 旧批量路径不读 `data/model.env`,其并发变量为 `TITLE_MATCH_MODEL_CONCURRENCY` / `TITLE_MATCH_MODEL_BATCH_CONCURRENCY`(仅进程环境变量),与增量的 `MAX_CONCURRENCY` 是不同键,互不影响。
-* scheduler 生产可操作路径:修改 `data/model.env`(或注册任务的 runner 环境)后,下一轮 tick 自动以新值构建 `TickConfig`;无需重新注册任务。默认 6 经离线饱和基准验证(observed max_inflight=6,500 行 12s/批延迟设计投影 ≤120s),调大前先确认模型侧限流能力。
+* **模型并发硬上限 256（Issue #55）**:代码硬上限是 256（部署中的生产快照 `380ec48` 即 256）；旧文档中的 12 来自 `ca1f8f7` 整改提交自造，没有任何 Provider 配额/RPM 证据，已作废。`config/same_product_match.json` 的 `max_concurrency` 与
+  进程环境/`data/model.env` 的并发解析统一经过同一个 gate loader：显式配置超过 256、非整数或 ≤0 时**启动即失败**
+  （在创建 run_dir/BATCH_STATE 之前），不得静默降级或 clamp 后继续；可选 Provider 配额
+  `TITLE_MATCH_MODEL_PROVIDER_MAX_CONCURRENCY` 只降不升，有效并发 = `min(配置, Provider 配额, 256)`。
+  **二进制策略的两段解析**：生产 `attributes_binary_v1` 下，`run_incremental_tick` 在 MODEL 阶段前调用
+  `_config_for_policy`，把 `config.model_max_concurrency` 改为 `min(policy.max_concurrency（config 文件 256）,
+  256, model_worker_limit 或 256)`。因此 tick 模型阶段实际 bound 由策略契约决定。2026-12-13 起启动日志
+  `model_config_effective` 的 `effective_concurrency` 就是该真实 bound；`tuning_concurrency` 才是 seed，
+  `policy_max_concurrency`/`concurrency_notes` 用于识别策略覆盖与配置漂移（历史 12 只是 seed，不是生产实际并发）。
+  所有模型入口（tick、`recover-model`、文件/人工入口、任何导入 adapter 的 CLI）共用同一并发门禁、429 熔断、
+  幂等批次 claim 和审计 JSONL。每轮启动在 stderr 打印一行 `model_config_effective {...}`（stdout 仍只输出单个 JSON 结果），供审计实际生效值。
+  该门禁的**进程内** bound 之外还有**跨进程共享槽位**（`<coordination root>/_model_gate/<provider-scope>/`，既有
+  `ProcessLock`，槽位数由该 scope 的权威配额文档决定，默认 256）：tick 与人工一次性文件入口、`recover-model`
+  等不同进程并发时合计受同一共享上限约束，不同业务日期也共享同一池；进程崩溃/被终止时操作系统自动释放
+  槽位/控制锁；多槽位允许真实并行，不是把所有模型请求串行的单一文件锁。协调根优先级为
+  `CNNC_MODEL_GATE_ROOT` > `CNNC_MODEL_RUNTIME_ROOT` > run dir 部署根（business date 取父目录）；env 与
+  scoped root 冲突时 fail closed。Provider 配额只在**显式值**参与校验：首进程原子创建权威文档，后续显式值
+  必须一致，未显式设置则采用共享值；不一致 `ProviderQuotaMismatch`，不会自动扩大。
+  审计 JSONL 正常路径仍是 `<audit>.lock` 跨进程串行；**锁超时/不可用时不再写共享 JSONL**，改写入
+  `<audit>.spill/spill_<pid>_<token>_<ns>.jsonl`（可解析、含 `audit_spill`/`audit_spill_reason`），锁恢复后由
+  下一次成功追加或 `recover_spilled_audit(audit_path)` 合并。
+  详见 `docs/architecture/MODEL_CONCURRENCY_BOUNDARY.md`；数据库级互斥（同业务日 tick/closeout/recover-model）
+  仍由 `incremental_price_audit.lock` 保证，但**不覆盖**人工文件入口。
+* **部署调参观测（2026-12-10，非产品硬上限）**:生产运行时 `data/model.env` 观测到
+  `TITLE_MATCH_MODEL_MAX_CONCURRENCY=12`。这是**部署调参数据**，不是产品模型硬上限，也不是本文历史
+  capacity-lab 的 C=12 实验。在当前代码的 binary policy 路径下它只作为 `tuning_concurrency`/TickConfig
+  初始值，随后被批次策略 `max_concurrency`（config 文件 256）覆盖，所以该部署 tick 的模型阶段 bound 实际为
+  256（未设置 Provider 配额时），而不是 12。2026-12-13 起启动日志 `effective_concurrency` 直接报告策略
+  覆盖后的真实 bound，`tuning_concurrency` 才是 seed，`policy_max_concurrency`/`concurrency_notes`
+  标明覆盖与漂移；生产 `data/model.env` 的 seed 也已从 12 对齐为 256（该文件被 gitignore）。
+* **招商局只读并发（Issue #55）**:batch-bridge harvest 仅对身份独立的只读 job（progress 查询 / materialization probe /
+  精确 SQL 结果读取）最多 3 路扇出；`SUBMIT_UNKNOWN` 对账、`crawlTaskManage/add`、Priority 数据库更新和其他远端写
+  保持原有串行与顺序。整次 sweep 共享单一绝对 deadline，未开始时返回 `{"deferred": true}` 并退还 claim。
+  durable tick counters `harvest_read_jobs/lanes/peak_inflight/deferred/errors/wall_ms` 可在 BATCH_STATE/日志核对；
+  可用 `ZHAOSHANG_BATCH_HARVEST_READ_CONCURRENCY=1` 即时回到旧单路行为（无需改代码）。
+* **HTTP 429 持久熔断**:收到 429 后立即停止新增派发，记录 Retry-After，按指数退避（上限 300s）写入
+  runtime root 下按 business_date+model 键控的持久熔断文件；已提交请求正常结算，不得重复消费；
+  熔断期满先单探针，成功后再渐进放量；下一 tick 不得以旧并发全速重来。
+* **预算硬预留**:所有模型路径（含 legacy/恢复路径）在派发前扣除 `pre_model_budget`，单请求授予超时不得吃掉全部剩余预算。
+* **迟到成功可恢复**:响应晚于授予 deadline 的结果不发布，记 `TERMINAL_FAILED` 前必须落为可重试
+  （`MODEL_LATE_RESPONSE`/`retryable=1`），下一次 punctual 重试可幂等转 SUCCESS，不得永久人工失败。
+* **批大小键名两世界隔离(Round 3)**:work_01 旧路径的批大小键是 `TITLE_MATCH_MODEL_BATCH_SIZE`(历史默认 30,当前 work_01 每次 HTTP 仍只判断一对标题),增量流水线**不读该键**——历史 `data/model.env` 里为 work_01 写入的旧值不会在增量代码升级后被静默激活。增量只认 `TITLE_MATCH_MODEL_INCREMENTAL_BATCH_SIZE`,且实际派发固定单 target(见上表)。
+* work_01 一次性文件入口不读 `data/model.env`,其线程上限由 `TITLE_MATCH_MODEL_CONCURRENCY` 控制(`TITLE_MODEL_CONCURRENCY_MAX=4`,env 只能下调 1..4,默认 4;旧批量键 `TITLE_MATCH_MODEL_BATCH_CONCURRENCY` 只属于当前不被单 target 路径使用的旧批量分支),与增量 resolver 的 `MAX_CONCURRENCY` 是不同键、互不影响;每个 HTTP 调用仍经过进程级 `ModelExecutionGate`(见 `STEP_1_PRICE_AUDIT.md` 审计入口)。
+* scheduler 生产可操作路径:修改 `data/model.env`(或注册任务的 runner 环境)后,下一轮 tick 自动以新值构建 `TickConfig` 初始并发;无需重新注册任务。但在生产 `attributes_binary_v1` 路径下,模型阶段并发会再被批次策略 `config/same_product_match.json` 的 `max_concurrency`（当前 256）覆盖——要真正降低 binary tick 并发,必须改批次策略契约（受审查的 tracked config）或设置 `TITLE_MATCH_MODEL_PROVIDER_MAX_CONCURRENCY` 全局配额;仅改 `TITLE_MATCH_MODEL_MAX_CONCURRENCY` 不会降低 binary 运行。任何调参都必须与代码硬上限一致并在启动日志与批次策略处核对；优先修正确性/恢复性，不得只靠提高并发宣称扩容（10,000 条容量结论见 `docs/runbooks/CAPACITY_10K.md`）。
 
 ### Deployment gate:注册脚本修改后必须重新 Apply（2026-08-28 Review Round 1）
 
@@ -211,10 +270,7 @@ watchdog 和 `max-iterations` 是额外保险。已经 `COMPLETED` 的 job 不�
 
 命令可重复触发：未 drain 时保持 `FINALIZING`，只有 Detail/Model/crawl/remote pending 时按正常等待退出；terminal、未规划 crawl、
 无效价格、remote `MANUAL_REQUIRED`、非法 remote state 或产物冲突才作为可操作阻塞返回非零。关联 frozen
-mandatory crawl 的 remote job 通常必须全部为 `COMPLETED`；唯一例外是
-`remote_job_is_closed_by_local_fallback(...)` 已证明该 job 的每条关联 crawl 均为有效 `SUCCESS`，且至少一条
-来自 `本地兜底:*`。只有这个 exact-link 全量闭合证明成立时，陈旧 remote 状态才不阻塞 formal artifact；
-任一关联 URL 仍是 `NO_RESULT`、terminal 或 unresolved 时都不能按 job 级别放行。命令总预算至少还剩 60 秒才开始正式物化，
+mandatory crawl 的 remote job 通常必须完成自身状态证据（`COMPLETED` 要 POST 身份证据、`SUPERSEDED` 要 replacement lineage、`RECOVERY_EXHAUSTED` 要完整恢复证据）。价格门禁只有两个正向例外（共享谓词 `remote_job_is_closed_by_linked_success`）：仅 `MANUAL_REQUIRED` 且同一 job 每条关联 crawl 均为有效精确 `SUCCESS`，job 持久化 `post_attempted=1` 与非空 `remote_identity` 时，按 job-88 例解除陈旧价格阻塞并保留历史 state；或旧有本地兜底授权，仅 `SUBMITTED` / `SUBMIT_UNKNOWN` / `MANUAL_REQUIRED` 全部关联 crawl 有效成功且至少一条来源为 `本地兜底:*`，该证据只证明价格就绪、不代表远端已对账或完成。缺失 job、孤儿/跨 job 关联、空/未知 state、`SUBMIT_INTENT`、`PRIORITY_PENDING`、无本地兜底证据的 `SUBMITTED`、`RUNNING`、`EXPORTED` 等一律阻断；任一关联 URL 不是有效精确 `SUCCESS` 都不能按 job 级别放行。`_backlog`、状态、正式收口、Dashboard 与远程回收都传真实 job/state 并复用该判据。命令总预算至少还剩 60 秒才开始正式物化，
 否则 checkpoint 后交给下一次 `drain-only`。完成后 workbook/manifest 只会复用同一 frozen artifact，
 输出路径 intent 在落盘前已唯一登记，冲突不会先写出第二份正式文件。
 物化前先以私有 intent 固定本次输入 hash 和最终 metrics（不作为 finalized 指标发布）。workbook/manifest
@@ -228,6 +284,30 @@ mandatory crawl 的 remote job 通常必须全部为 `COMPLETED`；唯一例外�
 导出结果证据完整但找不到该 crawl identity 返回行的 `TERMINAL_FAILED`，才可受控转为
 `NO_RESULT`。该状态保留原错误和导出证据，正式表显示“无采集结果”且价格留空，绝不能写成 0；
 没有建立 crawl work 的 frozen 记录仍是 finalize blocker，不能借此批量放行。
+
+## COMPLETE 完整性状态机（普通 finalize 与 force-finalize 共用）
+
+业务例外清单的生成/校验/普通收口环境变量/强制收口命令与回滚细节见
+[MISSING_PRICE_EXCEPTION.md](MISSING_PRICE_EXCEPTION.md)。
+
+两个最终路径必须共用 `app/services/completion_integrity.py::assess_completeness`，禁止一边改门禁另一边绕过：
+
+| 计数（冻结快照） | 默认阈值 | 说明 |
+|---|---:|---|
+| `remote_incomplete` | 0 | 与冻结行相关、仍 INFLIGHT（SUBMITTED/RUNNING/EXPORTED）的远端任务 |
+| `unresolved_remote_tasks` | 0 | intent/SUBMIT_UNKNOWN/priority_pending/manual/invalid 的未决任务 |
+| `unaccounted_input_rows` | 0 | 源行→快照→发布对不上的行（含 `input_scope_proven=false`） |
+| `missing_price_rows` | 0 | 投影后应爬行无有效页面价（含追加失败链接行） |
+
+- `COMPLETE` 硬条件：四计数全 0。阈值不是“把 COMPLETE 放宽”的工具。
+- `COMPLETE_WITH_EXCEPTIONS`：**仅缺价**且逐条例外完整覆盖（`record_id`、`reason`、`approved_by`、`approved_at`、`frozen_snapshot_id`、清单 SHA-256）；代码不得自动批准；remote/unaccounted 永不可例外。
+- `BLOCKED`：无合法例外的缺价、远端未完成/未决、输入未入账、证据冲突、`FORCE_FINALIZE_RECOVERY_EVIDENCE_DRIFT`。
+- `WAITING_USER` / `ACTIVE`：沿用既有 MANUAL/可重试语义；`COMPLETE_LEGACY_UNVERIFIED`：部署前已 FINALIZED、metrics 无 completeness 的历史批次，仅显示“已出表但完整性未验证”，**不得计入 COMPLETE**。
+- `ALREADY_FINALIZED` 与 `recovering_published` 只复用 durable 原始判定：前者不得重算成 COMPLETE；后者发布前校验本次计数与 intent 一致，不一致即 BLOCKED。
+- 持久化：metrics `completeness`（绑定 `frozen_snapshot_id`/`counts_snapshot_id`）、manifest schema v2 additive、BATCH_STATE 托管块 `integrity:`/`exception:`、daily_status/dashboard 分色；`FINALIZED` 后 completeness 不可变，旧 manifest v1 仍可读/复用。
+- `CNNC_COMPLETE_INTEGRITY_MODE=enforce`（默认）；紧急回退可设 `observe`，但必须大声告警并在报告中标注，不得把 observe 结果当作已完成修复。
+- force-finalize CLI/API 的 `--max-*` 默认全 0；缺价 >0 且无 `--missing-price-exception` 时 API 返回 409 `EXCEPTION_REQUIRED`，不允许旧 `--max-incomplete/--accept-unresolved-crawl` 放宽远端检查。
+- Dashboard：COMPLETE 绿、CWX amber、BLOCKED 红、legacy 灰+attention；禁止 finalized 一律绿色。历史 2026-12-04/07/08/09 批次不改 DB/workbook，只按 metrics 重算显示为 legacy/CWX 语义。
 
 ## 20 点以后的人工 closeout
 
@@ -300,6 +380,8 @@ python scripts\incremental_price_audit.py recover-model `
   --stage-work-id 43
 ```
 
+`attributes_binary_v1` 下，成功的 Detail 证据表明客户侧权威快照本轮缺席，且该行尚未建立 MODEL 工作时，按“模型跳过”处理。调度待办和最终收口不计这类缺失阶段，最终表保留原行，标记“客户侧无此单据，本轮无需处理”。普通 Detail 异常、缺属性和已存在的 MODEL 工作照常按原规则处理。
+
 人工检查这些结果后，只有已明确授权它们在未来正常 tick 中进入 crawl/remote submit，才可使用
 `release-model-recovery`。确认参数是必填安全栓；release 本身不调模型、不建任务、不 harvest，但已注册的
 remote-write Scheduler 可在下一轮处理被释放为 `SUCCESS` 的结果：
@@ -368,6 +450,15 @@ formal output path。`NO_RESULT` 价格留空，真实零价保留为 0，未决
 
 - Snapshot discovery 使用独立 180 秒总预算，以保留 adapter 现有单请求 60 秒、每页最多 3 次的有限重试；
   Detail、Model、harvest、planner 和 submit 的单次外部 callback 仍保持 60 秒。
+
+- **CNNC 登录态限制（新门户，2026-12-07 起）**：AT `token` cookie 是 8 小时 TTL、无 refresh_token、
+  账号级单会话；所有生产续期入口（`CNNC-CurlRefresh-1800`、tick 的 daily-curl-guard、DETAIL 401 后的
+  `ensure_valid(allow_browser_refresh=False)`）都只验证不续期。到期只能由人工重新登录
+  （Dashboard「重新登录」的 `--login-and-recover --persistent`，或日常 Chrome 的 token bridge 扩展导入），
+  系统不会自动登录/打开浏览器。到期后 DETAIL 首个请求即 fail closed：tick `FAILED`、
+  `error_type=CnncAuthError`、`detail_auth_unavailable` 计数 +1、状态 `WAITING_USER`，不产生成功响应、
+  不把认证失败当无数据、不消耗 MODEL；**瞬时认证状态**（锁超时/refresh deadline/state 写失败等）同样
+  立即停止 DETAIL sweep，但不再被持久化成“需要人工重登”（2026-12-13 修复）。登录态恢复后下一次 tick 自动续跑。
 
 - `--shadow` 是默认模式：runtime 装配 SaaS/中核发现、Detail、模型，以及已记录任务的 legacy
   `wait-export-only` / 精确 unknown-submit 对账，但没有 crawl planner 或 submitter，不能创建招商局任务。
@@ -440,8 +531,18 @@ task name 使用业务日和 immutable 请求集生成同日稳定、跨日不�
   和 `PRIORITY_PENDING -> SUBMITTED` 都在一个 SQLite transaction 内同时推进 `remote_jobs` 与 linked
   `crawl_work`；identity 必须由 durable payload 与 JSON remote identity 联合验证 exact contract、
   logical key、payload hash、batch、mall 和无重复 executeNumber 集，任一漂移 fail closed。
-- 增量 Tick 的模型批次基线是 10、并发为 1，与第一步生产稳定口径一致；不要把
-  `.env.example` 中的 30 当作本项目生产基线。adapter 的默认上限是 3 attempts / 300 秒，
+- 增量 Tick 的模型请求基线是**每个工作项/每次 HTTP 只判断一对标题**（`_runtime_model_batch_size()` 恒返回 1，
+  `TickConfig.model_batch_size = effective_model_config["batch_size"]` = 1）；模型并发先由启动时 resolver
+  解析为 `TickConfig.model_max_concurrency = effective_model_config["effective_concurrency"]`，即
+  `min(TITLE_MATCH_MODEL_MAX_CONCURRENCY（进程环境 > data/model.env > 默认 256）, Provider 配额, 256)`；
+  Provider 配额同样可来自进程环境或 `data/model.env`，并成为该 Provider scope 的权威共享文档；
+  随后 `run_incremental_tick` 在 MODEL 阶段前调用 `_config_for_policy`，二进制策略（生产
+  `attributes_binary_v1`）把它改写为 `min(policy.max_concurrency（config/same_product_match.json 当前 256）,
+  256, model_worker_limit 或 256)`。所以**实际模型阶段 bound 看批次策略 + Provider 配额 + 256**；
+  2026-12-13 起 `model_config_effective.effective_concurrency` 已直接报告这个真实 bound，
+  `tuning_concurrency` 才是策略覆盖前的 seed，二者不再需要人工比对。`effective_concurrency=1 / effective_batch_size=10`
+  只出现在 `drain-only` / `harvest-only` lifecycle-only 分支（只收既有远端任务、从不调用模型），不是生产
+  tick 的模型基线，更不是产品硬上限。adapter 的默认上限是 3 attempts / 300 秒，
   但 tick 传入单次 callback 的 external cap 默认 60 秒，故每个批次实际最多 3 次 HTTP，
   总 wall time 不超过 `min(60 秒, stage 剩余, tick 剩余)`。adapter 内部重试耗尽后，只有
   `TimeoutError`、429、5xx、connection reset/timeout 等 transport/infrastructure failure 会进入
@@ -494,13 +595,31 @@ python -m pytest tests\test_incremental_audit_runtime.py tests\test_incremental_
 - 状态落在独立跨日库 `runtime\incremental_price_audit\customer_prewarm.sqlite3`;共享缓存为
   `runtime\incremental_price_audit\shared_crawl_cache.sqlite3`。STEP1 tick 通过 `prewarm_intake` 旁路入队,
   任何异常只计数,绝不改变 tick 结果、trace、审批或收口。
-- 中核认证收割超时在认证 provider 记录失败时就写入
-  `runtime\incremental_price_audit\customer_prewarm_auth_pause.json` 持久暂停标记；认证状态缺失或损坏时
-  扫描器也持久暂停。普通 401/`rspCode=3333` 只停止本轮预爬网络查询，不持久锁死正常的外部续期。
-  预爬自身始终不自动刷新认证、不从旧 cURL 初始化认证状态，也不打开浏览器；本地 intake 和缓存刷新继续。
-  认证状态的 `last_status` 后续变化不能自动解除暂停。仅 Dashboard 人工重新登录并完成认证恢复，
-  或人工 cURL 刷新且核验成功后，清除暂停标记；下一次自然扫描恢复网络查询。失败或定时预检不清除。
-  不修改中核认证状态文件，也不清理已有浏览器 Profile。
+- 预爬认证暂停分为两类（AUTH-09，2026-12-14 第三轮；分类唯一权威在
+  `scripts\cnnc_auth_core.py` 的 `classify_auth_status`，Provider/Dashboard/Closeout/Prewarm 共用）：
+  - **需要人工登录**：认证状态为 `SSO_LOGIN_REQUIRED` / `AT_VERIFY_FAILED` / `OC_EXCHANGE_FAILED` /
+    `OC_NOT_CAPTURED` / `WAF_CHALLENGE_FAILED` / `LOGIN_RECOVERY_FAILED`，或 detail/customer recovery
+    真实返回 401 / `rspCode=3333` 时，武装持久暂停闩锁
+    `runtime\incremental_price_audit\customer_prewarm_auth_pause.json`（含 `.armed` 墓碑）并阻断本轮；
+    暂停按事件时间/凭证版本/业务日 fenced，旧事件或同瞬刻 `Z`/`+00:00` 不得重新暂停；事件时间
+    缺失/损坏时使用当前 UTC 安全回退并 fail-closed（绝不因时间戳或暂停文件异常放行），暂停创建
+    失败也阻断当前 pass，下一 Tick 重新尝试。
+  - **瞬时认证故障**：`AUTH_RETRY_FAILED` / `AUTH_REFRESH_DEADLINE_EXCEEDED` / `BROWSER_START_FAILED` /
+    `BROWSER_CONNECT_FAILED` / `CREDENTIAL_PUBLISH_FAILED` / `CURL_SYNC_FAILED` /
+    `CNNC_WAF_CONTEXT_STALE` / `CNNC_AUTH_REFRESH_IN_PROGRESS` 只通过进程内 `defer()` 停止当前 Tick 的
+    远程查询，**绝不**武装 durable 暂停；后续 Tick 会重新读取认证状态，恢复后自动继续扫描，无需人工
+    `resume()`。认证 provider 的 harvest deadline 也不再直接写 durable 暂停。
+  - 认证状态文件缺失、不可读或内容损坏：只阻断当前 Tick（不写 pause 文件/不覆盖原 state），下一次 Tick
+    重新读取；修复或初始化后自动继续。预爬自身始终不自动刷新认证、不从旧 cURL 初始化认证状态，也不打开浏览器；
+    本地 intake 和缓存刷新继续。`get_access_token(allow_bootstrap=False)` 只表示本次调用禁止 bootstrap，
+    不构成人工登录结论；只有持久化状态确认人工登录时才创建 durable 暂停。
+- 人工登录失效的持久暂停不会因为 `last_status` 字段被直接改写而自动解除；删除 pause JSON 也不会静默解除（墓碑 fail-closed）。
+  暂停闩锁按业务日失效（新业务日不再单凭旧日暂停阻断），但**旧业务日的暂停必须允许被当日新的认证失败重新武装**：
+  2026-12-13 前 `pause()` 对已暂停的旧闩锁直接返回 False，导致跨日后既不受旧暂停保护、又无法重新暂停，
+  预爬会用失效凭证每轮继续请求 CNNC；该 fail-open 已修复，当前日失败会覆盖旧日闩锁。
+  Token 发布/验证成功入口（Dashboard 人工重新登录、人工 cURL 刷新、preflight 从合法 cURL 或新门户
+  bootstrap、provider refresh、publish_manual_token 成功发布新 Token）会清除已有人工登录暂停标记；
+  下一次自然扫描恢复网络查询。失败或仅 `last_status` 字段变化不清除。不修改中核认证状态文件，也不清理已有浏览器 Profile。
 - dry-run 一行用法:`python scripts\customer_prewarm_scan.py --dry-run`(prewarm 状态与缓存写入全部落在
   `--sandbox-root`,默认 `<runtime_root>\prewarm_dry_run`)。dry-run 会先把生产共享缓存以只读快照
   (SQLite `mode=ro` + backup API,零写入生产)复制进 sandbox,当日 daily internet 成功行真实写入 sandbox
@@ -580,3 +699,43 @@ powershell -NoProfile -File scripts\unregister_incremental_price_audit_tasks.ps1
 
 随后按 `STEP_1_PRICE_AUDIT.md` 运行 legacy 全量流程。未完成的增量远端任务仍保留 durable identity；
 恢复增量前先 `status` / `doctor` 并完成精确对账，不能因回滚而盲目创建新任务。
+本轮发布的备份、严格版本一致性预检、代码-only 回滚与隔离演练见 [RELEASE_ROLLBACK.md](RELEASE_ROLLBACK.md)。
+
+## 2026-12-18 增量爬虫同 tick 提交（生产默认；替代 2026-12-17 跨 tick 聚合）
+
+- 生产 `run_runtime_command` 仍以 `crawl_submit_aggregation_enabled=True` 组合聚合能力；`TickConfig.crawl_submit_same_tick_only=True`（默认）表示**同 tick 提交**：每个 submit pass 立即把**当前全部就绪**（当前快照 + 全 run 未绑定 `PENDING/RETRYABLE_FAILED`）的 crawl 成员交给既有 planner 按 `(mall_key, mall_source_id, mall_name)` 分组、按 ≤100 切片并在**同一 tick 内**提交，不再为了凑满 100、低流量空闲或等待 max_wait 而跨 tick 保留。1000 行低流量与 10000 行高流量走同一规则，不再依赖 `low_flow_threshold=200` 区分。
+- 历史遗留 pending（旧版本 `pending_since` 已过、旧 `max_wait` 尚未到、`pending_since` 为 NULL 或来自旧聚合/budget 中断）在部署后的第一个 submit pass 立即放行，flush reason 记为 `historical_pending` / `age_unknown`；正常同 tick 放行记为 `same_tick`。旧跨 tick 策略仍可由调用方显式 `crawl_submit_same_tick_only=False` 启用（此时 `target/max_wait/cutoff_lead/low_flow` 才生效），仅用于容量实验/对照，不是生产默认。
+- **唯一允许的延迟是 tick 预算不足**：`_submit` 在入口/物化/放行任何阶段发现 `budget.can_start_heavy()` 为假时，把未提交成员留为 durable pending 并显式累计 `crawl_submit_deferred_budget_members` / `_passes` / `_intents`、`crawl_submit_defer_reason_budget_insufficient` 与 `crawl_submit_budget_stop_{before_planning,during_materialize,before_dispatch,during_dispatch}`（tick 在 `_submit` 之外因 `runtime_budget_seconds=0` 或 opening harvest 耗尽预算而提前返回时，只要存在 submit capability 也调用同一记录，不会把预算跳过显示为真实 0）；下一个预算充足的 tick 立即以 `historical_pending` 放行，不重复建单、不丢行。不存在预算充足时的“策略等待”；`crawl_submit_deferred_members`（旧策略等待计数）在该模式下为 0。
+- 可观测（latest tick 值，随 `update_daily_metrics` 写入 `daily_runs.metrics_json`）：`crawl_submit_flush_reason_<reason>`、`crawl_submit_historical_members`、`crawl_submit_wait_{rows,sum_ms,max_ms}`（`pending_since`→放行判定，覆盖规划/预算延迟）、`crawl_submit_active_aggregation_wait_{rows,sum_ms,max_ms}`（仅旧跨 tick 策略非 0；同 tick 为真实 0）、`crawl_submit_oldest_pending_age_seconds`、`crawl_submit_orphan_pending` / `crawl_submit_orphan_source_row_{missing,synthesized}`。逐行分布可用 `crawl_work.pending_since` → `remote_jobs.created_at` 派生（真实墙钟）。
+- 恢复/边界不变：每个 tick 照常 `ensure_crawl_work`（保存 `pending_since`、`source_row_json`；claim 同事务续租），放行前扫描**全部**未绑定 pending，而不只是当前快照计划；行消失或改链后的旧 pending 用 durable `source_row_json`/当前快照匹配/durable 列（旧 `legacy-v1`/`batch-url-v1`）恢复并立即放行，缺源快照的旧孤儿不再直接抛错阻断 tick，而是计数 `crawl_submit_orphan_source_row_*` 后重建；真正无法恢复的身份仍 fail-closed。同商城仍由既有 planner/adapter 切片 ≤100，绝不跨商城合并；`SUBMIT_UNKNOWN`、Priority、claim/recovery、DETAIL 频率/锁、模型 256、远端只读 ≤3 路等保护均不变。回归：`tests/test_crawl_same_tick_submit_20261218.py` 与 `tests/test_crawl_submit_aggregation.py`（后者固定 `crawl_submit_same_tick_only=False` 覆盖可选跨 tick 能力）。
+
+## 2026-12-21 二次独立复审整改（价格阻塞、范围归因、监控生命周期）
+
+- **范围归因**：`final.blocker_attribution` 由冻结必爬行业务行及其 `crawl_work.remote_job_id` 直接建立（jobs 含 `in_scope/affected_rows/blocked_rows/blocking_buckets/role`，manual 汇总含 `blocker_units/remote_job_count/affected_rows/pending_rows_blocked`）。`MANUAL_REQUIRED` 挂在未终态采集行上时，该行主桶是 `crawl_pending`（不是正常等待，更不是 `excluded_out_of_scope`），任务作为 `overlap_row` 显示且只去重一次；`final.pending` 不增加。缺少关联身份/旧状态没有逐任务归因时显示 `run_level_unattributed`/未知，不能按数量相等推断范围外。Dashboard 人工分组读取该权威合同；`scoped_manual_total` 计采集终态行 + 仅远端人工任务 + 与行阻塞重叠的人工任务补计（同一任务只一次），另显式给出人工任务数、影响业务行数、被阻塞 pending 行数、`final.pending`。
+- **正式收口与回收共用谓词**：所有调用 `remote_job_is_closed_by_linked_success`/旧名包装器均传实际 `remote_job` 和状态；`_backlog` 增列 `remote_intent/remote_invalid` 并使用 `finalize_remote_job_outcome`，drain/harvest/tick 对未提交 intent 仍归入既有的 `WAITING_REMOTE`（不返回 `DRAINED`，内部积压明确区分 `remote_intent`），对 invalid 给人工，不再返回完成态后仍被收口拦截。`RUNNING/SUBMITTED/EXPORTED` 的全成功价格不关闭远端任务，drain 必须继续 harvest；job-88 `MANUAL_REQUIRED` 仅在完整身份/价格证据下关闭价格门禁且不改历史 state。旧本地兜底例外仅保留原文验证过的三种状态并要求 `本地兜底:*` 成功证据。
+- **客户缺席豁免**：`effective_page_price_required()` 是唯一有效必爬范围：仅权威 `CUSTOMER_ABSENT_SKIPPED`（`CUSTOMER_NOT_FOUND`/旧 `LOOKUP_FAILED`、DETAIL SUCCESS 且无价）撤销页面价要求；真正缺价、接口失败、未知证据、正价与缺席矛盾均继续 required。正式 finalize、冻结状态 `crawl_unplanned`、缺价投影/`direct_reasons` 和 force expected 共用它，原始冻结行不重写。
+- **latest-tick 指标生命周期**：`_empty_counters()` 表示本轮完整快照。`update_daily_metrics` 收到完整 tick 快照时，在保留其他模块累计/配置/final 证据的前提下，整组清除上一轮缺席的 `crawl_submit_flush_reason_*`、`crawl_submit_budget_stop_*` 及条件写入的模型/读通道/本地兜底/prewarm 等本轮键；新轮无冲刷则 `flush_reason_detail=null`、不继承旧原因，存在字段的真实 0 仍显示 0，旧记录缺字段仍为未知；closeout `_accumulate` 的调用内累计不变。回归：`tests/test_monitoring_timings_20261218.py::test_latest_tick_dynamic_reasons_are_replaced_as_a_round_not_accumulated`。
+
+## 2026-12-22 R3 残余缺陷整改
+
+- **业务行数不是业务项数**：`final.blocker_attribution` 的 job `affected_rows/blocked_rows` 与 manual `affected_rows/blocked_rows/pending_rows_blocked` 按冻结 membership 的 `(membership_snapshot_id,row_ordinal)` 去重计数；同一 `audit_item_id` 的合法重复业务行分别计数，一个远端 job 仍只按 job_id 计一次，Detail/Model/crawl 结果复用与任务创建策略不变。回归：`tests/test_final_blocker_recovery_20261218.py::test_r3_duplicate_frozen_rows_one_manual_job_counts_every_business_row` 及 membership reuse/all-success/terminal-failure/two-jobs edge cases；历史 job86=17 行、job88 的 16 成功关闭、12-17 的 pending/缺价口径继续保留。
+- **POST 证据严格类型**：`remote_post_evidence_confirmed()` 是 job-88 `MANUAL_REQUIRED` 价格关闭、`COMPLETED` 收口、`RECOVERY_EXHAUSTED` 证据的共享判据；只接受 SQLite 原生整数 `1` 或 `DailyAuditStore` 历史 API 的 canonical `True`，拒绝 0/False、2/-1、浮点、文本及任意 truthy 外来值。`DailyAuditStore._row` 只把合法 0/1 映为 bool，其余损坏值经读 API 规范为 truthy 非 1 哨兵 `2`（不写回原 DB），原有 truthiness 保护继续保守且无关 `int()` 调用不崩溃；Dashboard 原始投影将非法值规范为未确认并附 `post_attempted_evidence_valid=false`，不写回原字段、不发任务。旧 `SUBMITTED/SUBMIT_UNKNOWN/MANUAL_REQUIRED` + `本地兜底:*` 例外保持独立；不把本地价格成功当远端对账。
+- **其它入口**：`_backlog`/drain 仍用同一 `finalize_remote_job_outcome`；非法证据的 `MANUAL_REQUIRED` 归人工、异常 `COMPLETED` 归 remote_invalid，不返回 DRAINED/不产生正式内存产物；`harvest-only`/tick 不回发或改写 job。`tests/test_final_blocker_recovery_20261218.py` 的 R3 POST/真实 build/status/Dashboard/backlog 回归为可执行契约。
+
+## 2026-12-22 R4 最终整改
+
+- **原始 POST 标记与领取原子性**：`classify_post_attempted()` 把读 API 的 canonical bool/raw SQLite int `0/1` 与损坏值分开；`claim_remote_submission` 只允许租约与 run 匹配、state=`SUBMIT_INTENT`、无既有 `remote_identity` 且原始 SQLite `typeof(post_attempted)='integer' AND post_attempted=0` 的记录，同一 `BEGIN IMMEDIATE` 内用同时校验 state/原始类型/0/空身份的原子 UPDATE，并确认恰好命中及回读持久化 integer `1` 后才返回可调用外部 `submit_crawl` 的 claim。重复/竞争领取只有一个赢家，失租或异常不调用外部边界；原始非法值经读 API 仍显 truthy 非 1 哨兵 `2`、不写回数据库。
+- **全部关联入口统一阻断**：释放只在 state 未发且无远端身份、原始 integer `1` 的已领取记录上原子退回 `0`，非法/`2`/已发未知不得清零；`supersede_unposted_prewarm_intent` 仅确认 canonical unset；prewarm probe、跨日/当日 redispatch、生命周期检查、人工 rebuild/resume、单笔/批量 reconcile、重启恢复、recovery 的 harvest/no_result/priority/wait_export 及正式收口均只按严格正向证据推进。非法或不确定的 `SUBMIT_INTENT` 作为 unfinished/不可领取保留诊断，不转新任务绕过、不伪造 `SUBMIT_UNKNOWN`/完成、不自动重发；合法 `0` 首次一次提交，合法 `1` 不再提交，`MANUAL_REQUIRED` 与异常 `COMPLETED` 原分类保留。
+- **回归契约**：`tests/test_r4_f1_post_attempted_recovery.py` 覆盖真实 Store+`_submit`、原始 `±0.5/2/-1/2.5/空串/bad/空值/布尔/文本` 读回类型、竞争/失租/重启、probe/redispatch/manual/recovery 全入口；`tests/test_r4_main_independent.py` 独立驱动真实 `_submit`、真实 prewarm probe 和 supersede，防只修展示或 helper。`tests/test_daily_audit_store.py`、`test_final_blocker_recovery_20261218.py`、`test_incremental_price_audit.py`、prewarm/recovery 相邻回归保持。
+## 2026-12-21 v1.3 十八点交接（隔离开发，未发布）
+
+- 持久文件是每个业务日的 `runtime/incremental_price_audit/<YYYY-MM-DD>/closeout_handoff.json`（`app/services/closeout_handoff.py::CloseoutHandoffStore`），按日隔离；`generation` 递增，状态 `PENDING`、`RUNNING`、`WAITING`、`BLOCKED`、`OUTCOME_UNKNOWN`、`DONE`。状态文件损坏返回 `CORRUPT`、不得宣告已排队/完成；短锁 `.closeout_handoff.lock` 只保护该元数据读改写。生产 writer 仍是原 `ProcessLock(incremental_price_audit.lock)`，任何时刻正式 writer ≤1。
+- 仅实际生产调度实例（计划任务传入 `-EnableRemoteWrites`、非 `-Preview`）在宿主调用 `scripts/closeout_handoff.py`；`shadow`、Preview、GET、普通人工 CLI 和普通收口 POST 都不能登记或消费生产意图。`claim_for_closeout` 是唯一生产消费入口，只接受获权调用的当前业务日、到期窗口/合法唤醒。
+- **路径一 IgnoreNew 临界跨点**：`run_incremental_price_audit_scheduled.ps1` 在 tick 子进程启动前用本次实参（BudgetSeconds 720、CloseoutBudgetSeconds 1680、HardTimeoutMinutes 32、ProcessExitGraceSeconds 30，不硬编码）重算宿主剩余/距 18:00/退出宽限/落盘余量；不足安全启动时写 `DEFER ... CRITICAL_BUDGET_DEFERRED`，足够才按缩短后的实际预算运行。子进程返回后宿主在退出前重新读取 `Get-Date`；若已跨 18:00 且属同一业务日，则补 `register-due --context post_tick_cross`，持久登记后在本宿主剩余预算内派发正常 closeout 子进程。没有 18:00 新进程也能接续；不能只靠另一个可能被 IgnoreNew 丢弃的进程写标记。
+- **路径二 18:00 已启动但撞 writer**：合法调度唤醒先登记/认领意图再启动 closeout 子进程；退出后 `finish_after_child` 读取正式 `FINALIZED` 验证与 OS writer 状态。仅 `exit 0 + OTHER_WRITER_ACTIVE` 可在宿主剩余预算内做至多 3 次有界 `HANDOFF_RETRY_LOCK_ONLY`，其他结果不自动重续业务写。`exit 0`、`SKIPPED_ALREADY_RUNNING`、`ALREADY_REGISTERED` 均不等于完成：只有 `verify_final_delivery` 为 `AVAILABLE` 且 `daily_runs.state=FINALIZED` 才写 `DONE`。人工阻塞/非零退出→`BLOCKED`；未知写结果/崩溃失联无法由 OS 锁或正式状态证明→`OUTCOME_UNKNOWN`，均不自动重试。手工/未知完成后若有权威正式表证据可只读对账为 DONE，不重写工作簿。
+- 正常每个 5 分钟合法唤醒（18:00–20:00 的 :00/:05/…/:55）和 20:35 兜底保留；宿主在每次合法唤醒可对持久 `WAITING` 做下一轮认领。20:36 后 `mark_opportunities_exhausted` 在锁内重读最新记录并按状态分支：仅 `PENDING/WAITING` 且无权威成品才转 `BLOCKED/AUTO_OPPORTUNITIES_EXHAUSTED`；已有 `BLOCKED`/`OUTCOME_UNKNOWN` 保留具体原因/最后结果/禁止重试提示，no-op 不重写；有效租约或无法证明锁已释放的 `RUNNING` 保持；仅租约确已过期、确认无 writer 且无权威成品才转 `OUTCOME_UNKNOWN`。不得跨日重放旧意图。机器停机或宿主被终止不能承诺即时接续，只保留后续合法唤醒恢复。
+- 与 Dashboard 的接口：`GET /dashboard/api/live` 的 `handoff` 字段只读回传状态/原因/代数/下一动作；详情规则见 Dashboard 手册。生产发布前未启用本交接，不修改已有计划任务注册参数。
+- fix01 以合法分钟判断自然唤醒，允许该分钟内存在秒和毫秒。跨点 tick 非零退出只登记待处理意图，保留原退出码。宿主有足够预算且准备启动子进程时才认领。每次重试重新认领，只有当前租约对应的子进程回执能更新结果，拒绝迟到回执。日志不记录租约值。
+- fix02 宿主每次调用交接 CLI 都显式携带启动时的业务日；跨午夜返回的子进程只结算原业务日，不创建或消费次日意图。20:35 最后机会的宿主在自身退出前以 `--final-attempt` 标记。fix03 的只读投影对 20:36 后 `PENDING/WAITING` 且无权威成品显示 `BLOCKED/AUTO_OPPORTUNITIES_EXHAUSTED` 与人工收口提示；过期且确认无 writer 的 `RUNNING` 只读派生 `OUTCOME_UNKNOWN/RUNNING_LEASE_EXPIRED_NO_AUTHORITATIVE_FINAL`，有效租约/活跃或不可信锁探测仍保持 `RUNNING`；不回写状态、不跨日重放，仍持有有效租约或 writer 的 RUNNING 保持运行态。
+- `DONE` 不是无条件终态展示：看板读取时用现有正式交付校验器重验 `FINALIZED`、冻结 ID、登记、清单摘要与实际工作簿。文件丢失、哈希不符或登记失效时，投影显示 `BLOCKED/DONE_FINAL_VERIFICATION_FAILED`，带 `delivery_reason_code`、原记录态 `DONE` 和禁止自动重做提示；显式 claim/register 同样拒绝并保持磁盘状态不变。修好后只通过人工核对/既有入口处理，不把重新生成当自动修复。
+- **fix03 状态与证据一致性**：`read_view`/`claim_for_closeout`/`finish_after_child`/`mark_opportunities_exhausted` 都基于最新 intent 状态；`finish` 仍在锁内校验当前租约，旧租约迟到回执只返回 `STALE_CHILD_RESULT`，不能改新任务/已终结证据。`DONE` 重验失败、`OUTCOME_UNKNOWN`、`BLOCKED` 重复调用均 no-op 且原文件逐字节不变；只有当前权威 `verify_final_delivery(fresh=True)` 可用时才按原协议对账 `DONE`，失败不得提示直接重做。缺失/损坏租约不当过期，OS writer 锁探针异常或不可信阴性一律保守视为仍可能活跃；过期无 writer 且无权威成品转 `OUTCOME_UNKNOWN/RUNNING_LEASE_EXPIRED_NO_AUTHORITATIVE_FINAL`，不伪造 `last_result`、不增加尝试次数。获取快照/交付验证的权威路径强制 fresh，不拿普通看板缓存替代当前证据。

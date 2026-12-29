@@ -14,6 +14,11 @@ from pathlib import Path
 from typing import Any
 
 from app.schemas.workflow import SaasSameProductApprovalItem
+from app.services.customer_match_attributes import (
+    attribute_evidence_is_verified,
+    collect_customer_attributes,
+    customer_attribute_cache_key,
+)
 
 
 THIRTY_PERCENT_RATIO = Decimal("1.30")
@@ -96,6 +101,7 @@ def _normalize_saas_list_row(raw: dict[str, Any]) -> dict[str, Any]:
         "materialCode": normalize_cell_str(raw.get("materialCode")),
         "materialDesc": normalize_cell_str(raw.get("materialDesc")),
         "quasiStandardCommodityCode": normalize_cell_str(raw.get("quasiStandardCommodityCode")),
+        "customerAttributes": collect_customer_attributes(raw),
     }
 
 
@@ -185,6 +191,7 @@ def build_customer_index(path: Path) -> dict[str, dict[str, Any]]:
 
 def customer_row(raw: dict[str, Any]) -> dict[str, Any]:
     return {
+        "customerAttributes": collect_customer_attributes(raw),
         "fourCategoryId": normalize_cell_str(raw.get("fourCategoryId")),
         "fourCategoryName": normalize_cell_str(raw.get("fourCategoryName")),
         "list_reference_price": parse_decimal(raw.get("referencePrice")),
@@ -226,6 +233,9 @@ def is_jd_link(url: str) -> bool:
 
 def build_record_payload(row: dict[str, Any]) -> dict[str, Any]:
     payload: dict[str, Any] = {
+        "customerAttributes": collect_customer_attributes(row),
+        "matchingPolicy": normalize_cell_str(row.get("matchingPolicy")) or "legacy",
+        "attributeStatus": normalize_cell_str(row.get("attributeStatus")),
         "vCommodityId": normalize_cell_str(row.get("vCommodityId")),
         "queryStr": normalize_cell_str(row.get("queryStr")) or normalize_cell_str(row.get("sassVCommodityName")),
         "skuId": normalize_cell_str(row.get("skuId")), "skuName": normalize_cell_str(row.get("skuName")),
@@ -238,10 +248,37 @@ def build_record_payload(row: dict[str, Any]) -> dict[str, Any]:
         value = parse_decimal(row.get(source))
         if value is not None:
             payload[target] = value
+    # The incremental finalize projects the authoritative crawl page price into
+    # ``__page_price_*`` row overlays (not into ``pageActualPrice``).  Carrying
+    # that projection into the record is what lets the audit narrative be
+    # recomputed in the same operation instead of keeping stale "缺少页面价格"
+    # text next to a fresh 成功 page price (recon R4 A-04).
+    if "pageActualPrice" not in payload:
+        overlay_status = normalize_cell_str(row.get("__page_price_status"))
+        overlay_value = parse_decimal(row.get("__page_price_value"))
+        if overlay_status in {"OK", "PRICE_IS_ZERO"} and overlay_value is not None:
+            payload["page_actual_price"] = overlay_value
+            payload["pagePriceStatus"] = overlay_status
+            payload["pagePriceSource"] = normalize_cell_str(
+                row.get("__page_price_source")
+            )
     return payload
 
 
 def extract_customer_price_from_detail(detail_payload: Any) -> dict[str, Any]:
+    result = _extract_customer_price_from_detail(detail_payload)
+    if isinstance(detail_payload, dict) and detail_payload.get("success") is not False and str(detail_payload.get("rspCode", "0000")) == "0000":
+        data = detail_payload.get("data")
+        sources = [data] if isinstance(data, dict) else []
+        rows = detail_payload.get("rows", data.get("rows", []) if isinstance(data, dict) else [])
+        if isinstance(rows, list):
+            sources.extend(r for r in rows if isinstance(r, dict))
+        if any("specs" in source or "materialSpecs" in source for source in sources):
+            result["customerAttributes"] = collect_customer_attributes(*sources)
+    return result
+
+
+def _extract_customer_price_from_detail(detail_payload: Any) -> dict[str, Any]:
     failed = {"customerPrice": None, "customerPriceStatus": "DETAIL_PARSE_FAILED", "customerPriceSource": "", "customerPriceWarning": "详情接口返回不是 JSON 对象，无法解析参考价", "customerPriceEvidence": ""}
     if not isinstance(detail_payload, dict):
         return failed
@@ -280,6 +317,18 @@ def build_records(rows: list[dict[str, Any]], enriched: list[dict[str, Any]]) ->
     records: list[SaasSameProductApprovalItem] = []
     for row, info in zip(rows, enriched):
         merged = dict(row)
+        if str(merged.get("matchingPolicy") or "").strip() not in {"", "legacy"}:
+            # The new policy may only use attributes proven by the Detail
+            # response; a list-level ``specs`` array is not evidence (second
+            # audit fix 2/3).  Unverified rows keep no attributes and carry the
+            # technical status so the model stage can skip them.
+            verified = attribute_evidence_is_verified(info)
+            merged["customerAttributes"] = (
+                collect_customer_attributes(row, info) if verified else []
+            )
+            merged["attributeStatus"] = str(info.get("attributeStatus") or "") if verified else "UNVERIFIED"
+        elif "customerAttributes" in info:
+            merged["customerAttributes"] = collect_customer_attributes(row, info)
         if info.get("customerPrice") is not None:
             merged["customerPrice"] = info["customerPrice"]
         records.append(SaasSameProductApprovalItem(**build_record_payload(merged)))
@@ -379,8 +428,30 @@ def snapshot_fingerprint(source_fingerprints: list[str]) -> str:
     return _fingerprint(list(source_fingerprints))
 
 
-def model_fingerprint(row: dict[str, Any], model: str, prompt_version: str, schema_version: str) -> str:
-    return _fingerprint({"title": [normalize_cell_str(row.get(key)) for key in ("queryStr", "skuName", "modelAuditResult", "isMatch")], "model": normalize_cell_str(model), "prompt_version": normalize_cell_str(prompt_version), "schema_version": normalize_cell_str(schema_version)})
+def model_fingerprint(
+    row: dict[str, Any],
+    model: str,
+    prompt_version: str,
+    schema_version: str,
+    *,
+    attributes_key: str | None = None,
+) -> str:
+    """Durable MODEL cache key.
+
+    ``attributes_key`` is passed only by the ``attributes_binary_v1`` path, so
+    the legacy key stays byte-identical to the production original (including
+    inputs without attributes) and a pre-deploy SUCCESS is still reusable
+    (audit fix 4).
+    """
+    payload: dict[str, Any] = {
+        "title": [normalize_cell_str(row.get(key)) for key in ("queryStr", "skuName", "modelAuditResult", "isMatch")],
+        "model": normalize_cell_str(model),
+        "prompt_version": normalize_cell_str(prompt_version),
+        "schema_version": normalize_cell_str(schema_version),
+    }
+    if attributes_key is not None:
+        payload["customerAttributes"] = attributes_key
+    return _fingerprint(payload)
 
 
 def detail_fingerprint(row: dict[str, Any], business_date: str, schema_version: str = "detail-v1") -> str:

@@ -34,6 +34,11 @@ from app.services.batch_zhaoshang_priority import (
     ensure_batch_priority,
 )
 from app.services.remote_diagnostics import sanitize_remote_diagnostic
+from app.services.page_price_semantics import (
+    POST_ATTEMPTED_BURNED,
+    POST_ATTEMPTED_UNSET,
+    classify_post_attempted,
+)
 
 PURPOSE_CUSTOMER_PREWARM = "customer-prewarm"
 BATCH_BACKEND_VERSION = "batch-url-v1"
@@ -301,14 +306,21 @@ def harvest_existing_customer_prewarm_batch_job(
         if pre_remote_guard is not None and not pre_remote_guard():
             return response("REMOTE_EXISTING_HARVEST_DEFERRED", remote_calls=0)
         state = str(job.get("state") or "")
-        if state == "SUBMIT_INTENT" and int(job.get("post_attempted") or 0) == 1:
-            store.mark_submit_unknown(
-                token,
-                int(remote_job_id),
-                "manual cross-day recovery after interrupted Batch POST claim",
-            )
-            job = store.get_remote_job(int(remote_job_id)) or job
-            state = str(job.get("state") or "")
+        if state == "SUBMIT_INTENT":
+            post_state = classify_post_attempted(job.get("post_attempted"))
+            if post_state == POST_ATTEMPTED_BURNED:
+                store.mark_submit_unknown(
+                    token,
+                    int(remote_job_id),
+                    "manual cross-day recovery after interrupted Batch POST claim",
+                )
+                job = store.get_remote_job(int(remote_job_id)) or job
+                state = str(job.get("state") or "")
+            elif post_state != POST_ATTEMPTED_UNSET:
+                # Invalid evidence is neither a live intent nor a proven
+                # interrupted claim.  Never mark it unknown/success or issue a
+                # remote harvest; leave it for manual review with zero calls.
+                return response("REMOTE_EXISTING_HARVEST_DEFERRED", remote_calls=0)
         if state == "SUBMIT_UNKNOWN" and int(job.get("recovery_attempts") or 0) >= threshold:
             return response("REMOTE_EXISTING_RECONCILE_DEAD", remote_calls=0)
         phase = "priority" if state == "PRIORITY_PENDING" else "harvest"

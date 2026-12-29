@@ -1091,8 +1091,10 @@ def test_boost_return_exception_false(tmp_path):
     finally:
         lock.release()
     assert result is False  # except 路径 → False
-    # 既有 except 行为不变:该路径从不增计数,只记 phase_error
-    assert summary["priority_unconfirmed"] == 0
+    # 9d7931e 起:except 路径也计入 priority_unconfirmed（诚实记账，异常同样
+    # 意味着提优未被确认），但仍只记 phase_error、不计 priority_boosted。
+    # 旧断言 0 是 9d7931e 之前的契约，该提交同时更新了 docstring 但漏改本测试。
+    assert summary["priority_unconfirmed"] == 1
     assert summary["priority_boosted"] == 0
     assert any("RuntimeError" in message for message in summary["phase_errors"])
 
