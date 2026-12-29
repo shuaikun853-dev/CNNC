@@ -754,7 +754,7 @@ def test_binary_model_fingerprint_binds_attributes_and_contract() -> None:
 def _temp_policy_dir() -> Path:
     import tempfile
 
-    root = Path(tempfile.mkdtemp(prefix="policy_", dir=r"E:\CodexData\temp"))
+    root = Path(tempfile.mkdtemp(prefix="policy_", dir=r"E:\_zcode_tmp"))
     return root
 
 
@@ -1094,3 +1094,25 @@ def test_binary_tick_keeps_model_budget_when_initial_harvest_is_slow(tmp_path, m
 
     assert calls == ["sku-1"]
     assert summary.counters["model_attempts"] == 1
+
+
+@pytest.fixture(autouse=True)
+def _selection_logic_uses_registered_shape(monkeypatch):
+    """Candidate-colour/selection tests predate fix06; authorization is covered in test_fix06_approval_gate."""
+
+    import hashlib
+    import scripts.approve_saas_audit_excel as approve_module
+    import scripts.reject_saas_audit_excel as reject_module
+    from app.services.formal_action_gate import RegisteredFormalWorkbook
+    from openpyxl import load_workbook
+
+    def fake(path, action, runtime_root=None):
+        data = Path(path).read_bytes()
+        workbook = load_workbook(path, data_only=True, read_only=False)
+        return RegisteredFormalWorkbook(
+            Path(path), data, hashlib.sha256(data).hexdigest(), workbook,
+            {"kind": "test_stub_only"},
+        )
+
+    monkeypatch.setattr(approve_module, "require_registered_formal_action_workbook", fake)
+    monkeypatch.setattr(reject_module, "require_registered_formal_action_workbook", fake)

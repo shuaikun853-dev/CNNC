@@ -280,7 +280,7 @@ def dashboard_delivery_download(
     business_date = date or _today()
     if not _valid_business_date(business_date):
         raise HTTPException(status_code=400, detail={"error_code": "BAD_BUSINESS_DATE"})
-    if delivery_kind not in {"formal", "snapshot"} or len(delivery_id) > 80:
+    if delivery_kind not in {"formal", "snapshot", "early", "early_closeout"} or len(delivery_id) > 80:
         raise HTTPException(status_code=404, detail={"error_code": "DELIVERY_NOT_FOUND"})
     from app.services.audit_deliveries import load_delivery_bytes
     try:
@@ -292,11 +292,12 @@ def dashboard_delivery_download(
             "error_code": "DELIVERY_UNAVAILABLE",
             "reason_code": str(verified.get("reason_code") or "UNAVAILABLE"),
         })
-    filename = (
-        f"CNNC_formal_{business_date.replace('-', '')}.xlsx"
-        if delivery_kind == "formal"
-        else f"CNNC_snapshot_{business_date.replace('-', '')}.xlsx"
-    )
+    if delivery_kind == "formal":
+        filename = f"CNNC_formal_{business_date.replace('-', '')}.xlsx"
+    elif delivery_kind in {"early", "early_closeout"}:
+        filename = f"CNNC_early_{business_date.replace('-', '')}.xlsx"
+    else:
+        filename = f"CNNC_snapshot_{business_date.replace('-', '')}.xlsx"
     return Response(
         content=data,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -364,6 +365,13 @@ class _InstantExportBody(BaseModel):
     business_date: str | None = None
     idempotency_key: str = Field(min_length=1, max_length=200)
     snapshot_requested: bool = False
+
+
+class _EarlyExportBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    business_date: str | None = None
+    idempotency_key: str = Field(min_length=1, max_length=200)
+    early_export_requested: bool = False
 
 
 class _LoginStartBody(BaseModel):
@@ -499,62 +507,114 @@ def dashboard_action_closeout(request: Request, body: _CloseoutBody | None = Non
     # production-writing task after this UI has switched to instant snapshots.
     raise HTTPException(status_code=409, detail={
         "error_code": "CLOSEOUT_UI_UPDATE_REQUIRED",
-        "message": "请刷新 Dashboard 后使用“立即出表（当前快照）”；强制收口与运维 CLI 保留原入口",
+        "message": "请刷新 Dashboard 后使用“临时提前出表”；强制收口与运维 CLI 保留原入口",
     })
+
+
+def _run_early_export(business_date: str, idempotency_key: str) -> JSONResponse:
+    if business_date != _today():
+        raise HTTPException(status_code=400, detail={
+            "error_code": "ONLY_TODAY_ALLOWED",
+            "message": "临时提前出表只接受上海今天",
+        })
+    from app.services.early_audit_export import (
+        EarlyExportError, create_early_closeout_export,
+    )
+    from app.services.read_only_audit_source import ReadOnlyAuditSourceError
+    from app.services.audit_deliveries import verify_early_closeout_delivery
+    from app.services.incremental_audit_runtime import DEFAULT_RUNTIME_ROOT
+    try:
+        result = create_early_closeout_export(
+            business_date=business_date,
+            runtime_root=DEFAULT_RUNTIME_ROOT,
+            idempotency_key=idempotency_key,
+            timeout_seconds=9.5,
+        )
+    except (EarlyExportError, ReadOnlyAuditSourceError) as exc:
+        return JSONResponse(
+            {"ok": False, "error_code": exc.code, "message": str(exc)},
+            status_code=int(exc.status), headers=_NO_STORE,
+        )
+    record = result.get("record") or {}
+    export_id = str(result.get("export_id") or "")
+    download_url = str(result.get("download_url") or "")
+    if (
+        not export_id
+        or not download_url.startswith("/dashboard/api/deliveries/early/")
+        or result.get("delivery_kind") != "early_closeout"
+        or not isinstance(result.get("counts"), dict)
+        or not result.get("workbook_sha256")
+    ):
+        return JSONResponse(
+            {"ok": False, "error_code": "EARLY_EXPORT_INVALID_RESULT"},
+            status_code=503,
+            headers=_NO_STORE,
+        )
+    try:
+        verified = verify_early_closeout_delivery(
+            export_id, business_date, DEFAULT_RUNTIME_ROOT, fresh=True
+        )
+    except Exception:  # noqa: BLE001
+        verified = {}
+    if (
+        not verified.get("available")
+        or str(verified.get("workbook_sha256") or "") != str(result.get("workbook_sha256"))
+    ):
+        return JSONResponse(
+            {"ok": False, "error_code": "EARLY_EXPORT_NOT_VERIFIED"},
+            status_code=503,
+            headers=_NO_STORE,
+        )
+    return JSONResponse(
+        {
+            "ok": True,
+            "delivery_kind": "early_closeout",
+            "delivery_format": "early_closeout_v1",
+            "export_id": export_id,
+            "business_date": result["business_date"],
+            "reused": bool(result.get("reused")),
+            "download_url": download_url,
+            "counts": dict(result["counts"]),
+            "row_count": result.get("row_count", record.get("row_count")),
+            "workbook_sha256": result["workbook_sha256"],
+            "completed_at": record.get("completed_at"),
+            "attention": "临时提前出表",
+        },
+        status_code=200, headers=_NO_STORE,
+    )
+
+
+@router.post("/api/early-exports")
+def dashboard_early_export(
+    request: Request, body: _EarlyExportBody
+) -> JSONResponse:
+    """Synchronous controlled early closeout export; only a verified 200 succeeds."""
+
+    _guard_operator_action(request, "early-export")
+    if not body.early_export_requested:
+        raise HTTPException(status_code=400, detail={
+            "error_code": "EARLY_EXPORT_INTENT_REQUIRED",
+            "message": "必须显式请求临时提前出表",
+        })
+    business_date = body.business_date or _today()
+    if not _valid_business_date(business_date):
+        raise HTTPException(status_code=400, detail={"error_code": "BAD_BUSINESS_DATE"})
+    return _run_early_export(business_date, body.idempotency_key)
 
 
 @router.post("/api/instant-exports")
 def dashboard_instant_export(
     request: Request, body: _InstantExportBody
 ) -> JSONResponse:
-    """Synchronous controlled snapshot export; 202 is never success."""
+    """Old-tab compatibility adapter: always invokes the new early export."""
 
     _guard_operator_action(request, "instant-export")
-    if not body.snapshot_requested:
-        raise HTTPException(status_code=400, detail={
-            "error_code": "SNAPSHOT_INTENT_REQUIRED",
-            "message": "必须显式请求当前结果快照",
-        })
     business_date = body.business_date or _today()
     if not _valid_business_date(business_date):
         raise HTTPException(status_code=400, detail={"error_code": "BAD_BUSINESS_DATE"})
-    if business_date != _today():
-        raise HTTPException(status_code=400, detail={
-            "error_code": "ONLY_TODAY_ALLOWED",
-            "message": "立即出表只接受上海今天",
-        })
-    from app.services.instant_audit_export import (
-        InstantExportError, create_instant_snapshot_export,
-    )
-    from app.services.incremental_audit_runtime import DEFAULT_RUNTIME_ROOT
-    try:
-        result = create_instant_snapshot_export(
-            business_date=business_date,
-            runtime_root=DEFAULT_RUNTIME_ROOT,
-            idempotency_key=body.idempotency_key,
-            timeout_seconds=9.5,
-        )
-    except InstantExportError as exc:
-        return JSONResponse(
-            {"ok": False, "error_code": exc.code, "message": str(exc)},
-            status_code=int(exc.status), headers=_NO_STORE,
-        )
-    record = result.get("record") or {}
-    return JSONResponse(
-        {
-            "ok": True,
-            "export_id": result["export_id"],
-            "business_date": result["business_date"],
-            "reused": bool(result.get("reused")),
-            "download_url": result["download_url"],
-            "row_count": record.get("row_count"),
-            "completed_count": record.get("completed_count"),
-            "incomplete_count": record.get("incomplete_count"),
-            "workbook_sha256": record.get("workbook_sha256"),
-            "attention": "当前快照 · 不可审批",
-        },
-        status_code=200, headers=_NO_STORE,
-    )
+    # ``snapshot_requested`` is deliberately ignored: both true and false route
+    # to the new early closeout implementation and only return its new URL.
+    return _run_early_export(business_date, body.idempotency_key)
 
 
 @router.post("/api/actions/force-closeout")

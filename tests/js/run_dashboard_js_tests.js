@@ -45,11 +45,12 @@ const path = require("path");
 // R2 Case 22:renderCnncAuth 前端测试需要的最小 document stub,必须在 require
 // app.js 之前设置。按选择器缓存同一假元素(测试要断言 renderCnncAuth 写入的
 // display),未知选择器返回 null;其他测试不用 document,不受影响。
-// 2026-09-02:#closeout-btn 返回可变按钮对象(updateCloseoutUI 两态断言)。
+// fix06: the visible #closeout-btn is removed; #force-closeout-btn is the
+// mutable button object whose four independent states remain under test.
 // 2026-09-10:#cnnc-auth-login 初始 style 为空(index.html 不再 display:none,
 // 重新登录入口常驻);#cnnc-auth 返回可变 details 对象(自动展开断言)。
 const cnncFakeElements = new Map();
-const cnncKnownSelectors = new Set(["#cnnc-auth", "#cnnc-auth-chips", "#cnnc-auth-meta", "#cnnc-auth-login", "#closeout-btn", "#force-closeout-btn", "#local-fallback-counts", "#local-fallback-reasons", "#local-fallback-sites", "#local-fallback-links"]);
+const cnncKnownSelectors = new Set(["#cnnc-auth", "#cnnc-auth-chips", "#cnnc-auth-meta", "#cnnc-auth-login", "#force-closeout-btn", "#local-fallback-counts", "#local-fallback-reasons", "#local-fallback-sites", "#local-fallback-links"]);
 global.document = {
   addEventListener() {},
   querySelector(sel) {
@@ -59,8 +60,8 @@ global.document = {
         ? { style: {} }
         : sel === "#cnnc-auth"
           ? { open: false }
-          : sel === "#closeout-btn" || sel === "#force-closeout-btn"
-            ? { textContent: "立即收口", disabled: false, dataset: {}, style: {} }
+          : sel === "#force-closeout-btn"
+            ? { textContent: "强制收口", disabled: false, dataset: {}, style: {} }
             : { textContent: "" });
     }
     return cnncFakeElements.get(sel);
@@ -71,6 +72,7 @@ const { createPollController, createSaasFlowPoller, safeProgressText, sfPartialN
         sfTreeHtml, sfGrowthText, sfCoverageText, jobProgressCell, progressDetail, outputDisplayName,
         drawerActionAvailability,
         createActionClient, actionOutcomeText, renderCnncAuth, cnncAuthView, cnncStatusText,
+        isValidEarlyDownloadUrl, earlyExportSucceeded,
         cnncLoginNoticeText, cnncCurlRefreshNoticeText,
         createLiveSyncController, liveFactsView, sfDelayMs,
         fmtShanghaiDateTime, createCnncAuthFetcher, computeCloseoutBackendRunning,
@@ -1033,6 +1035,40 @@ async function test_action_client_headers() {
         seen && seen.headers["Content-Type"] === "application/json", JSON.stringify(seen && seen.headers));
 }
 
+async function test_fix06_action_client_refresh_with_status_and_early_guard() {
+  const queued = [
+    { status: 200, json: { ok: true, download_url: "/dashboard/api/deliveries/early/exp_" + "a".repeat(32) + "?date=2026-12-21" } },
+    { status: 202, json: { ok: true, download_url: "/dashboard/api/deliveries/early/exp_" + "a".repeat(32) + "?date=2026-12-21" } },
+    { status: 200, json: { ok: true, download_url: "/dashboard/api/deliveries/early/../bad?date=2026-12-21" } },
+    { status: 200, json: { ok: false, download_url: "/dashboard/api/deliveries/early/exp_" + "a".repeat(32) + "?date=2026-12-21" } },
+  ];
+  const client = createActionClient(Object.assign({
+    token: "t", fetchJson: async () => queued.shift(),
+  }, immediateTimers()));
+  const ok200 = await client.refreshWithStatus("/dashboard/api/early-exports", {});
+  const fake202 = await client.refreshWithStatus("/dashboard/api/early-exports", {});
+  const badUrl = await client.refreshWithStatus("/dashboard/api/early-exports", {});
+  const okFalse = await client.refreshWithStatus("/dashboard/api/early-exports", {});
+  check("fix06 refreshWithStatus keeps 200 status and JSON",
+    ok200.status === 200 && ok200.ok === true && ok200.json.ok === true);
+  check("fix06 early export success requires HTTP 200 only", earlyExportSucceeded(ok200) === true);
+  check("fix06 202 fake success never succeeds or downloads",
+    fake202.status === 202 && fake202.json.ok === true && earlyExportSucceeded(fake202) === false);
+  check("fix06 missing/unsafe download URL fails success guard",
+    earlyExportSucceeded(badUrl) === false && earlyExportSucceeded({ status: 200, json: { ok: true } }) === false);
+  check("fix06 ok:false fails success guard", earlyExportSucceeded(okFalse) === false);
+  check("fix06 controlled early URL validator rejects old/other namespace",
+    !isValidEarlyDownloadUrl("/dashboard/api/deliveries/snapshot/exp_" + "a".repeat(32) + "?date=2026-12-21") &&
+    isValidEarlyDownloadUrl("/dashboard/api/deliveries/early/exp_" + "a".repeat(32) + "?date=2026-12-21"));
+  let oldRefreshCalls = 0;
+  const oldClient = createActionClient(Object.assign({
+    token: "t", fetchJson: async () => { oldRefreshCalls += 1; return { status: 202, json: { ok: true } }; },
+  }, immediateTimers()));
+  const oldBody = await oldClient.refresh("/old/caller", {});
+  check("fix06 old refresh() caller behavior is unchanged (2xx returns body)",
+    oldRefreshCalls === 1 && oldBody.ok === true && oldBody.status === undefined);
+}
+
 function test_action_outcome_text() {
   check("OPS TEXT REEXPORT_COMPLETED 含条数",
         actionOutcomeText("re-export", { status: "SUCCEEDED", outcome: { outcome: "REEXPORT_COMPLETED", validated: 18 } })
@@ -1479,12 +1515,15 @@ function test_closeout_running_seam() {
 
   // 按钮两态(updateCloseoutUI 幂等;权威状态经测试 seam 驱动,与生产同源;
   // seen 缺省 true——旧式只关心 running 的断言不必每次都传)
-  const btn = global.document.querySelector("#closeout-btn");
-  _setCloseoutStateForTest({ actionInFlight: false, backendRunning: false });
+  check("fix06 visible closeout button is absent from the DOM contract",
+        global.document.querySelector("#closeout-btn") === null);
+  const btn = global.document.querySelector("#force-closeout-btn");
+  _setCloseoutStateForTest({ actionInFlight: false, backendRunning: false,
+    finalStatus: { frozen: true, finalized: false, missing_page_price_rows: 0, force_closeout_limit: 20 } });
   btn.disabled = false; btn.textContent = "立即收口";
   updateCloseoutUI();
-  check("CLOSE 空闲态:按钮 enabled+立即收口",
-        btn.disabled === false && btn.textContent === "立即收口",
+  check("CLOSE 空闲态:强制收口按钮 enabled+强制收口",
+        btn.disabled === false && btn.textContent === "强制收口",
         btn.disabled + "/" + btn.textContent);
   _setCloseoutStateForTest({ actionInFlight: true, backendRunning: false });
   updateCloseoutUI();
@@ -1503,8 +1542,8 @@ function test_closeout_running_seam() {
         btn.disabled + "/" + btn.textContent);
   _setCloseoutStateForTest({ actionInFlight: false, backendRunning: false });
   updateCloseoutUI();
-  check("CLOSE 终态后恢复:enabled+立即收口",
-        btn.disabled === false && btn.textContent === "立即收口",
+  check("CLOSE 终态后恢复:enabled+强制收口",
+        btn.disabled === false && btn.textContent === "强制收口",
         btn.disabled + "/" + btn.textContent);
   _setCloseoutStateForTest({ actionInFlight: false, backendRunning: false });
 }
@@ -1541,7 +1580,10 @@ function test_closeout_r2_round2() {
         isCloseoutWriter(null) === false && isCloseoutWriter(undefined) === false);
 
   // ---- P1-2:closeoutWriterRunning 并入 closeoutUIRunning(经 seam + updateCloseoutUI) ----
-  const btn = global.document.querySelector("#closeout-btn");
+  const btn = global.document.querySelector("#force-closeout-btn");
+  _setCloseoutStateForTest({
+    finalStatus: { frozen: true, finalized: false, missing_page_price_rows: 0, force_closeout_limit: 20 },
+  });
   // a. scheduler closeout(writer 权威)持锁:即使 action 权威为空也必须"收口中…"
   _setCloseoutStateForTest({ writerRunning: true, actionInFlight: false, backendRunning: false });
   btn.disabled = false; btn.textContent = "立即收口";
@@ -1552,8 +1594,8 @@ function test_closeout_r2_round2() {
   // b. 普通 tick 持锁:不得误判收口中
   _setCloseoutStateForTest({ writerRunning: false });
   updateCloseoutUI();
-  check("R2R2 普通 tick(writerRunning=false)→ enabled+立即收口(不误判收口中)",
-        btn.disabled === false && btn.textContent === "立即收口",
+  check("R2R2 普通 tick(writerRunning=false)→ enabled+强制收口(不误判收口中)",
+        btn.disabled === false && btn.textContent === "强制收口",
         btn.disabled + "/" + btn.textContent);
   // c. Dashboard action 内存丢失(进程重启)但 writer closeout 持锁:仍禁用
   _setCloseoutStateForTest({ writerRunning: true, backendRunning: false, actionInFlight: false });
@@ -1582,8 +1624,8 @@ function test_closeout_r2_round2() {
         btn.disabled + "/" + btn.textContent);
   _setCloseoutStateForTest({ summarySeen: true, actionsSeen: true });
   updateCloseoutUI();
-  check("R2R2 双侧 settle 且无 running → enabled+立即收口",
-        btn.disabled === false && btn.textContent === "立即收口",
+  check("R2R2 双侧 settle 且无 running → enabled+强制收口",
+        btn.disabled === false && btn.textContent === "强制收口",
         btn.disabled + "/" + btn.textContent);
   _setCloseoutStateForTest({ summarySeen: false, actionsSeen: false });
   updateCloseoutUI();
@@ -1605,10 +1647,11 @@ function test_closeout_r2_round2() {
   const fs = require("fs");
   const html = fs.readFileSync(
     path.join(__dirname, "..", "..", "app", "static", "dashboard", "index.html"), "utf-8");
-  check("R2R2 index.html closeout-btn 初始 disabled",
-        html.includes('id="closeout-btn" disabled'), "missing disabled attr");
-  check("R2R2 index.html closeout-btn 初始文案 检查收口状态…",
-        html.includes("检查收口状态…"), "missing initial text");
+  check("R2R2/fix06 index.html closeout-btn entirely removed",
+        !html.includes('id="closeout-btn"') && !html.includes("立即收口"), "old button residue");
+  check("fix06 index.html early export copy",
+        html.includes('id="instant-export-btn"') && html.includes("临时提前出表") &&
+        html.includes("下载临时提前出表") && !html.includes("当前快照"), "missing early copy");
   check("FORCE index.html 有强制收口按钮和业务缺价计数",
         html.includes('id="force-closeout-btn"') &&
         html.includes('id="missing-page-price-count"') &&
@@ -1662,7 +1705,10 @@ function test_dashboard_business_date_routing() {
 // R3 P2-1(2026-09-03):opsUnavailable 最高优先级——operator-context 引导失败时
 // 按钮必须 disabled"操作台不可用",不得出现可点"立即收口"。
 function test_closeout_r3_ops_unavailable() {
-  const btn = global.document.querySelector("#closeout-btn");
+  const btn = global.document.querySelector("#force-closeout-btn");
+  _setCloseoutStateForTest({
+    finalStatus: { frozen: true, finalized: false, missing_page_price_rows: 0, force_closeout_limit: 20 },
+  });
   // bootstrapOperatorContext 失败(#closeout-status 已写"操作台不可用"):按钮同步。
   _setCloseoutStateForTest({ opsUnavailable: true, summarySeen: true, actionsSeen: true });
   btn.disabled = false; btn.textContent = "立即收口";
@@ -1685,8 +1731,8 @@ function test_closeout_r3_ops_unavailable() {
         btn.disabled + "/" + btn.textContent);
   _setCloseoutStateForTest({});   // seen 缺省 true
   updateCloseoutUI();
-  check("R3 回归 空状态(seen 缺省 true)→ enabled+立即收口",
-        btn.disabled === false && btn.textContent === "立即收口",
+  check("R3 回归 空状态(seen 缺省 true)→ enabled+强制收口",
+        btn.disabled === false && btn.textContent === "强制收口",
         btn.disabled + "/" + btn.textContent);
   // 结束前复位 seam
   _setCloseoutStateForTest({});
@@ -1947,9 +1993,10 @@ function test_live_facts_same_evidence_and_invalid_removes_alert() {
   const ok = liveFactsView(payload, { invalid: false });
   check("LIVE fact view: count and prompt come from same payload",
     ok.growthText === payload.growth_watch.text && ok.detail.includes("101") && ok.detail.includes("88") && ok.tone === "warn");
-  check("LIVE fact view: formal and snapshot links are separate controlled IDs",
-    ok.finalUrl.includes("/deliveries/formal/final_abc") && ok.snapshotUrl.includes("/deliveries/snapshot/exp_") &&
-    ok.finalUrl !== ok.snapshotUrl && ok.filesText.includes("forced") && ok.filesText.includes("CWX"));
+  check("LIVE fact view: formal and early links are separate controlled IDs",
+    ok.finalUrl.includes("/deliveries/formal/final_abc") && ok.snapshotUrl.includes("/deliveries/early/exp_") &&
+    ok.finalUrl !== ok.snapshotUrl && ok.filesText.includes("forced") && ok.filesText.includes("CWX") &&
+    ok.filesText.includes("临时提前出表"));
   const stale = liveFactsView(payload, { invalid: true });
   check("LIVE fact view: connection failure invalidates alert and keeps last facts labeled stale",
     stale.tone === "stale" && stale.growthText.includes("数据已过期") && !stale.growthText.includes("15 分钟") &&
@@ -2213,6 +2260,7 @@ async function test_sf_remaining_ttl_schedules_about_three_seconds() {
   await test_action_client_post_dedup_and_poll();
   await test_action_client_error_and_timeout();
   await test_action_client_headers();
+  await test_fix06_action_client_refresh_with_status_and_early_guard();
   test_action_outcome_text();
   test_r2_case22_login_required_covers_recovery_failure();
   test_cnnc_auth_view_seam();

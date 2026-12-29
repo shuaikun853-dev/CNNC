@@ -18,6 +18,7 @@ from app.services import audit_deliveries
 from app.services.audit_deliveries import (
     load_delivery_bytes,
     verify_final_delivery,
+    verify_early_closeout_delivery,
     verify_snapshot_delivery,
 )
 from app.services.daily_audit_store import DailyAuditStore, ProcessLock
@@ -27,7 +28,7 @@ from app.services.incremental_audit_materializer import (
     LegacyWorkbookMaterializer,
 )
 from app.services.incremental_audit_runtime import runtime_paths
-from app.services.instant_audit_export import create_instant_snapshot_export
+from app.services.early_audit_export import create_early_closeout_export
 from scripts.audit_saas_excel_file import SAAS_PENDING_HEADERS
 
 
@@ -202,13 +203,13 @@ def test_formal_delivery_requires_finalized_manifest_hash_and_same_bytes(tmp_pat
 
 def test_snapshot_registered_independently_and_download_rehashes_same_bytes(tmp_path):
     root, store = _build_series(tmp_path, [(_now("17:12:00"), 100)])
-    result = create_instant_snapshot_export(
+    result = create_early_closeout_export(
         business_date=DAY, runtime_root=root, idempotency_key="live-snap", now=_now("17:13:00")
     )
     sid = result["export_id"]
-    verified = verify_snapshot_delivery(sid, DAY, root)
+    verified = verify_early_closeout_delivery(sid, DAY, root)
     assert verified["available"] is True
-    data, check = load_delivery_bytes("snapshot", sid, DAY, root)
+    data, check = load_delivery_bytes("early", sid, DAY, root)
     record = result["record"]
     path = runtime_paths(DAY, root).run_dir / record["workbook_relative_path"]
     assert data == path.read_bytes()
@@ -218,8 +219,8 @@ def test_snapshot_registered_independently_and_download_rehashes_same_bytes(tmp_
     raw = bytearray(data)
     raw[len(raw) // 2] ^= 0x01
     path.write_bytes(bytes(raw))
-    assert verify_snapshot_delivery(sid, DAY, root)["reason_code"] == "SNAPSHOT_WORKBOOK_HASH_MISMATCH"
-    assert load_delivery_bytes("snapshot", sid, DAY, root)[0] is None
+    assert verify_early_closeout_delivery(sid, DAY, root)["reason_code"] == "EARLY_WORKBOOK_HASH_MISMATCH"
+    assert load_delivery_bytes("early", sid, DAY, root)[0] is None
 
 
 def test_live_api_validates_date_and_is_no_store(monkeypatch):

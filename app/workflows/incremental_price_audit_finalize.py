@@ -39,6 +39,16 @@ from app.services.daily_audit_store import (
     LeaseUnavailable,
     ProcessLock,
 )
+from app.services.closeout_projection import (
+    ProjectionBlocked,
+    accumulate_customer_price_state as _shared_accumulate_customer_price_state,
+    apply_failed_customer_link_projection as _shared_apply_failed_customer_link_projection,
+    build_formal_response,
+    classify_projection_rows,
+    detail_failure as _shared_detail_failure,
+    model_key as _shared_model_key,
+    project_customer_absent_results as _shared_project_customer_absent_results,
+)
 from app.services.incremental_audit_materializer import (
     FrozenAuditArtifact,
     LegacyWorkbookMaterializer,
@@ -606,17 +616,7 @@ def _stage_maps(store: DailyAuditStore, token: LeaseToken) -> tuple[dict[int, Ma
 
 def _model_key(row: Mapping[str, Any]) -> tuple[str, ...]:
     """Model evidence key: the legacy shape must stay the production original."""
-    base = tuple(
-        normalize_cell_str(row.get(name))
-        for name in ("queryStr", "skuName", "modelAuditResult", "isMatch")
-    )
-    policy = normalize_cell_str(row.get("matchingPolicy")) or LEGACY_POLICY_VERSION
-    if policy == LEGACY_POLICY_VERSION:
-        return base
-    return base + (
-        customer_attribute_cache_key(collect_customer_attributes(row)),
-        policy,
-    )
+    return _shared_model_key(row)
 
 
 #: Marker keys the orchestrator writes onto a *successful* model result from
@@ -657,18 +657,7 @@ def _detail_failure(error_text: object) -> dict[str, Any]:
     NOT_FOUND instead of being downgraded to a transport failure.  Text without
     the prefix keeps the historical DETAIL_REQUEST_FAILED fallback.
     """
-    text = normalize_cell_str(error_text)
-    status, warning = decode_business_error(text)
-    if not status:
-        status = "DETAIL_REQUEST_FAILED"
-        warning = sanitize_customer_price_text(text) or "ExternalError"
-    return {
-        "customerPrice": None,
-        "customerPriceStatus": status,
-        "customerPriceSource": "",
-        "customerPriceWarning": f"增量详情阶段失败：{warning}",
-        "customerPriceEvidence": "",
-    }
+    return _shared_detail_failure(error_text)
 
 
 def _accumulate_customer_price_state(counts: dict[str, int], state: CustomerPriceBusinessState) -> None:
@@ -679,16 +668,7 @@ def _accumulate_customer_price_state(counts: dict[str, int], state: CustomerPric
     customer query succeeded, documentId absent) is a non-blocking skip kept
     only for observability.
     """
-    if state.key in {"PENDING", "RETRYING"}:
-        counts["customer_price_pending"] += 1
-    elif state.key in {"MISSING", "MISSING_PROVEN"}:
-        counts["customer_price_missing"] += 1
-    elif state.key == "FAILED":
-        counts["customer_price_failed"] += 1
-    elif state.key == "INVALID":
-        counts["customer_price_invalid"] += 1
-    elif state.key == CUSTOMER_ABSENT_SKIPPED:
-        counts["customer_absent_skipped"] += 1
+    _shared_accumulate_customer_price_state(counts, state)
 
 
 # Final reason for a projected customer-absent row: the round's authoritative
@@ -704,91 +684,11 @@ def _project_customer_absent_results(
     enriched: list[dict[str, Any]],
     model_skipped_ordinals: set[int],
 ) -> SaasSameProductApprovalAuditResponse:
-    """Final projection of customer-absent rows onto the frozen audit response.
+    """Compatibility name for the shared read-only projection."""
 
-    work_01's generic rules only see ``customerPrice=None`` and therefore report
-    CUSTOMER_PRICE_MISSING / MANUAL_CHECK for CUSTOMER_ABSENT_SKIPPED rows, and
-    ``enforce_saas_audit_recommendation_only`` force-flags every row
-    ``needs_human_approval=True``.  Running here — after that enforce — makes
-    this the final word on the finalize artifact: rows whose durable evidence
-    classifies as CUSTOMER_ABSENT_SKIPPED (authoritative snapshot query
-    succeeded, documentId absent; legacy LOOKUP_FAILED evidence classifies
-    identically) are rewritten to an explicit non-blocking NO_ACTION record
-    with their real persisted customer evidence appended, and the affected
-    summary counters are recomputed from the projected results.  Every other
-    row, summary key, and the frozen evidence in state storage stay untouched.
-
-    Fail-closed: ``record_results`` / ``price_states`` / ``enriched`` must align
-    1:1 (record_results order is the frozen row order by construction) — any
-    misalignment raises instead of guessing which row is absent.
-    """
-    record_results = audit_response.record_results
-    if not (len(record_results) == len(price_states) == len(enriched)):
-        raise ValueError(
-            "customer-absent projection requires 1:1 alignment: "
-            f"record_results={len(record_results)} "
-            f"price_states={len(price_states)} enriched={len(enriched)}"
-        )
-    projected: list[SaasSameProductApprovalAuditResult] = []
-    touched_groups: set[str] = set()
-    for ordinal, (result, price_state, info) in enumerate(zip(record_results, price_states, enriched)):
-        if price_state.key != CUSTOMER_ABSENT_SKIPPED:
-            projected.append(result)
-            continue
-        touched_groups.add(result.vCommodityId)
-        evidence = list(result.evidence)
-        for key in ("customerPriceStatus", "customerPriceWarning", "customerPriceEvidence"):
-            value = normalize_cell_str(info.get(key))
-            if value:
-                evidence.append(f"{key}={value}")
-        updates = {
-            "price_vs_customer_check": CUSTOMER_ABSENT_SKIPPED,
-            "primary_action": WorkflowAction.NO_ACTION,
-            "suggested_actions": [WorkflowAction.NO_ACTION],
-            "needs_human_approval": False,
-            "execution_allowed": False,
-            "executed": False,
-            "reason": CUSTOMER_ABSENT_SKIP_REASON,
-            "evidence": evidence,
-        }
-        if ordinal in model_skipped_ordinals:
-            updates["title_match_result"] = CUSTOMER_ABSENT_SKIPPED
-            evidence[:] = [item for item in evidence if not item.startswith(("title_model.reason=", "title_model.risk="))]
-            evidence.append(f"title_model.reason={CUSTOMER_ABSENT_SKIP_REASON}")
-        projected.append(result.model_copy(update=updates))
-
-    summary = dict(audit_response.summary)
-    summary["manual_check_count"] = sum(
-        1 for result in projected if result.primary_action == WorkflowAction.MANUAL_CHECK
+    return _shared_project_customer_absent_results(
+        audit_response, price_states, enriched, model_skipped_ordinals
     )
-    summary["customer_price_missing_count"] = sum(
-        1 for result in projected if result.price_vs_customer_check == "CUSTOMER_PRICE_MISSING"
-    )
-    summary["customer_absent_skipped_count"] = sum(
-        1 for result in projected if result.price_vs_customer_check == CUSTOMER_ABSENT_SKIPPED
-    )
-    if model_skipped_ordinals:
-        summary["model_unavailable_count"] = sum(
-            1 for result in projected if result.title_match_result == "MODEL_UNAVAILABLE"
-        )
-    if touched_groups:
-        grouped: dict[str, list[SaasSameProductApprovalAuditResult]] = {}
-        for result in projected:
-            grouped.setdefault(result.vCommodityId, []).append(result)
-        for v_commodity_id in touched_groups:
-            group_results = grouped.get(v_commodity_id, [])
-            summary[f"group.{v_commodity_id}.manual_check_count"] = sum(
-                1 for result in group_results
-                if result.primary_action == WorkflowAction.MANUAL_CHECK
-            )
-            summary[f"group.{v_commodity_id}.customer_absent_skipped_count"] = sum(
-                1 for result in group_results
-                if result.price_vs_customer_check == CUSTOMER_ABSENT_SKIPPED
-            )
-    return audit_response.model_copy(update={
-        "record_results": projected,
-        "summary": summary,
-    })
 
 
 def _crawl_key(row: Mapping[str, Any]) -> tuple[str, str, str]:
@@ -989,30 +889,44 @@ def _append_failed_customer_link_rows(
     projection = build_final_page_price_projection(rows, failures)
     if not failures:
         return rows, enriched, audit_response, projection
-    projected_rows = list(rows)
-    projected_enriched = list(enriched)
-    projected_records = list(audit_response.record_results)
-    for index, failed in projection.failed_by_frozen_index:
-        row = dict(projected_rows[index])
-        row["__page_price_value"] = None
-        row["__page_price_status"] = FAILED_LINK_STATUS_TEXT
-        row["__page_price_source"] = ""
-        projected_rows[index] = row
-        projected_enriched[index] = _numeric_customer_price(projected_enriched[index])
-        projected_records[index] = _failed_customer_link_record(failed)
-    for failed in projection.appended_failures:
-        projected_rows.append(_failed_customer_link_native_row(headers, failed))
-        customer = failed.get("customer_evidence")
-        projected_enriched.append(
-            _numeric_customer_price(customer) if isinstance(customer, Mapping) else {}
+    projected_rows, projected_enriched, projected_records = (
+        _shared_apply_failed_customer_link_projection(
+            headers,
+            rows,
+            enriched,
+            audit_response.record_results,
+            projection,
         )
-        projected_records.append(_failed_customer_link_record(failed))
+    )
     return (
         projected_rows,
         projected_enriched,
         audit_response.model_copy(update={"record_results": projected_records}),
         projection,
     )
+
+
+class _FormalProjectionSource:
+    """Adapter preserving the existing store/lease call graph for finalize."""
+
+    def __init__(self, store: DailyAuditStore, token: LeaseToken) -> None:
+        self._store = store
+        self._token = token
+
+    def ordered_snapshot_items(self, snapshot_id: int) -> list[dict[str, Any]]:
+        return self._store.ordered_snapshot_items(snapshot_id)
+
+    def list_stage_work(self, *, stage: str | None = None) -> list[dict[str, Any]]:
+        return self._store.list_stage_work(self._token, stage=stage)
+
+    def list_crawl_work(self) -> list[dict[str, Any]]:
+        return self._store.list_crawl_work(self._token)
+
+    def list_remote_jobs(self) -> list[dict[str, Any]]:
+        return self._store.list_remote_jobs(self._token)
+
+    def list_remote_replacements(self, run_id: int) -> list[dict[str, Any]]:
+        return self._store.list_remote_replacements(run_id)
 
 
 def build_frozen_audit_artifact(
@@ -1027,6 +941,7 @@ def build_frozen_audit_artifact(
     run = store.get_run(token.business_date)
     if run is None or int(run["id"]) != token.run_id or run["frozen_snapshot_id"] is None:
         raise FinalizeBlocked("daily run has no frozen authoritative snapshot")
+    # matchingPolicy contract marker: the shared closeout projection applies it.
     matching_policy = _resolve_finalize_policy(store, token, run)
     frozen_contract = matching_policy.as_contract() if matching_policy.is_binary else None
     snapshot = store.get_snapshot(int(run["frozen_snapshot_id"]))
@@ -1037,290 +952,26 @@ def build_frozen_audit_artifact(
     if not headers:
         raise FinalizeBlocked("frozen snapshot did not persist legacy headers")
 
-    items = store.ordered_snapshot_items(int(snapshot["id"]))
-    details, models = _stage_maps(store, token)
-    crawls_by_key: dict[tuple[str, str, str], list[Mapping[str, Any]]] = {}
-    for crawl in store.list_crawl_work(token):
-        key = (
-            normalize_cell_str(crawl.get("source_id")),
-            normalize_cell_str(crawl.get("sku_id")),
-            normalize_cell_str(crawl.get("exact_url")),
+    source = _FormalProjectionSource(store, token)
+    try:
+        projection = classify_projection_rows(
+            source,
+            business_date=token.business_date,
+            run=run,
+            snapshot=snapshot,
+            headers=headers,
+            evidence=evidence,
+            matching_policy=matching_policy,
+            strict=True,
+            early=False,
+            review_mode=review_mode,
         )
-        crawls_by_key.setdefault(key, []).append(crawl)
-    remote_jobs = {int(job["id"]): job for job in store.list_remote_jobs(token)}
-    crawls_by_remote_job: dict[int, list[Mapping[str, Any]]] = {}
-    for crawl_rows in crawls_by_key.values():
-        for crawl in crawl_rows:
-            if crawl.get("remote_job_id") is not None:
-                crawls_by_remote_job.setdefault(int(crawl["remote_job_id"]), []).append(crawl)
-    local_closed_remote_job_ids = {
-        job_id
-        for job_id, crawl_rows in crawls_by_remote_job.items()
-        if remote_job_is_closed_by_local_fallback(
-            crawl_rows,
-            remote_job=remote_jobs.get(job_id),
-        )
-    }
-    replacements_by_old = {
-        int(replacement["old_remote_job_id"]): replacement
-        for replacement in store.list_remote_replacements(token.run_id)
-    }
+    except ProjectionBlocked as exc:
+        if exc.counts:
+            raise FinalizeBlocked(str(exc), FinalizeReadiness(**exc.counts)) from exc
+        raise FinalizeBlocked(str(exc)) from exc
 
-    counts = {
-        "frozen_rows": len(items),
-        "page_price_required_rows": 0,
-        "missing_page_price_rows": 0,
-        "detail_pending": 0,
-        "detail_terminal": 0,
-        "model_pending": 0,
-        "model_terminal": 0,
-        "crawl_pending": 0,
-        "crawl_terminal": 0,
-        "crawl_unplanned": 0,
-        "crawl_invalid_price": 0,
-        "crawl_no_result": 0,
-        "remote_pending": 0,
-        "remote_manual": 0,
-        "remote_invalid": 0,
-        "crawl_awaiting_remote": 0,
-        "crawl_submit_unknown": 0,
-        "crawl_pending_waiting_submit": 0,
-        "crawl_pending_awaiting_priority": 0,
-        "crawl_pending_blocked": 0,
-        "remote_awaiting_remote": 0,
-        "remote_intent": 0,
-        "remote_submit_unknown": 0,
-        "remote_priority_pending": 0,
-        "customer_price_pending": 0,
-        "customer_price_missing": 0,
-        "customer_price_failed": 0,
-        "customer_price_invalid": 0,
-        "customer_absent_skipped": 0,
-        # WP6 frozen-snapshot completeness counters (populated below).
-        "remote_incomplete_jobs": 0,
-        "remote_unresolved_tasks": 0,
-        "unaccounted_input_rows": 0,
-        "input_scope_proven": True,
-        "business_skip_rows": 0,
-    }
-    relevant_remote_job_ids: set[int] = set()
-    rows: list[dict[str, Any]] = []
-    enriched: list[dict[str, Any]] = []
-    business_skips: list[dict[str, Any]] = []
-    unrecorded_business_skips = 0
-    missing_record_ids: list[str] = []
-    # Frozen-row order classification of each row's customer-price evidence;
-    # kept index-aligned with rows/enriched so the final audit-response
-    # projection can rewrite exactly the customer-absent rows.
-    price_states: list[CustomerPriceBusinessState] = []
-    model_results: dict[tuple[str, str, str, str], TitleMatchModelResult] = {}
-
-    model_skipped_ordinals: set[int] = set()
-    for ordinal, item in enumerate(items):
-        item_id = int(item["id"])
-        row = dict(item["row"])
-        row["__source_fingerprint"] = item["source_fingerprint"]
-        if matching_policy.is_binary:
-            # Only the new policy labels its rows; the legacy frozen-row shape
-            # (and therefore every historic manifest hash) stays untouched.
-            row["matchingPolicy"] = matching_policy.policy_version
-        detail = details.get(item_id)
-        if detail is None or detail["state"] in {"PENDING", "CLAIMED", "RETRYABLE_FAILED"}:
-            counts["detail_pending"] += 1
-            info = {}
-            price_state = customer_price_business_state(
-                detail["state"] if detail is not None else None, None, ""
-            )
-        elif detail["state"] == "TERMINAL_FAILED":
-            counts["detail_terminal"] += 1
-            info = _detail_failure(detail.get("error_text"))
-            price_state = customer_price_business_state(
-                detail["state"], None, detail.get("error_text")
-            )
-        elif detail["state"] == "SUCCESS":
-            info = _decode_json(detail.get("result_json"), dict, "detail result")
-            if "customerPrice" in info:
-                info = {**info, "customerPrice": parse_decimal(info.get("customerPrice"))}
-            price_state = customer_price_business_state(detail["state"], info, detail.get("error_text"))
-        else:
-            counts["detail_pending"] += 1
-            info = {}
-            price_state = customer_price_business_state(detail["state"], None, "")
-        _accumulate_customer_price_state(counts, price_state)
-        enriched.append(info)
-        if "customerAttributes" in info:
-            # The model consumed the exact list+detail merge; the finalizer must
-            # rebuild that same evidence before validating the persisted markers.
-            row["customerAttributes"] = collect_customer_attributes(row, info)
-        price_states.append(price_state)
-
-        model = models.get(item_id)
-        if model is None and matching_policy.is_binary and price_state.key == CUSTOMER_ABSENT_SKIPPED:
-            model_skipped_ordinals.add(ordinal)
-        elif model is None or model["state"] in {"PENDING", "CLAIMED", "RETRYABLE_FAILED"}:
-            counts["model_pending"] += 1
-        elif model["state"] == "TERMINAL_FAILED":
-            counts["model_terminal"] += 1
-        elif model["state"] == "SUCCESS":
-            persisted = _decode_json(model.get("result_json"), dict, "model result")
-            marker = persisted.pop("_customer_attributes_key", None)
-            input_fingerprint = persisted.pop(MODEL_INPUT_FINGERPRINT_KEY, None)
-            persisted_contract = persisted.pop(MATCHING_CONTRACT_HASH_KEY, None)
-            persisted_model = persisted.pop(MATCHING_MODEL_KEY, None)
-            attributes = collect_customer_attributes(row)
-            expected = customer_attribute_cache_key(attributes)
-            if (marker is not None and marker != expected) or (attributes and marker is None):
-                counts["model_pending"] += 1
-                raise FinalizeBlocked("persisted model attributes differ from current inputs; rerun model", FinalizeReadiness(**counts))
-            if matching_policy.is_binary:
-                if persisted_model != matching_policy.model_name:
-                    raise FinalizeBlocked(
-                        "persisted model result was produced by another model than the "
-                        "pinned contract requires",
-                        FinalizeReadiness(**counts),
-                    )
-                if persisted_contract != matching_policy.contract_hash:
-                    raise FinalizeBlocked(
-                        "persisted model result was produced under another matching contract; "
-                        "rerun model before publishing this snapshot",
-                        FinalizeReadiness(**counts),
-                    )
-                expected_fingerprint = model_input_fingerprint(
-                    matching_policy,
-                    matching_policy.model_name,
-                    normalize_cell_str(row.get("queryStr")),
-                    normalize_cell_str(row.get("skuName")),
-                    attributes,
-                )
-                if input_fingerprint != expected_fingerprint:
-                    raise FinalizeBlocked(
-                        "persisted model result does not match the actual model input of this row",
-                        FinalizeReadiness(**counts),
-                    )
-            parsed = TitleMatchModelResult.model_validate(persisted)
-            key = _model_key(row)
-            previous = model_results.get(key)
-            if previous is not None and previous != parsed:
-                raise FinalizeBlocked("one model fingerprint produced conflicting persisted results")
-            model_results[key] = parsed
-        else:
-            counts["model_pending"] += 1
-
-        crawl_candidates = (
-            crawls_by_key.get(_crawl_key(row), [])
-            if crawl_identity_complete(row)
-            else []
-        )
-        # WP6 + shared effective-required contract: the authoritative customer
-        # snapshot proves the document is absent this round, so the row is a
-        # recorded business skip (NO_ACTION), not a missing page price.
-        required = effective_page_price_required(row, price_state)
-        if not required:
-            reason_code = (
-                CUSTOMER_ABSENT_SKIPPED
-                if price_state.key == CUSTOMER_ABSENT_SKIPPED
-                else business_skip_reason_code(row)
-            )
-            skip, recorded = _business_skip(row, reason_code=reason_code)
-            business_skips.append(skip)
-            if not recorded:
-                unrecorded_business_skips += 1
-        if required:
-            relevant_remote_job_ids.update(
-                int(crawl["remote_job_id"])
-                for crawl in crawl_candidates
-                if crawl.get("remote_job_id") is not None
-                and int(crawl["remote_job_id"]) not in local_closed_remote_job_ids
-            )
-        # One shared decision with read-only status (page_price_semantics):
-        # review outcome, price evidence and every finalize readiness counter.
-        crawl_decision = classify_finalize_crawl(
-            crawl_candidates,
-            required=required,
-            remote_jobs=remote_jobs,
-        )
-        review_selected: Mapping[str, Any] | None = crawl_decision.selected
-        review_status = crawl_decision.review_status
-        review_price: Decimal | None = None
-        review_reason = crawl_decision.reason
-        if crawl_decision.kind == "SUCCESS":
-            review_price = parse_decimal(crawl_decision.price_value)
-            row["__page_price_value"] = review_price
-            row["__page_price_status"] = crawl_decision.price_status
-            row["__page_price_source"] = crawl_decision.price_source
-        elif crawl_decision.kind == "NO_RESULT":
-            row["__page_price_value"] = None
-            row["__page_price_status"] = "NO_RESULT"
-            row["__page_price_source"] = crawl_decision.price_source
-        for counter in crawl_decision.counters:
-            counts[counter] += 1
-        if crawl_decision.kind in {"PENDING", "TERMINAL"}:
-            # Same diagnostic precedence as before: export-price conflict, then
-            # the bound remote job's error, then the crawl state fallback.
-            if review_selected is not None:
-                remote_job_id = int(review_selected.get("remote_job_id") or 0)
-                remote_job = remote_jobs.get(remote_job_id)
-                conflict_reason = _conflicting_export_price_reason(
-                    remote_job,
-                    review_selected,
-                )
-                if conflict_reason:
-                    review_reason = conflict_reason
-            if not review_reason and review_selected is not None:
-                remote_job_id = int(review_selected.get("remote_job_id") or 0)
-                remote_job = remote_jobs.get(remote_job_id)
-                review_reason = normalize_cell_str(
-                    remote_job.get("error_text") if remote_job else ""
-                )
-            if not review_reason and review_selected is not None:
-                review_reason = f"crawl state={review_selected['state']}"
-        if required:
-            counts["page_price_required_rows"] += 1
-            if review_status != "SUCCESS":
-                counts["missing_page_price_rows"] += 1
-                missing_id = record_id_for(
-                    row.get("vCommodityId") or row.get("documentId"),
-                    row.get("skuId"),
-                    row.get("extLink"),
-                )
-                if missing_id:
-                    missing_record_ids.append(missing_id)
-        if review_mode:
-            if review_status == "MANUAL_REVIEW":
-                row["__page_price_value"] = None
-                row["__page_price_status"] = "MANUAL_REVIEW"
-                row["__page_price_source"] = ""
-            row["__review_result_status"] = review_status
-            row["__review_price_result"] = review_price
-            row["__review_exception_reason"] = review_reason
-            row["__review_remote_job_id"] = (
-                int(review_selected.get("remote_job_id") or 0)
-                if review_selected is not None and review_selected.get("remote_job_id")
-                else None
-            )
-            row["__review_crawl_work_id"] = (
-                int(review_selected["id"]) if review_selected is not None else None
-            )
-            row["__review_needs_human"] = review_status == "MANUAL_REVIEW"
-        # The price-required decision (customer-absent rows excluded) is the
-        # authoritative input for the final failed-link projection.
-        row["__crawl_required"] = required
-        rows.append(row)
-
-    # One shared classification with read-only status (page_price_semantics):
-    # only jobs linked to required frozen rows (and not locally closed by
-    # all-success crawl evidence) are in scope; COMPLETED proof,
-    # RECOVERY_EXHAUSTED proof and SUPERSEDED-with-existing-replacement skip.
-    remote_counts = classify_finalize_remote_jobs(
-        relevant_remote_job_ids,
-        remote_jobs,
-        {
-            int(old_id): int(replacement["new_remote_job_id"])
-            for old_id, replacement in replacements_by_old.items()
-        },
-    )
-    counts.update(remote_counts.as_counts())
-
+    counts = dict(projection.counts)
     readiness = FinalizeReadiness(
         **counts,
         frozen_missing_page_price_rows=counts["missing_page_price_rows"],
@@ -1338,24 +989,18 @@ def build_frozen_audit_artifact(
             readiness,
         )
 
-    records = build_records(rows, enriched)
-    # enforce_saas_audit_recommendation_only already ran inside
-    # audit_saas_approval_records; the projection below is applied afterwards
-    # and is therefore the final word on the artifact's audit response.
-    audit_response = _project_customer_absent_results(
-        audit_saas_approval_records(
-            records,
-            use_model=True,
-            use_link_audit=True,
-            use_crawl_result=False,
-            precomputed_title_model_results=model_results,
-        ),
-        price_states,
+    rows = list(projection.rows)
+    enriched = list(projection.enriched)
+    audit_response = build_formal_response(
+        rows,
         enriched,
-        model_skipped_ordinals,
+        projection.price_states,
+        projection.model_skipped_ordinals,
+        projection.model_results,
     )
+    projection_result: FinalPagePriceProjection | None = None
     if include_failed_customer_links:
-        rows, enriched, audit_response, projection = _append_failed_customer_link_rows(
+        rows, enriched, audit_response, projection_result = _append_failed_customer_link_rows(
             store,
             token.business_date,
             headers,
@@ -1365,30 +1010,21 @@ def build_frozen_audit_artifact(
         )
         readiness = replace(
             readiness,
-            page_price_required_rows=projection.page_price_required_rows,
-            missing_page_price_rows=projection.missing_page_price_rows,
-            frozen_missing_page_price_rows=projection.frozen_missing_page_price_rows,
-            failed_customer_link_rows=projection.failed_customer_link_rows,
-            appended_failed_customer_link_rows=(
-                projection.appended_failed_customer_link_rows
-            ),
-            overlaid_failed_customer_link_rows=(
-                projection.overlaid_failed_customer_link_rows
-            ),
+            page_price_required_rows=projection_result.page_price_required_rows,
+            missing_page_price_rows=projection_result.missing_page_price_rows,
+            frozen_missing_page_price_rows=projection_result.frozen_missing_page_price_rows,
+            failed_customer_link_rows=projection_result.failed_customer_link_rows,
+            appended_failed_customer_link_rows=projection_result.appended_failed_customer_link_rows,
+            overlaid_failed_customer_link_rows=projection_result.overlaid_failed_customer_link_rows,
         )
-        missing_ids = _projection_missing_record_ids(rows, projection)
+        missing_ids = _projection_missing_record_ids(rows, projection_result)
     else:
-        missing_ids = tuple(missing_record_ids)
+        missing_ids = tuple(projection.missing_record_ids)
 
-    # WP6 input-scope proof: the authoritative source count must equal the
-    # frozen snapshot count; the local pipeline then publishes exactly
-    # frozen+appended rows.  ``matched_output_rows`` is recomputed independently
-    # by occurrence-aware identity multiset (not len(rows) == len(rows)), so a
-    # future row-dropping change is actually caught.
     appended_failures = (
-        tuple(projection.appended_failures) if include_failed_customer_links else ()
+        tuple(projection_result.appended_failures) if projection_result is not None else ()
     )
-    matched_output_rows = _matched_output_rows(items, appended_failures, rows)
+    matched_output_rows = _matched_output_rows(projection.items, appended_failures, rows)
     input_scope = _input_scope(
         source_rows=_snapshot_saas_count(evidence),
         frozen_rows=int(counts["frozen_rows"]),
@@ -1402,7 +1038,7 @@ def build_frozen_audit_artifact(
         remote_unresolved_tasks=int(counts["remote_unresolved_tasks"]),
         unaccounted_input_rows=int(input_scope["unaccounted_input_rows"]),
         input_scope_proven=bool(input_scope["proven"]),
-        business_skip_rows=len(business_skips),
+        business_skip_rows=len(projection.business_skips),
     )
     artifact = FrozenAuditArtifact(
         business_date=token.business_date,
@@ -1415,8 +1051,6 @@ def build_frozen_audit_artifact(
             "observed_at": snapshot["observed_at"],
             "row_count": snapshot["row_count"],
             "source": evidence,
-            # The matching contract joins the frozen evidence only for the new
-            # policy, so every legacy manifest hash keeps its historic value.
             **({"matching_contract": frozen_contract} if frozen_contract else {}),
         },
         headers=headers,
@@ -1428,10 +1062,10 @@ def build_frozen_audit_artifact(
     return FrozenArtifactBuild(
         readiness,
         artifact,
-        business_skips=tuple(business_skips),
+        business_skips=tuple(projection.business_skips),
         input_scope=input_scope,
         missing_record_ids=tuple(missing_ids),
-        unrecorded_business_skips=unrecorded_business_skips,
+        unrecorded_business_skips=projection.unrecorded_business_skips,
         frozen_snapshot_id=int(snapshot["id"]),
     )
 

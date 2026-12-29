@@ -31,9 +31,9 @@
   <div class="cp-strip">
     <span class="lab">实时事实</span>
     <span class="muted" id="live-conn">连接中…</span>
-    <button class="btn" id="instant-export-btn" disabled>立即出表（当前快照）</button>
+    <button class="btn" id="instant-export-btn" disabled>临时提前出表</button>
     <a class="btn" id="live-final-download" style="display:none" href="#">下载正式收口表</a>
-    <a class="btn" id="live-snapshot-download" style="display:none" href="#">下载当前快照</a>
+    <a class="btn" id="live-snapshot-download" style="display:none" href="#">下载临时提前出表</a>
   </div>
   <div id="live-growth" class="live-growth">客户增长观察：加载中…</div>
   <div class="muted" id="live-facts-detail"></div>
@@ -105,7 +105,6 @@
     <span class="muted">底层采集工作项 <b id="crawl-work-count">—</b> 个（不等于缺价商品数）</span>
   </div>
   <div class="final-actions" id="final-actions">
-    <button class="btn" id="closeout-btn" disabled>检查收口状态…</button>
     <button class="btn danger" id="force-closeout-btn" disabled style="display:none">强制收口</button>
     <span class="final-status" id="closeout-status"></span>
   </div>

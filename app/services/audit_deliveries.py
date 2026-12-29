@@ -367,90 +367,86 @@ def _snapshot_registry_dir(business_date: str, runtime_root: Path | str | None =
 
 
 def _snapshot_attempts_dir_for_paths(paths: Any) -> Path:
-    return paths.run_dir / "instant_exports" / "attempts"
+    from app.services.delivery_namespace import INSTANT_SNAPSHOT_NAMESPACE
+
+    return INSTANT_SNAPSHOT_NAMESPACE.attempts_dir(paths.run_dir)
 
 
 def _snapshot_commits_dir_for_paths(paths: Any) -> Path:
-    return paths.run_dir / "instant_exports" / "commits"
+    from app.services.delivery_namespace import INSTANT_SNAPSHOT_NAMESPACE
+
+    return INSTANT_SNAPSHOT_NAMESPACE.commits_dir(paths.run_dir)
 
 
 def _snapshot_commit_path_for_paths(paths: Any, export_id: str) -> Path:
-    return _snapshot_commits_dir_for_paths(paths) / f"{export_id}.json"
+    from app.services.delivery_namespace import INSTANT_SNAPSHOT_NAMESPACE
+
+    return INSTANT_SNAPSHOT_NAMESPACE.commit_path(paths.run_dir, export_id)
 
 
 def _snapshot_attempt_dir_for_paths(paths: Any, attempt_id: str) -> Path:
-    return _snapshot_attempts_dir_for_paths(paths) / attempt_id
+    from app.services.delivery_namespace import INSTANT_SNAPSHOT_NAMESPACE
+
+    return INSTANT_SNAPSHOT_NAMESPACE.attempt_dir(paths.run_dir, attempt_id)
 
 
 def _snapshot_revocations_dir_for_paths(paths: Any) -> Path:
-    return paths.run_dir / "instant_exports" / "revocations"
+    from app.services.delivery_namespace import INSTANT_SNAPSHOT_NAMESPACE
+
+    return INSTANT_SNAPSHOT_NAMESPACE.revocations_dir(paths.run_dir)
 
 
 def _snapshot_revocation_path_for_attempt(paths: Any, attempt_id: str) -> Path:
-    return _snapshot_revocations_dir_for_paths(paths) / f"{attempt_id}.json"
+    from app.services.delivery_namespace import INSTANT_SNAPSHOT_NAMESPACE
+
+    return INSTANT_SNAPSHOT_NAMESPACE.revocation_path(paths.run_dir, attempt_id)
 
 
 def _snapshot_revoked_for_attempt(paths: Any, attempt_id: str) -> bool:
     """A durable revocation tombstone makes every reader reject this attempt."""
 
-    return _snapshot_path_present(_snapshot_revocation_path_for_attempt(paths, attempt_id))
+    from app.services.delivery_namespace import (
+        INSTANT_SNAPSHOT_NAMESPACE,
+        revoked_for_attempt,
+    )
+
+    return revoked_for_attempt(INSTANT_SNAPSHOT_NAMESPACE, paths, attempt_id)
 
 
 def _snapshot_delivery_gate_path_for_paths(paths: Any) -> Path:
-    return paths.run_dir / "instant_exports" / ".delivery-gate.lock"
+    from app.services.delivery_namespace import INSTANT_SNAPSHOT_NAMESPACE
+
+    return INSTANT_SNAPSHOT_NAMESPACE.gate_lock_path(paths.run_dir)
 
 
 def _delivery_gate_active_for_paths(paths: Any) -> bool:
     """Probe the publication gate without creating runtime state (GET read-only)."""
 
-    try:
-        from app.services.daily_audit_store import ProcessLock
+    from app.services.delivery_namespace import (
+        INSTANT_SNAPSHOT_NAMESPACE,
+        delivery_gate_active,
+    )
 
-        lock_path = _snapshot_delivery_gate_path_for_paths(paths)
-        if not os.path.lexists(lock_path):
-            return False
-        if _is_reparse(lock_path):
-            return True
-        return bool(ProcessLock.inspect(lock_path).get("active"))
-    except Exception:  # noqa: BLE001 - cannot prove idle => do not expose
-        return True
+    return delivery_gate_active(INSTANT_SNAPSHOT_NAMESPACE, paths)
 
 
 def _snapshot_gate_blocks(paths: Any, export_id: str, attempt_id: str | None = None) -> bool:
     """Only the exact tentative v2 attempt is fenced; older/legacy stay readable."""
 
-    if not _delivery_gate_active_for_paths(paths):
-        return False
-    gate = _snapshot_delivery_gate_path_for_paths(paths)
-    metadata_path = gate.with_name(gate.name + ".owner.json")
-    try:
-        meta = json.loads(metadata_path.read_text(encoding="utf-8"))
-        if (
-            isinstance(meta, dict)
-            and meta.get("lock_identity") == str(gate.resolve())
-        ):
-            if attempt_id is None:
-                return False
-            return (
-                meta.get("export_id") == export_id
-                and meta.get("attempt_id") == attempt_id
-            )
-    except (OSError, ValueError, UnicodeError):
-        pass
-    # An active gate without attributable target is unknown; preserve fail-closed.
-    return True
+    from app.services.delivery_namespace import (
+        INSTANT_SNAPSHOT_NAMESPACE,
+        gate_blocks,
+    )
+
+    return gate_blocks(INSTANT_SNAPSHOT_NAMESPACE, paths, export_id, attempt_id)
 
 
 def _snapshot_path_present(path: Path) -> bool:
     """Distinguish absent from unreadable/unknown; any uncertainty is present."""
 
-    try:
-        os.lstat(path)
-        return True
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return True
+    from app.services.delivery_namespace import path_present
+
+    return path_present(path)
 
 
 def _snapshot_json(raw: bytes) -> dict[str, Any] | None:
@@ -865,6 +861,345 @@ def latest_snapshot_delivery(
     return fallback if fallback is not None else missing
 
 
+_EARLY_ATTEMPT_RE = re.compile(r"^att_[0-9a-f]{32}$")
+_EARLY_BOUND_FIELDS = (
+    "export_id",
+    "attempt_id",
+    "business_date",
+    "tenant_id",
+    "commodity_pool_id",
+    "workbook_relative_path",
+    "workbook_sha256",
+    "capture_sha256",
+    "idempotency_key_sha256",
+    "request_fingerprint",
+    "source_snapshot_id",
+    "row_count",
+    "role_counts",
+    "role_digest",
+    "completed_at",
+    "requested_at",
+    "rendered_at",
+)
+
+
+def _early_missing(business_date: str, reason: str, *, state: str = "UNAVAILABLE") -> dict[str, Any]:
+    from app.services.delivery_namespace import EARLY_CLOSEOUT_NAMESPACE
+
+    return {
+        "available": False,
+        "kind": "early_closeout",
+        "state": state,
+        "reason_code": reason,
+        "delivery_id": None,
+        "business_date": business_date,
+        "display_version": EARLY_CLOSEOUT_NAMESPACE.display_version,
+        "mode": "early_closeout",
+        "attention": "临时提前出表",
+    }
+
+
+def _validate_early_readback_workbook(workbook: Any, record: Mapping[str, Any]) -> str:
+    from app.services.early_closeout_contract import (
+        EarlyCloseoutContractError,
+        validate_workbook_header,
+    )
+
+    try:
+        if list(workbook.sheetnames) != ["summary", "record_results"]:
+            return "EARLY_WORKBOOK_STRUCTURE_INVALID"
+        if any(str(workbook[name].sheet_state) != "visible" for name in workbook.sheetnames):
+            return "EARLY_WORKBOOK_STRUCTURE_INVALID"
+        layout = validate_workbook_header(workbook, record.get("headers") or [])
+        sheet = workbook["record_results"]
+        roles = record.get("roles")
+        if not isinstance(roles, list) or any(role not in {"A", "B", "C"} for role in roles):
+            return "EARLY_ROLE_INVALID"
+        if int(sheet.max_row) != len(roles) + 1:
+            return "EARLY_ROW_COUNT_MISMATCH"
+        if int(sheet.max_column) != len(layout.display_headers):
+            return "EARLY_COLUMN_COUNT_MISMATCH"
+        if str(sheet.cell(1, 1).value or "") == "":
+            return "EARLY_WORKBOOK_STRUCTURE_INVALID"
+        for index, role in enumerate(roles):
+            if role != "C":
+                continue
+            excel_row = index + 2
+            for column in layout.appended_positions:
+                if sheet.cell(excel_row, int(column)).value is not None:
+                    return "EARLY_C_APPENDED_VALUE_NOT_EMPTY"
+            for column in range(1, int(sheet.max_column) + 1):
+                fill_type = str(sheet.cell(excel_row, column).fill.fill_type or "").lower()
+                if fill_type not in {"", "none"}:
+                    return "EARLY_C_FILL_NOT_CLEARED"
+        summary = workbook["summary"]
+        summary_headers = [
+            str(summary.cell(1, column).value or "")
+            for column in range(1, int(summary.max_column) + 1)
+        ]
+        if "总记录数" not in summary_headers:
+            return "EARLY_WORKBOOK_STRUCTURE_INVALID"
+        total_value = summary.cell(2, summary_headers.index("总记录数") + 1).value
+        if int(total_value or 0) != len(roles):
+            return "EARLY_SUMMARY_TOTAL_MISMATCH"
+        return ""
+    except EarlyCloseoutContractError as exc:
+        return exc.code
+    except Exception:  # noqa: BLE001 - malformed workbook is invalid, never a crash
+        return "EARLY_WORKBOOK_STRUCTURE_INVALID"
+
+
+def verify_early_closeout_delivery(
+    export_id: str,
+    business_date: str,
+    runtime_root: Path | str | None = None,
+    *,
+    _include_private: bool = False,
+    fresh: bool = False,
+    _publication_gate_held: bool = False,
+) -> dict[str, Any]:
+    """Verify the independent early_exports R4 commit chain from raw bytes."""
+
+    import io
+
+    from app.services.delivery_namespace import (
+        EARLY_CLOSEOUT_NAMESPACE as namespace,
+        gate_blocks,
+        revoked_for_attempt,
+    )
+    from app.services.early_closeout_contract import GOLD_SHA256
+    from app.services.incremental_audit_materializer import WRITER_CONTRACT_VERSION
+
+    base = _early_missing(business_date, "", state="UNAVAILABLE")
+    if not EXPORT_ID_RE.fullmatch(str(export_id or "")):
+        return {**base, "reason_code": "INVALID_DELIVERY_ID", "state": "INVALID"}
+    paths = runtime_paths(business_date) if runtime_root is None else runtime_paths(business_date, runtime_root)
+    root = paths.run_dir
+    commit_path = namespace.commit_path(root, str(export_id))
+    if not _snapshot_path_present(commit_path):
+        return {**base, "reason_code": "EARLY_NOT_REGISTERED", "state": "NOT_READY"}
+    if not _safe_trusted_path(commit_path, root):
+        return {**base, "reason_code": "TRUSTED_PATH_VIOLATION", "state": "INVALID"}
+    try:
+        before_commit_sig = _stat_signature(commit_path)
+        commit_raw = _read_file_verified(commit_path)
+    except OSError:
+        return {**base, "reason_code": "EARLY_COMMIT_UNREADABLE", "state": "UNAVAILABLE"}
+    commit = _snapshot_json(commit_raw)
+    if commit is None:
+        return {**base, "reason_code": "EARLY_COMMIT_INVALID", "state": "INVALID"}
+    if (
+        type(commit.get("schema_version")) is not int
+        or commit.get("schema_version") != namespace.schema_version
+        or commit.get("kind") != namespace.commit_kind
+        or commit.get("delivery_format") != namespace.delivery_format
+        or commit.get("export_id") != export_id
+        or commit.get("business_date") != business_date
+    ):
+        return {**base, "reason_code": "EARLY_COMMIT_INVALID", "state": "INVALID"}
+    attempt_id = commit.get("attempt_id")
+    if not isinstance(attempt_id, str) or not _EARLY_ATTEMPT_RE.fullmatch(attempt_id):
+        return {**base, "reason_code": "EARLY_COMMIT_INVALID", "state": "INVALID"}
+    if revoked_for_attempt(namespace, paths, attempt_id):
+        return {**base, "reason_code": "EARLY_PUBLICATION_REVOKED", "state": "INVALID"}
+    if not _publication_gate_held and gate_blocks(namespace, paths, export_id, attempt_id):
+        return {**base, "reason_code": "EARLY_PUBLICATION_IN_PROGRESS", "state": "UNAVAILABLE"}
+    if str(commit.get("tenant_id")) != TENANT_ID or str(commit.get("commodity_pool_id")) != POOL_ID:
+        return {**base, "reason_code": "EARLY_COMMIT_SCOPE_MISMATCH", "state": "INVALID"}
+    if (
+        commit.get("record_relative_path") != namespace.record_relative_path(attempt_id)
+        or commit.get("workbook_relative_path") != namespace.workbook_relative_path(attempt_id)
+    ):
+        return {**base, "reason_code": "EARLY_COMMIT_INVALID", "state": "INVALID"}
+    for name in (
+        "record_sha256",
+        "workbook_sha256",
+        "capture_sha256",
+        "idempotency_key_sha256",
+        "request_fingerprint",
+        "role_digest",
+    ):
+        if not _snapshot_digest(commit.get(name)):
+            return {**base, "reason_code": "EARLY_COMMIT_INVALID", "state": "INVALID"}
+    attempt_dir = namespace.attempt_dir(root, attempt_id)
+    record_path = root / str(commit["record_relative_path"])
+    workbook_path = root / str(commit["workbook_relative_path"])
+    if (
+        attempt_dir.parent != namespace.attempts_dir(root)
+        or record_path.parent != attempt_dir
+        or workbook_path.parent != attempt_dir
+        or not _safe_trusted_path(record_path, root)
+        or not _safe_trusted_path(workbook_path, root)
+    ):
+        return {**base, "reason_code": "TRUSTED_PATH_VIOLATION", "state": "INVALID"}
+    try:
+        record_raw = _read_file_verified(record_path)
+    except OSError:
+        return {**base, "reason_code": "EARLY_RECORD_UNREADABLE", "state": "UNAVAILABLE"}
+    if sha256_bytes(record_raw) != commit["record_sha256"]:
+        return {**base, "reason_code": "EARLY_COMMIT_RECORD_MISMATCH", "state": "INVALID"}
+    record = _snapshot_json(record_raw)
+    if record is None:
+        return {**base, "reason_code": "EARLY_COMMIT_RECORD_MISMATCH", "state": "INVALID"}
+    if (
+        type(record.get("schema_version")) is not int
+        or record.get("schema_version") != namespace.schema_version
+        or record.get("kind") != namespace.record_kind
+        or record.get("delivery_format") != namespace.delivery_format
+        or record.get("export_id") != export_id
+        or record.get("attempt_id") != attempt_id
+        or record.get("business_date") != business_date
+        or str(record.get("tenant_id")) != TENANT_ID
+        or str(record.get("commodity_pool_id")) != POOL_ID
+        or record.get("status") != "REGISTERED"
+        or record.get("display_version") != namespace.display_version
+        or record.get("record_results_layout") != "record_results"
+        or record.get("writer_contract_version") != WRITER_CONTRACT_VERSION
+        or record.get("writer_header_gold_sha256") != GOLD_SHA256
+    ):
+        return {**base, "reason_code": "EARLY_COMMIT_RECORD_MISMATCH", "state": "INVALID"}
+    if any(record.get(name) != commit.get(name) for name in _EARLY_BOUND_FIELDS):
+        return {**base, "reason_code": "EARLY_COMMIT_RECORD_MISMATCH", "state": "INVALID"}
+    roles = record.get("roles")
+    headers = record.get("headers")
+    try:
+        declared_rows = int(record.get("row_count"))
+    except (TypeError, ValueError):
+        return {**base, "reason_code": "EARLY_COMMIT_RECORD_MISMATCH", "state": "INVALID"}
+    if declared_rows < 0:
+        return {**base, "reason_code": "EARLY_COMMIT_RECORD_MISMATCH", "state": "INVALID"}
+    if (
+        not isinstance(roles, list)
+        or len(roles) != declared_rows
+        or any(role not in {"A", "B", "C"} for role in roles)
+        or not isinstance(headers, list)
+        or not headers
+        or not all(isinstance(header, str) and header for header in headers)
+    ):
+        return {**base, "reason_code": "EARLY_COMMIT_RECORD_MISMATCH", "state": "INVALID"}
+    from collections import Counter as _Counter
+
+    expected_counts = {
+        "A": roles.count("A"),
+        "B": roles.count("B"),
+        "C": roles.count("C"),
+        "total": len(roles),
+    }
+    if record.get("role_counts") != expected_counts:
+        return {**base, "reason_code": "EARLY_COMMIT_RECORD_MISMATCH", "state": "INVALID"}
+    actual_role_digest = sha256_bytes(
+        json.dumps(
+            roles, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+    )
+    if record.get("role_digest") != actual_role_digest:
+        return {**base, "reason_code": "EARLY_COMMIT_RECORD_MISMATCH", "state": "INVALID"}
+    expected_hash = str(commit["workbook_sha256"])
+    try:
+        before_workbook_sig = _stat_signature(workbook_path)
+        workbook_raw = _read_file_verified(workbook_path)
+    except OSError:
+        return {**base, "reason_code": "EARLY_WORKBOOK_UNREADABLE", "state": "UNAVAILABLE"}
+    actual_workbook_hash = sha256_bytes(workbook_raw)
+    if actual_workbook_hash.lower() != expected_hash.lower() or record.get("workbook_sha256") != actual_workbook_hash:
+        return {**base, "reason_code": "EARLY_WORKBOOK_HASH_MISMATCH", "state": "INVALID"}
+    try:
+        after_workbook_sig = _stat_signature(workbook_path)
+    except OSError:
+        return {**base, "reason_code": "EARLY_WORKBOOK_UNREADABLE", "state": "UNAVAILABLE"}
+    if after_workbook_sig != before_workbook_sig:
+        return {**base, "reason_code": "EARLY_WORKBOOK_CHANGED_DURING_READ", "state": "INVALID"}
+    from openpyxl import load_workbook
+
+    try:
+        workbook = load_workbook(io.BytesIO(workbook_raw), read_only=False, data_only=False)
+    except Exception:  # noqa: BLE001
+        return {**base, "reason_code": "EARLY_WORKBOOK_STRUCTURE_INVALID", "state": "INVALID"}
+    try:
+        structure_error = _validate_early_readback_workbook(workbook, record)
+    finally:
+        workbook.close()
+    if structure_error:
+        return {**base, "reason_code": structure_error, "state": "INVALID"}
+    if not _publication_gate_held and gate_blocks(namespace, paths, export_id, attempt_id):
+        return {**base, "reason_code": "EARLY_PUBLICATION_IN_PROGRESS", "state": "UNAVAILABLE"}
+    if revoked_for_attempt(namespace, paths, attempt_id):
+        return {**base, "reason_code": "EARLY_PUBLICATION_REVOKED", "state": "INVALID"}
+    try:
+        if (
+            _read_file_verified(commit_path) != commit_raw
+            or _read_file_verified(record_path) != record_raw
+            or _stat_signature(commit_path) != before_commit_sig
+            or _stat_signature(workbook_path) != before_workbook_sig
+        ):
+            return {**base, "reason_code": "EARLY_COMMIT_RECORD_MISMATCH", "state": "INVALID"}
+    except OSError:
+        return {**base, "reason_code": "EARLY_COMMIT_RECORD_UNREADABLE", "state": "UNAVAILABLE"}
+    result = {
+        **base,
+        "available": True,
+        "state": "AVAILABLE",
+        "reason_code": "VERIFIED_EARLY_CLOSEOUT",
+        "delivery_id": export_id,
+        "workbook_sha256": actual_workbook_hash,
+        "row_count": int(record["row_count"]),
+        "role_counts": dict(record["role_counts"]),
+        "completed_at": record.get("completed_at"),
+        "requested_at": record.get("requested_at"),
+        "rendered_at": record.get("rendered_at"),
+        "source_snapshot_id": record.get("source_snapshot_id"),
+        "source_snapshot_observed_at": record.get("source_snapshot_observed_at"),
+        "idempotency_key_sha256": record.get("idempotency_key_sha256"),
+        "request_fingerprint": record.get("request_fingerprint"),
+        "verified_at": time.time(),
+        "_file_path": str(workbook_path),
+    }
+    return dict(result) if _include_private else _public_result(result)
+
+
+def latest_early_closeout_delivery(
+    business_date: str, runtime_root: Path | str | None = None
+) -> dict[str, Any]:
+    """New namespace only; legacy instant snapshots never become page-latest."""
+
+    from app.services.delivery_namespace import EARLY_CLOSEOUT_NAMESPACE
+
+    missing = {
+        **_early_missing(business_date, "NO_REGISTERED_EARLY_CLOSEOUT", state="NONE"),
+    }
+    paths = runtime_paths(business_date) if runtime_root is None else runtime_paths(business_date, runtime_root)
+    directory = EARLY_CLOSEOUT_NAMESPACE.commits_dir(paths.run_dir)
+    ids: set[str] = set()
+    try:
+        if directory.is_dir():
+            for path in directory.glob("exp_*.json"):
+                export_id = path.name[:-5]
+                if EXPORT_ID_RE.fullmatch(export_id):
+                    ids.add(export_id)
+    except OSError:
+        pass
+    candidates = sorted(ids)
+    if not candidates:
+        return missing
+    available: list[dict[str, Any]] = []
+    fallback: dict[str, Any] | None = None
+    for export_id in candidates:
+        checked = verify_early_closeout_delivery(export_id, business_date, runtime_root)
+        if checked.get("available"):
+            available.append(checked)
+        elif fallback is None:
+            fallback = checked
+    if available:
+        available.sort(
+            key=lambda item: (
+                str(item.get("completed_at") or ""),
+                str(item.get("delivery_id") or ""),
+            )
+        )
+        return available[-1]
+    return fallback if fallback is not None else missing
+
+
 def load_delivery_bytes(
     delivery_kind: str,
     delivery_id: str,
@@ -880,6 +1215,12 @@ def load_delivery_bytes(
     elif delivery_kind == "snapshot":
         verified = verify_snapshot_delivery(delivery_id, business_date, runtime_root, _include_private=True, fresh=True)
         expected_kind = "progress_snapshot"
+        expected_hash = verified.get("workbook_sha256")
+    elif delivery_kind in {"early", "early_closeout"}:
+        verified = verify_early_closeout_delivery(
+            delivery_id, business_date, runtime_root, _include_private=True, fresh=True
+        )
+        expected_kind = "early_closeout"
         expected_hash = verified.get("workbook_sha256")
     else:
         return None, {"available": False, "state": "INVALID", "reason_code": "INVALID_DELIVERY_TYPE"}
@@ -906,6 +1247,8 @@ def load_delivery_bytes(
     # path, so it adds no large read unless the files changed again.
     if delivery_kind == "formal":
         current = verify_final_delivery(business_date, runtime_root)
+    elif delivery_kind in {"early", "early_closeout"}:
+        current = verify_early_closeout_delivery(delivery_id, business_date, runtime_root)
     else:
         current = verify_snapshot_delivery(delivery_id, business_date, runtime_root)
     if (
@@ -919,9 +1262,11 @@ def load_delivery_bytes(
 
 __all__ = [
     "EXPORT_ID_RE",
+    "latest_early_closeout_delivery",
     "load_delivery_bytes",
     "latest_snapshot_delivery",
     "reset_delivery_cache",
     "verify_final_delivery",
+    "verify_early_closeout_delivery",
     "verify_snapshot_delivery",
 ]

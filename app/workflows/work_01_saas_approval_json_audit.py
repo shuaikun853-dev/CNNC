@@ -4,7 +4,7 @@ import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from decimal import Decimal
-from typing import Callable
+from typing import Any, Callable, Sequence
 
 from app.schemas.workflow import (
     InternalCrawlResult,
@@ -1076,6 +1076,7 @@ def audit_saas_approval_records(
     use_crawl_result: bool = True,
     precomputed_title_model_results: dict[tuple[str, ...], TitleMatchModelResult] | None = None,
     on_title_model_result: Callable[[tuple[str, str, str, str], TitleMatchModelResult], None] | None = None,
+    page_price_samples: Sequence[tuple[str, Any]] | None = None,
 ) -> SaasSameProductApprovalAuditResponse:
     if precomputed_title_model_results is not None:
         missing = {
@@ -1097,9 +1098,16 @@ def audit_saas_approval_records(
             )
     # Same-document page-price distribution is part of the plausibility gate;
     # it is computed once from the projected page prices of this response.
-    distributions = build_document_price_distributions(
-        (record.vCommodityId, get_page_actual_price(record)) for record in records
-    )
+    if page_price_samples is None:
+        distributions = build_document_price_distributions(
+            (record.vCommodityId, get_page_actual_price(record)) for record in records
+        )
+    else:
+        # Explicit sample set for the early closeout view: only the caller's
+        # A records and qualified C page prices enter the distribution.  The
+        # formal finalize path never passes this argument and keeps its exact
+        # original A-only computation.
+        distributions = build_document_price_distributions(page_price_samples)
     results = [
         audit_saas_approval_item(
             record,

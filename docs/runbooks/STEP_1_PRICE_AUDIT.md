@@ -167,9 +167,14 @@ python scripts\audit_saas_excel_file.py `
 - 新即时结果快照由 `app/services/instant_audit_export.py::create_instant_snapshot_export` 生成：仅 `当前结果` + `说明` + 隐藏 `_cnnc_file_identity`，不附带 `record_results`；独立 `export_id`/幂等键，只读同提交点，tmp 写入、重开校验、SHA-256、同卷无覆盖发布、原子登记。不可审批、不能用审批脚本选行；超时/失败无登记、无迟到文件。详见 Dashboard 手册。
 - 隔离可选的新版正式展示由 `app/services/audit_display_v2.py::write_formal_final_v2` 与 `FormalV2WorkbookMaterializer` 产生，主表只能是 `record_results_v2`，同样不得附带 `record_results`。写入前由未改的旧 writer 生成业务内容与风险色；随后在 F 表头必须为 `互联网标题`（唯一且在第 6 列）时，仅对最终 `title_match_result == NOT_SAME` 的行把对应 F 格设为固体填充 `FFFFEB9C`；空互联网标题、旧策略、超价/受控风险行仍覆盖 F，其他风险填色、值、原提示/链接、格式保留，不依赖条件格式或旧结论列开关。同款、无结论、技术失败、未完成行不涂；快照只涂已完成且有最终非同款结论的行，中间结论/失效阶段不涂。
 - 业务口径、业务键/输入摘要、writer 合同版本（`legacy-workbook-v1` vs `formal-workbook-v2`）、展示版本（`legacy` vs `formal_final_v2`）、清单 SHA-256 与工作簿哈希分开保存/校验。同一业务输入已有旧版无黄色工作簿时，新版使用不同输入摘要/展示合同，不能命中旧缓存或覆盖旧文件；缺侧车恢复须重验 v2 身份并重建 v2 清单，篡改/表头漂移/标记丢失会拒绝。
-- **审批政策未获授权，仍待决定**：新快照和新版正式表对 approve/reject 两个旧颜色规则入口双向拒绝（先于 cURL/认证），不定义任何新格式的“结构化通过/驳回映射”。旧 `record_results` 合法 final 保留原受控行为；当前生产默认 writer/输出/审批文件未切换。新版正式表将来是否禁审批或另立受控选行规范，必须由业务明确决定并单独验收，本开发不自行扩权。
+- **fix05 历史（审批已被 fix06 替代，以下保留原文）**：审批政策未获授权，仍待决定；新快照和新版正式表对 approve/reject 两个旧颜色规则入口双向拒绝（先于 cURL/认证），不定义任何新格式的“结构化通过/驳回映射”。旧 `record_results` 合法 final 保留原受控行为；当前生产默认 writer/输出/审批文件未切换。新版正式表将来是否禁审批或另立受控选行规范，必须由业务明确决定并单独验收，本开发不自行扩权。
 - 隔离测试入口：`test_cnnc_file_identity_gate.py`、`test_cnnc_legacy_loader_identity_p0.py`、`test_audit_display_v2_c2.py`、`test_instant_audit_export.py`、`test_instant_export_api.py`；只生成临时合成文件，不触碰真实业务表。
 - 校验正式表时同时比对原始模型值和中文展示值。旧复核表与正式表共用结果页，按说明、复核专用列组或汇总标记判别，改名不改变身份。带复核标记的文件在读取认证前阻断旧版驳回；旧版通过入口继续遵循参照版本原有规则（只选 F 列非红非黄且当前仍待审的行），不新增资格。新快照和 `formal_final_v2` 对通过、驳回均先于认证拒绝。
 - 快照保留源列与状态、原因，末尾依次附客户价、采集页面价和标题匹配结果。按业务日和当日锁定策略核验详情与模型指纹。二分类还需要已核验的属性和模型输入证据。采集以商品、SKU、完整链接及采集指纹定位，含多义或无效价格时留空并标明原因。按首个未完成原因互斥计数。逐行回读核对值、公式类型和 F 列填充，登记前超时不发布下载入口。同键重取先验原文件。发布目录须支持同卷硬链接。
 - fix02 对二分类属性证据继续核对所属文档、类目、容器计数、合并条目和属性内容摘要；采集必须同时带当日已锁定的商城与后端版本，缺策略字段不再退化为任意匹配。键为商品、SKU、完整 URL、商城及后端版本，另核对采集指纹。
 - 回读同时验证安全超链接、文本类型、逐行状态、未完成主原因分类与总数，以及 `说明` 页的导出 ID/完成时间；登记写盘超时、同名冲突或磁盘失败时仅移除本次刚创建且未登记的硬链接，既有文件不动。请求时间、捕获时间、说明页整理完成时间与登记记录的成品时间分别记录，不再把渲染前时刻写作成品完成时间。
+
+## fix06（第五版，2026-12-24）临时提前出表
+
+- 已批准：下午可生成**临时提前出表**，由正式 `write_audit_workbook` 生成同一 `summary`/`record_results` 结构，但独立 `early_exports` 命名空间、独立 summary、A/B/C 分类且 C 追加列留空/无填充；不是正式 final，不写正式 manifest/FINALIZED/租约/冻结/18:00 调度。旧 `instant_audit_export.py` 与 early 共用 `delivery_namespace.py` 同一参数化 R4 生命周期，旧根、旧提交/登记格式、下载字节与错误码不变。A/B/C、C 有效页价参与同文档分布、冻结表头金样、真实 R4 命名空间、新 API 与旧页签转接详见 `STEP_1_DASHBOARD.md` 末节及 `docs/acceptance/FIX06_EARLY_CLOSEOUT_V5_20261224.md`。
+- 审批变化：approve/reject 仅对实时正式登记门禁确认的真实 FINALIZED 正式 `record_results` 表（同一打开句柄全字节 SHA-256 恰好命中一条有效登记）开放；单条坏历史候选只记诊断并跳过，不阻断无关有效条目，也不得作为授权依据；只有根不可信或无法枚举才全局 fail-closed，多条有效同摘要仍按歧义拒绝。临时提前表、progress snapshot、`formal_final_v2`、无登记旧 legacy_final/历史 review 一律拒绝。保留原 F 列颜色精确边界、只读预览、候选数/清单 SHA-256 和准确文件/数量/SHA/动作二次授权；细节以 `AGENTS.md` 为唯一权威。

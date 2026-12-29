@@ -1,7 +1,6 @@
 # TESTING.md - 验证指南
 > 增量 tick、SQLite checkpoint、finalize/materializer 与历史 identity 回归命令见 [第一步增量调度手册](docs/runbooks/STEP_1_INCREMENTAL_SCHEDULER.md)。
 > 自动化测试与生产验收分开。测试不能调用真实 `/add`、审批、推送、SQL 或本地爬虫；只有用户明确要求执行某一步时，才按对应 runbook 做生产验收。
-
 ## 1. 环境
 - Python 3.11+；当前机器使用 Python 3.14（`E:\Python314\python.exe -B`）。
 - 安装：`python -m pip install -r requirements.txt`（FastAPI、Pydantic、PyYAML、pytest、httpx、openpyxl、PyMySQL、psutil）。
@@ -15,7 +14,6 @@ $env:PATH='E:\_zcode_tmp\pwsh7;'+$env:PATH   # 真实 PowerShell 7；无则先�
 $env:PSExecutionPolicyPreference='Bypass'    # 仅当本机策略阻止 E 盘未签名脚本时
 ```
 运行：`E:\Python314\python.exe -B -m pytest <files> -q -p no:cacheprovider --basetemp=E:\_zcode_tmp\bt-<name>`
-
 ## 2. 自动化测试
 ### 收集和全量
 ```powershell
@@ -23,7 +21,6 @@ python -m pytest --collect-only -q
 python -m pytest tests -q
 ```
 TESTING.md 不长期写死任何测试总数或通过数；以 `--collect-only` 与实际执行实时输出为准，带日期的实测数量/结果只记录在 `docs/audits/` 的交付报告中。`StarletteDeprecationWarning` 与本机 requests 依赖兼容警告不等于测试失败。
-
 ### 按改动范围（关键回归）
 ```powershell
 # 快照一致性/恢复（重放、跨页重叠、合法重复、漂移重试上限、双侧时间戳、freeze 内容哈希）
@@ -153,7 +150,6 @@ python -m pytest tests\test_backup_verifier.py -q
 python tools\backup_verify\verify_backup.py --backup-root D:\CNNC_PROD_BACKUP\cnnc-prod-runtime\20261209T125323Z --evidence-dir E:\_zcode_tmp\bk-evidence --json
 ```
 任何 manifest/额外文件/哈希/DB failed/命令失败/权限不足/空清单/恢复副本不一致都必须 FAIL；禁止手工汇总覆盖。详见 `docs\runbooks\BACKUP_VERIFICATION.md`。
-
 ## 3. 文档与交接验证
 只改文档时至少运行：
 ```powershell
@@ -170,7 +166,6 @@ Select-String -Path AGENTS.md,CURRENT_STATE.md,TESTING.md,README.md,docs\runbook
 Get-ChildItem runtime -Recurse -Filter BATCH_STATE.md -ErrorAction SilentlyContinue | Select-String -Pattern $secretPatterns
 ```
 验收：AGENTS.md 仍是短总规则；CURRENT_STATE.md 只描述并行发现和交接协议；每个活跃批次只更新自身运行目录 `BATCH_STATE.md`；其他批次状态不构成当前批次启动门；三个 runbook 的输入、授权门、暂停条件和输出与当前代码一致；README 只承担项目概览；没有真实密钥/Cookie/Token/账号/密码/连接串。
-
 ## 4. 第一步验收（权威流程：`docs/runbooks/STEP_1_PRICE_AUDIT.md`）
 ### 运行前
 - 本轮批次目录新目录，`BATCH_STATE.md` 为 `ACTIVE / STEP_1`；其他批次状态不影响本轮。
@@ -193,14 +188,11 @@ Get-ChildItem runtime -Recurse -Filter BATCH_STATE.md -ErrorAction SilentlyConti
 - **完整性收口**：普通 finalize 与 force-finalize 共用 `assess_completeness`；`COMPLETE` 要求冻结快照四计数全 0（`remote_incomplete`、`unresolved_remote_tasks`、`unaccounted_input_rows`、`missing_price_rows`）；缺价只有逐条 `record_id + approved_by/at + frozen_snapshot_id + SHA-256` 的业务例外才可 `COMPLETE_WITH_EXCEPTIONS`；远端未完成/未决/输入丢失不可例外，必为 `BLOCKED`；`ALREADY_FINALIZED` 保留原降级状态，旧 metrics 显示 `COMPLETE_LEGACY_UNVERIFIED`（非绿）。
 - 缺价清单、multi-site manifest 首次只生成 review/manifest 并锁候选数/清单/SHA-256/已审查 Git 提交，设 `WAITING_USER` 且零爬取；二次授权后独立续跑不重跑招商局；初始化/建任务/启用/提优证据异常、exit 2/3、部分/外来/重复输出都不生成 formal final。
 - 驳回/通过不是第一步默认动作：驳回仅限指定最终 Excel 且 F 列黄色（`--fill-colors yellow-only --require-customer-price`）；通过固定排除 F 列红/黄色行并排除客户价空值（0 视为非空）；均需逐批 `rspCode=0000` 证据与写后目标无遗留。
-
 ## 5. 第二步验收（权威流程：`docs/runbooks/STEP_2_MONITOR_STATUS.md`）
 先验证帮助不发网络请求：`python scripts\export_current_monitor_status.py --help`；生产运行只在用户要求第二步时执行。
 验收：中核实际行数等于接口 `count`；SaaS 每批最多 200 个编码且每批成功；`saas_matched + saas_missing = cnnc_total`；`pushable + needs_processing + saas_missing = cnnc_total`；五个固定 Sheet 存在且全量表保留原始 `newPrice`；可推送条件严格为 `isSync=1`、`isSyncStandard=1`、`syncPriceStatus!=5`、`newPrice` 为有限正数；`syncPriceStatus=5` 优先归为价格检测校验失败；SaaS 只读分批明确返回 401 时只刷新并重试一次，第二次失败或任一分批异常时不生成“全量”输出。
-
 ## 6. 第三步验收（权威流程：`docs/runbooks/STEP_3_NO_PUSH_PROCESSING.md`）
 只处理指定监控表中 `是否可推送=否`；每条否记录有 detail 状态，`>=2` 与 `0/1` 分流可按记录对账；基础三文件和待确认清单写入同一新批次目录，不覆盖输入或历史文件；招商局先顺序完成全部 add、启用和提优，再以 `--zs-wait-concurrency` 有界并发等待/导出，并发 worker 没有写操作；每商城都有精确 task_name、taskNumber、mall code 和提优证据；断点重跑复用同批次已有任务或有效导出，不重复 add/启用/提优；`BATCH_STATE.md` 在 `/add` 前已有 `ADD_INTENT`，已有 add 事件但查无任务时 fail-closed；导出使用临时 XLSX 原子替换，复用前表头有效且输入/结果行数一致；结果解析保留页面真实 `商品最小品类单元id`、标题、价格、商城标识和评论，页面 SKU 合法时写 `CONFIRMED`，不得继续把 `zhpq-*` 占位码当真实 SKU；Shared Crawl Cache 命中必须在招商局建任务之前，只有价格、标题、真实 SKU 齐全才直接复用（京东/苏宁还必须有评论证据；`1万+` 等原文可走 `comment_count_raw` 换算）；没有价格的行不填商城标题，京东/苏宁有价格但缺评论数必须显式标记并排除出可导入完整结果模板；`--skip-zhaoshang` 模式没有 add、启用、SQL 或脚本日志；`--auto-stbchina-fallback` 只处理仍缺价的 `stbchina.cn` URL 且须本批次授权；`apply_step3_local_fallback.py` 只消费完整 URL 且 `采集状态=成功`、价格为有限正数的结果；`--detail-reference-fallback` 只补同 `documentId + 完整 URL` 且价格/标题同时为空的行，来源标记 `中核detail参考回填`。
-
 ## 7. SaaS 受控价格补推与推送失败构造（权威流程：`docs/runbooks/SAAS_CONTROLLED_PUSH.md`、`SAAS_PUSH_FAILURE_LAB.md`）
 ID 文件只接受 1 至 500 个不重复纯数字文档 ID；预览不得刷新认证或调用推送，并须将每个 ID 唯一映射到关系 `id`；预览锁定 `push_candidate_count` 和包含状态/关系 `id`/人工跳过动作的 `execution_plan_sha256`，执行参数、保存的 manifest 和刷新认证后的复查必须完全一致；已手工发送或结果不确定的关系 `id` 必须 `SKIP_MANUAL_ATTEMPT`；每项写请求无自动重试，任一失败停止后续项目；成功项逐条 fsync，已有事件或汇总文件时拒绝整批重跑；只有汇总 `COMPLETED` 且确认数等于候选数才能报告成功。推送失败构造只接受一个文档 ID，预览锁定监控行 `id`、有效链接清单和 SHA-256，解绑数量不一致即零写，推送前必须复查 0 条有效链接，`rspCode!=0000` 记 `PUSH_FAILED`（退出码 0），意外成功退出码 2 并转 `BLOCKED`。
 
@@ -246,5 +238,11 @@ python -B -m tools.capacity_lab.incremental_day --rows 10000 --mode both --keep-
 python -B -m pytest tests\test_final_blocker_recovery_20261218.py tests\test_monitoring_timings_20261218.py tests\test_release_rollback.py -q -p no:cacheprovider
 python -B -m pytest tests\test_incremental_price_audit.py -q -p no:cacheprovider -k "backlog_keeps_unsettled or backlog_still_closes_job88 or existing_remote_drain_calls_harvest_for_running"
 ```
+### fix06 临时提前出表与正式登记审批（2026-12-24）
+```powershell
+python -B -m pytest tests\test_fix06_early_closeout.py tests\test_fix06_header_gold.py tests\test_fix06_r4_namespace.py tests\test_fix06_r4_early_equivalents.py tests\test_fix06_legacy_compatibility.py tests\test_fix06_approval_gate.py tests\test_instant_audit_export.py tests\test_instant_export_api.py -q -p no:cacheprovider --basetemp=E:\_zcode_tmp\bt-fix06
+node tests\js\run_dashboard_js_tests.js
+```
+覆盖 A/B/C（C 追加列留空无色、B 官方失败投影）、C 有效页价参与同文档分布、独立 summary（客户价缺失只含 NOT_PROVIDED/DETAIL_REQUEST_SKIPPED/NOT_FOUND/DETAIL_PARSE_FAILED，DETAIL_REQUEST_FAILED 只计请求失败，逐状态互斥且 B/C 不污染）、冻结表头金样漂移、旧/early 共用同一 R4 生命周期与 baseline 旧可靠性矩阵恢复/迁移（并发、崩溃、超时、撤销、损坏登记、orphan、同名冲突、P1/P2/P3、旧 v1/v2 与恢复隔离）、实时 FINALIZED 登记枚举（坏候选诊断跳过、有效候选继续授权、仅无效匹配拒绝、多条有效同摘要歧义）与同字节 SHA 审批门禁、旧 API 转接、旧 v1/v2 只读兼容与 JS 状态保持/202 不成功。所有进程仅使用 E 盘临时路径和合成 SQLite/Excel，不触真实认证、网络、审批、生产库或任务；实际结果以原始 stdout/stderr 和退出码为准，不预写“通过”。
 - 业务口径：`final.blocker_attribution`/`performance.manual_blockers` 从冻结业务行与 `remote_job_id` 直接归因；job86 应 `final.pending=17`、范围内人工任务 1 个、影响 17 条，不出现 `excluded_out_of_scope`，无法证明范围时未归属/未知。价格门禁只用正向允许：`MANUAL_REQUIRED` 全有效精确成功 + POST/身份证据（job88 不改原 state）；旧本地兜底仅 `SUBMITTED/SUBMIT_UNKNOWN/MANUAL_REQUIRED` 全成功且至少一条 `本地兜底:*`；其余状态及缺失/空/未知/孤儿 fail-closed。`CUSTOMER_NOT_FOUND/LOOKUP_FAILED` 仅经共享 `effective_page_price_required()` 豁免；失败/未知/缺价/正价矛盾仍必爬。latest-tick 整组替换缺席动态键，保留其他模块累计、真实 0 和缺字段未知。
 - 回滚测试不执行真实任务：白名单/XML 身份用 fake rows，重启用 spy；所有失败路径 `task_stop_count=task_start_count=0`。`runtime_root` 绑定 manifest；锁异常未知即拒绝；数据库 family 含主库+非空 WAL/journal；`git archive`/dirty overlay 不含模拟敏感标记。R3（2026-12-22）：先设 `$env:PATH='E:\_zcode_tmp\pwsh7;'+$env:PATH`，在 E 盘临时目录运行 `pytest tests\test_release_rollback.py tests\test_final_blocker_recovery_20261218.py -k r3_`（隔离 junction 改指/同内容换目录、完整 Task XML/额外动作/重启前变化、Unicode NUL 改名谱系、重复业务行/row_ordinal、严格 POST 类型、复合写者）；`RUN` 项仅为 fake/temp Git 与重启替身，真实回滚/任务为 NOT_RUN。全量前先核实 Python/Node/内置 pwsh7 可执行；普通安全 staged-added 中文文件与模拟敏感内容严格区分，不依赖全局 Git `core.quotepath`。R4（2026-12-22）：仅隔离 tmp SQLite/假回调边界，F1 新增 `tests/test_r4_f1_post_attempted_recovery.py`（raw `post_attempted` 0/1/±0.5/2/-1/2.5/空串/bad、原始类型映射、真实 `_submit`/claim/release/recovery/prewarm probe/manual rebuild/harvest-only/drain/tick 坏 POST 单 job 隔离与合法 peer）及主独立 `tests/test_r4_main_independent.py`；回滚在 `tests/test_release_rollback.py` 增加 `-k r4_f`（F2 历史/索引敏感源统一排除与纯标记全产物扫描、F3 省略/显式 prod-root 的根联接改指及边界复核、F4 片段级写者归属/包装/模块/纯读放行）及主独立 `tests/test_r4_main_rollback_independent.py`。R4 不可变基线为 R3 工作树（候选内 `R4_BASELINE_FILES`/证据清单）；全量结果与最终指纹仅由主智能体在冻结候选统一实跑，历史 R3 的 5899/329 等数字不能代替本轮结果。R5（2026-12-22）：新增 `tests/test_r5_rollback_g1_g2.py`（G1 再次改名/暂存编辑的归档、overlay、patch、副本全产物唯一标记扫描；G2 reset 后默认/显式与重启开/关的统一绑定复核、单次 reset 与零副作用）、`tests/test_r5_precheck_g3_g4.py`（G3/G4 真实临时 junction、物理/逻辑对象身份、逐调用写目标、P/W/D/J/U 完整矩阵、argparse 缩写与重复/等号/包装、三片段混排、预检与最终复查）和 `tests/test_r5_same_origin_controls.py`（同类显式写目标、只读输入不污染外仓写、普通 staged rename 补丁/overlay 可逆、截断 status 记录 fail-closed）。全部仅用 E 盘隔离 Git/SQLite/假回调；真实回滚/任务/生产操作仍为 NOT_RUN，最终计数与指纹以 R5 验收报告和冻结候选全量回归为准。R5 独立审计整改追加同一文件的 10 条回归：忽略目录/全工作树敏感源复制、按子解析器的写选项缩写（`--out/--outp` 等）、`tick -H` 不被误当 help、`-mMODULE`、PowerShell `-EncodedCommand/-e/-ec` 与 `-Command` 组合、Where-Object 脚本块内嵌套写者、`git show`/`Get-Content` 只读不误判、reset 后重启 TimeoutExpired 的结构化 `ROLLBACK_INCOMPLETE` 与持久记录；真实回归/独立审计证据在 R5 验收证据目录。 R5 单智能体复审追加（2026-12-23）：新增 `tests/test_r5_followup_review.py` 20 例，全部仅用 E 盘临时 Git/SQLite/无害标记/模拟进程与 junction：P1 比较 `git diff HEAD` 旧侧 HEAD blob、索引与工作树新侧，敏感旧侧命中时改写、删除、改名、二进制补丁均整条排除两端，普通控制文件补丁可还原；G2 覆盖 reset 调用前超时、真实 reset 后结果丢失、结果丢失且身份不可读，要求 `execution_state=NOT_EXECUTED|EXECUTED|UNKNOWN`、结构化持久化、CLI 非零、最多一次 reset、不重启任务；G3 覆盖显式/默认日期目录共享状态库在初始预检与最终复查均拒绝、不同日期/纯外仓允许、不可解析 root 阻断，以及 dispatch 和 scheduled wrapper 同源消费者。先设 `$env:PATH='E:\_zcode_tmp\pwsh7;'+$env:PATH`，在候选根运行 `pytest tests\test_r5_followup_review.py -q -p no:cacheprovider`；真实回滚/任务/生产操作不在测试中执行。 CNNC_Flash1214 fix03/fix04/fix05（仅R4本轮上线，R1/R2/R3冻结）：新增/强化登录任务双绑定、实例快照提交与持久撤销墓碑/不可读同键fail-closed/真实分阶段计时等回归，使用隔离E盘合成夹具及真实Windows文件占用；明细见 docs/acceptance/CNNC_Flash1214_ACCEPTANCE.md 与 fix05 离线证据。

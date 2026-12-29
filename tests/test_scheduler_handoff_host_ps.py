@@ -101,7 +101,7 @@ def _run_host(
     env = {
         **os.environ,
         "FAKE_CLI_LOG": str(log), "FAKE_CLI_MARKER": str(marker),
-        "TEMP": r"E:\CodexData\temp", "TMP": r"E:\CodexData\temp",
+        "TEMP": r"E:\_zcode_tmp", "TMP": r"E:\_zcode_tmp",
         "PYTHONDONTWRITEBYTECODE": "1",
     }
     if extra_env:
@@ -394,8 +394,8 @@ def test_host_valid_receipt_returning_after_exhaustion_probe_still_finishes(tmp_
             timeout=30,
             env={
                 **os.environ,
-                "TEMP": r"E:\CodexData\temp",
-                "TMP": r"E:\CodexData\temp",
+                "TEMP": r"E:\_zcode_tmp",
+                "TMP": r"E:\_zcode_tmp",
                 "PYTHONDONTWRITEBYTECODE": "1",
                 "PYTHONUTF8": "1",
             },

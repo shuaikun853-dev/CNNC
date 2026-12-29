@@ -13,7 +13,7 @@ import sqlite3
 from typing import Any
 
 from app.services.audit_deliveries import (
-    latest_snapshot_delivery,
+    latest_early_closeout_delivery,
     verify_final_delivery,
 )
 from app.services.customer_growth_watch import (
@@ -198,7 +198,17 @@ def _revision_material(
             },
             "snapshot": {
                 key: snapshot_delivery.get(key)
-                for key in ("available", "state", "reason_code", "delivery_id", "workbook_sha256", "row_count", "completed_at")
+                for key in (
+                    "available",
+                    "kind",
+                    "state",
+                    "reason_code",
+                    "delivery_id",
+                    "workbook_sha256",
+                    "row_count",
+                    "role_counts",
+                    "completed_at",
+                )
             },
         },
     }
@@ -223,13 +233,13 @@ def build_live_payload(
         closeout, writer = _closeout_and_writer(business_date, None)
         handoff = _handoff_view(business_date, None, current)
         final_delivery = verify_final_delivery(business_date)
-        snapshot_delivery = latest_snapshot_delivery(business_date)
+        snapshot_delivery = latest_early_closeout_delivery(business_date)
     else:
         customer, saas, growth = _customer_and_saas(paths.state_path, business_date, current)
         closeout, writer = _closeout_and_writer(business_date, runtime_root)
         handoff = _handoff_view(business_date, runtime_root, current)
         final_delivery = verify_final_delivery(business_date, runtime_root)
-        snapshot_delivery = latest_snapshot_delivery(business_date, runtime_root)
+        snapshot_delivery = latest_early_closeout_delivery(business_date, runtime_root)
     material = _revision_material(
         business_date=business_date,
         customer=customer,
@@ -258,6 +268,7 @@ def build_live_payload(
         "delivery": {
             "final": final_delivery,
             "snapshot": snapshot_delivery,
+            "early": snapshot_delivery,
         },
     }
 

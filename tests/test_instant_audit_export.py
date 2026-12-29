@@ -21,6 +21,7 @@ from openpyxl import load_workbook
 from openpyxl.styles import PatternFill
 
 from app.services import instant_audit_export as exp
+from app.services import delivery_namespace as dn
 from app.services.audit_deliveries import load_delivery_bytes, verify_snapshot_delivery
 from app.services.cnnc_file_identity import (
     SNAPSHOT_SHEET, inspect_audit_workbook,
@@ -209,9 +210,9 @@ def test_export_writes_new_identity_snapshot_with_real_row_status_and_hash(tmp_p
         wb.close()
     identity = inspect_audit_workbook(path)
     assert identity.kind == "progress_snapshot" and identity.approval_allowed is False
-    with pytest.raises(ValueError, match="NEW_FORMAT_APPROVAL_FORBIDDEN"):
+    with pytest.raises(ValueError, match="FORMAL_ACTION_NOT_REGISTERED"):
         approve.load_approve_candidates(path)
-    with pytest.raises(ValueError, match="NEW_FORMAT_APPROVAL_FORBIDDEN"):
+    with pytest.raises(ValueError, match="FORMAL_ACTION_NOT_REGISTERED"):
         reject.load_reject_candidates(path)
     verified = verify_snapshot_delivery(export_id, DAY, root)
     assert verified["available"] is True
@@ -1380,7 +1381,7 @@ def test_r4_private_staging_crossing_deadline_is_never_committed(tmp_path, monke
     commits = paths.run_dir / "instant_exports" / "commits"
     keep = _export(root, key="commit-marker-keep", timeout_seconds=10.0)
     mono = _ManualMono()
-    original_write = exp._write_exclusive_bytes
+    original_write = dn.write_exclusive_bytes
     hits = []
 
     def stage_then_exceed_deadline(path, data):
@@ -1390,7 +1391,7 @@ def test_r4_private_staging_crossing_deadline_is_never_committed(tmp_path, monke
             mono.advance(5.5)  # record persisted, but its common budget was exhausted
         return result
 
-    monkeypatch.setattr(exp, "_write_exclusive_bytes", stage_then_exceed_deadline)
+    monkeypatch.setattr(dn, "write_exclusive_bytes", stage_then_exceed_deadline)
     with pytest.raises(exp.InstantExportError) as raised:
         _export(root, key="private-stage-late", timeout_seconds=5.0, monotonic=mono)
     assert raised.value.code == "EXPORT_TIMEOUT"
@@ -1941,7 +1942,7 @@ def test_r4_unrevocable_late_commit_returns_success_instead_of_contradictory_tim
         return result
 
     monkeypatch.setattr(exp.os, "link", link_then_lock_and_expire)
-    monkeypatch.setattr(exp, "_write_revocation_marker", lambda *a, **k: False)
+    monkeypatch.setattr(dn, "revoke_attempt", lambda *a, **k: False)
     try:
         result = _export(
             root, key="unrevocable-key", timeout_seconds=5.0, monotonic=mono,

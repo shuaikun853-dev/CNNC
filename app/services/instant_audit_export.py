@@ -14,7 +14,6 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
-import stat
 import time
 from typing import Any, Callable, Mapping
 from uuid import uuid4
@@ -35,7 +34,13 @@ from app.services.audit_display_v2 import (
     should_paint_title_not_same,
     validate_f_title_header,
 )
-from app.services.daily_audit_store import ProcessLock
+from app.services.delivery_namespace import (
+    INSTANT_SNAPSHOT_NAMESPACE,
+    acquire_export_lock,
+    find_idempotent_delivery,
+    publish_delivery_attempt,
+    quiesce_and_recover,
+)
 from app.services.incremental_audit_runtime import (
     runtime_paths, _configured_model_name, TITLE_MATCH_PROMPT_VERSION, TITLE_MATCH_SCHEMA_VERSION,
 )
@@ -622,199 +627,17 @@ def _export_lock(
     request_deadline: float,
     *,
     monotonic: Callable[[], float] | None = None,
-) -> ProcessLock:
+) -> Any:
     mono = monotonic or time.monotonic
-    lock_path = paths.run_dir / "instant_exports" / ".export.lock"
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    lock_deadline = min(request_deadline, mono() + _EXPORT_LOCK_WAIT)
-    while True:
-        if mono() >= request_deadline:
-            raise InstantExportError("EXPORT_TIMEOUT", status=504)
-        lock = ProcessLock(lock_path)
-        try:
-            return lock.acquire(owner={"pid": os.getpid(), "command": "instant-snapshot-export"})
-        except Exception as exc:  # LeaseUnavailable
-            now = mono()
-            if now >= request_deadline:
-                raise InstantExportError("EXPORT_TIMEOUT", status=504) from exc
-            if now >= lock_deadline:
-                raise InstantExportError("EXPORT_BUSY", "已有即时出表正在进行，请稍后重试", status=429) from exc
-            time.sleep(min(0.03, max(0.001, min(request_deadline, lock_deadline) - now)))
-
-
-def _publication_gate(
-    paths: Any,
-    deadline: float,
-    monotonic: Callable[[], float],
-    *,
-    owner: Mapping[str, Any],
-) -> ProcessLock:
-    from app.services.audit_deliveries import _snapshot_delivery_gate_path_for_paths
-
-    gate = ProcessLock(_snapshot_delivery_gate_path_for_paths(paths))
-    while True:
-        if monotonic() >= deadline:
-            raise InstantExportError("EXPORT_TIMEOUT", status=504)
-        try:
-            return gate.acquire(owner=owner)
-        except Exception as exc:  # bounded wait for a cross-process reader gate
-            now = monotonic()
-            if now >= deadline:
-                raise InstantExportError("EXPORT_TIMEOUT", status=504) from exc
-            time.sleep(min(0.02, max(0.001, deadline - now)))
-
-
-_ATTEMPT_RE = re.compile(r"^att_[0-9a-f]{32}$")
-_ATTEMPT_FILES = {"owner.json", "workbook.xlsx", "record.json", "commit.json"}
-_REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-
-
-def _json_bytes(payload: Mapping[str, Any]) -> bytes:
-    return json.dumps(
-        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-    ).encode("utf-8")
-
-
-def _write_exclusive_bytes(path: Path, data: bytes) -> None:
-    with path.open("xb") as stream:
-        stream.write(data)
-        stream.flush()
-        os.fsync(stream.fileno())
-
-
-def _regular_info(path: Path) -> os.stat_result | None:
-    try:
-        info = os.lstat(path)
-    except OSError:
-        return None
-    if (
-        not stat.S_ISREG(info.st_mode)
-        or getattr(info, "st_file_attributes", 0) & _REPARSE
-        or getattr(info, "st_nlink", 1) not in (1, 2)
-    ):
-        return None
-    return info
-
-
-def _owned_file_identity(path: Path) -> dict[str, Any]:
-    info = _regular_info(path)
-    if info is None:
-        raise OSError(f"not an ordinary private attempt file: {path.name}")
-    data = path.read_bytes()
-    return {
-        "sha256": hashlib.sha256(data).hexdigest(),
-        "size": len(data),
-        "device": int(getattr(info, "st_dev", 0)),
-        "inode": int(getattr(info, "st_ino", 0)),
-    }
-
-
-def _write_owner(attempt_dir: Path, owner: Mapping[str, Any]) -> None:
-    raw = _json_bytes(owner)
-    temp = attempt_dir / f".owner.{secrets.token_hex(8)}.new"
-    try:
-        _write_exclusive_bytes(temp, raw)
-        os.replace(temp, attempt_dir / "owner.json")
-    finally:
-        try:
-            temp.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-
-def _record_owner_file(owner: dict[str, Any], attempt_dir: Path, name: str) -> None:
-    owner.setdefault("files", {})[name] = _owned_file_identity(attempt_dir / name)
-    _write_owner(attempt_dir, owner)
-
-
-def _owner_manifest_for_attempt(run_dir: Path, attempt_id: str) -> dict[str, Any] | None:
-    """Return ownership only when directory and every file identity still match."""
-
-    if not _ATTEMPT_RE.fullmatch(attempt_id):
-        return None
-    attempt_dir = run_dir / "instant_exports" / "attempts" / attempt_id
-    try:
-        directory_info = os.lstat(attempt_dir)
-        if (
-            not stat.S_ISDIR(directory_info.st_mode)
-            or getattr(directory_info, "st_file_attributes", 0) & _REPARSE
-        ):
-            return None
-        entries = {entry.name for entry in attempt_dir.iterdir()}
-    except OSError:
-        return None
-    if not entries or not entries.issubset(_ATTEMPT_FILES) or "owner.json" not in entries:
-        return None
-    owner_path = attempt_dir / "owner.json"
-    if _regular_info(owner_path) is None:
-        return None
-    try:
-        owner = json.loads(owner_path.read_bytes().decode("utf-8"))
-    except (OSError, ValueError, UnicodeError):
-        return None
-    if not isinstance(owner, dict):
-        return None
-    if (
-        type(owner.get("schema_version")) is not int
-        or owner.get("schema_version") != 2
-        or owner.get("kind") != "instant_snapshot_attempt_owner"
-        or owner.get("attempt_id") != attempt_id
-        or not isinstance(owner.get("nonce"), str)
-        or len(str(owner.get("nonce") or "")) != 32
-    ):
-        return None
-    directory_identity = owner.get("directory_identity")
-    if not isinstance(directory_identity, dict) or (
-        directory_identity.get("device"), directory_identity.get("inode")
-    ) != (int(getattr(directory_info, "st_dev", 0)), int(getattr(directory_info, "st_ino", 0))):
-        return None
-    files = owner.get("files")
-    if not isinstance(files, dict) or not files:
-        return None
-    expected_entries = set(files) | {"owner.json"}
-    if entries != expected_entries:
-        return None
-    for name, recorded in files.items():
-        if name not in _ATTEMPT_FILES or name == "owner.json" or not isinstance(recorded, dict):
-            return None
-        path = attempt_dir / name
-        info = _regular_info(path)
-        if info is None:
-            return None
-        if (
-            int(getattr(info, "st_dev", 0)),
-            int(getattr(info, "st_ino", 0)),
-            int(info.st_size),
-        ) != (recorded.get("device"), recorded.get("inode"), recorded.get("size")):
-            return None
-        try:
-            if hashlib.sha256(path.read_bytes()).hexdigest() != recorded.get("sha256"):
-                return None
-        except OSError:
-            return None
-    return owner
-
-
-def _quarantine_owned_attempt(run_dir: Path, attempt_id: str) -> int:
-    """Move one whole private attempt only after re-proving recorded ownership."""
-
-    if _owner_manifest_for_attempt(run_dir, attempt_id) is None:
-        return 0
-    attempt_dir = run_dir / "instant_exports" / "attempts" / attempt_id
-    parent = run_dir / "quarantine" / "instant_exports" / "attempts"
-    try:
-        parent.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        return 0
-    destination = parent / f"{attempt_id}.{secrets.token_hex(8)}"
-    # Revalidate immediately before the rename; unknown/replaced ownership is left untouched.
-    if _owner_manifest_for_attempt(run_dir, attempt_id) is None:
-        return 0
-    try:
-        os.replace(attempt_dir, destination)
-        return 1
-    except OSError:
-        return 0
+    return acquire_export_lock(
+        INSTANT_SNAPSHOT_NAMESPACE,
+        paths,
+        request_deadline,
+        mono,
+        error_cls=InstantExportError,
+        wait_seconds=_EXPORT_LOCK_WAIT,
+        owner={"pid": os.getpid(), "command": "instant-snapshot-export"},
+    )
 
 
 def _legacy_export_namespace_occupied(paths: Any, export_id: str) -> bool:
@@ -836,70 +659,6 @@ def _legacy_export_namespace_occupied(paths: Any, export_id: str) -> bool:
     return False
 
 
-def _recover_unfinished_exports(paths: Any, business_date: str) -> int:
-    """Writer-only cleanup of dead v2 private attempts; never touches old/public files."""
-
-    from app.services.audit_deliveries import (
-        EXPORT_ID_RE,
-        _delivery_gate_active_for_paths,
-        _snapshot_commit_path_for_paths,
-    )
-
-    if _delivery_gate_active_for_paths(paths):
-        return 0
-    attempts = paths.run_dir / "instant_exports" / "attempts"
-    if not attempts.is_dir():
-        return 0
-    try:
-        names = sorted(path.name for path in attempts.iterdir())
-    except OSError:
-        return 0
-    moved = 0
-    for attempt_id in names:
-        attempt_dir = attempts / attempt_id
-        owner_path = attempt_dir / "owner.json"
-        owner_info = _regular_info(owner_path)
-        if owner_info is None:
-            continue
-        try:
-            quick_owner = json.loads(owner_path.read_bytes().decode("utf-8"))
-        except (OSError, ValueError, UnicodeError):
-            continue
-        if not isinstance(quick_owner, dict):
-            continue
-        quick_export_id = str(quick_owner.get("export_id") or "")
-        if not EXPORT_ID_RE.fullmatch(quick_export_id):
-            continue
-        # Committed attempts are immutable live history: skip before hashing their
-        # (potentially large) workbook on every later export.
-        if os.path.lexists(_snapshot_commit_path_for_paths(paths, quick_export_id)):
-            continue
-        owner = _owner_manifest_for_attempt(paths.run_dir, attempt_id)
-        if owner is None or owner.get("business_date") != business_date:
-            continue
-        export_id = str(owner.get("export_id") or "")
-        if export_id != quick_export_id:
-            continue
-        # The lightweight check above is revalidated against the full owner
-        # manifest; any public commit marker keeps the whole attempt untouched.
-        moved += _quarantine_owned_attempt(paths.run_dir, attempt_id)
-    return moved
-
-
-def _quiesce_and_recover(
-    paths: Any, business_date: str, mono: Callable[[], float], deadline: float
-) -> None:
-    from app.services.audit_deliveries import _delivery_gate_active_for_paths
-
-    while _delivery_gate_active_for_paths(paths):
-        if mono() >= deadline:
-            raise InstantExportError("EXPORT_TIMEOUT", status=504)
-        time.sleep(0.02)
-    _recover_unfinished_exports(paths, business_date)
-    if mono() >= deadline:
-        raise InstantExportError("EXPORT_TIMEOUT", status=504)
-
-
 _UNCERTAIN_SNAPSHOT_ERRORS = {
     "SNAPSHOT_COMMIT_UNREADABLE",
     "SNAPSHOT_COMMIT_RECORD_MISSING",
@@ -909,139 +668,47 @@ _UNCERTAIN_SNAPSHOT_ERRORS = {
 }
 
 
-def _write_revocation_marker(
-    paths: Any, export_id: str, attempt_id: str, business_date: str, reason: str
-) -> bool:
-    """Durably tombstone this exact attempt outside the public commit directory."""
-
-    from app.services.audit_deliveries import _snapshot_revocation_path_for_attempt
-
-    marker = _snapshot_revocation_path_for_attempt(paths, attempt_id)
-    payload = {
-        "schema_version": 2,
-        "kind": "instant_snapshot_revocation",
-        "export_id": export_id,
-        "attempt_id": attempt_id,
-        "business_date": business_date,
-        "reason": reason,
-    }
-    try:
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        _write_exclusive_bytes(marker, _json_bytes(payload))
-    except FileExistsError:
-        pass
-    except OSError:
-        pass
-    try:
-        os.lstat(marker)
-        return True
-    except OSError:
-        return False
-
-
-def _timed_record_view(
-    record: Mapping[str, Any],
-    timings: Mapping[str, float],
-    registration_started: float,
-    started_perf: float,
-) -> dict[str, Any]:
-    """Return timing observations without mutating the immutable staged record."""
-
-    finished = time.perf_counter()
-    observed = dict(timings)
-    observed["register_ms"] = round((finished - registration_started) * 1000.0, 3)
-    observed["total_server_ms"] = round((finished - started_perf) * 1000.0, 3)
-    return {**dict(record), "timings_ms": observed}
-
-
-def _find_idempotent(paths: Any, digest: str, business_date: str | None = None) -> dict[str, Any] | None:
+def _find_idempotent(
+    paths: Any, digest: str, business_date: str | None = None
+) -> dict[str, Any] | None:
     if business_date is None:
         return None
-    from app.services.audit_deliveries import (
-        EXPORT_ID_RE,
-        _load_snapshot_record,
-        _snapshot_path_present,
-    )
+    from app.services.audit_deliveries import _load_snapshot_record
 
-    ids: set[str] = set()
-    request_fingerprint = hashlib.sha256(
-        f"{business_date}|{TENANT_ID}|{POOL_ID}|snapshot|{digest}".encode("utf-8")
-    ).hexdigest()
-    for directory in (
-        paths.run_dir / "instant_exports" / "commits",
-        paths.run_dir / "instant_exports" / "registry",
-    ):
-        try:
-            info = os.lstat(directory)
-        except FileNotFoundError:
-            continue
-        except OSError as exc:
-            raise InstantExportError("EXPORT_REGISTRY_UNVERIFIABLE", status=503) from exc
-        if (
-            not stat.S_ISDIR(info.st_mode)
-            or getattr(info, "st_file_attributes", 0) & _REPARSE
-        ):
-            raise InstantExportError("EXPORT_REGISTRY_UNVERIFIABLE", status=503)
-        try:
-            entries = list(directory.iterdir())
-        except OSError as exc:
-            raise InstantExportError("EXPORT_REGISTRY_UNVERIFIABLE", status=503) from exc
-        for path in entries:
-            if not path.name.endswith(".json") or not path.name.startswith("exp_"):
-                continue
-            export_id = path.name[:-5]
-            if EXPORT_ID_RE.fullmatch(export_id):
-                ids.add(export_id)
-    for export_id in sorted(ids):
-        commit_path = paths.run_dir / "instant_exports" / "commits" / f"{export_id}.json"
-        registry_path = paths.run_dir / "instant_exports" / "registry" / f"{export_id}.json"
-        lookup_path = commit_path if _snapshot_path_present(commit_path) else registry_path
-        try:
-            lookup_info = os.lstat(lookup_path)
-            if (
-                not stat.S_ISREG(lookup_info.st_mode)
-                or getattr(lookup_info, "st_file_attributes", 0) & _REPARSE
-            ):
-                raise OSError("lookup path is not an ordinary file")
-            candidate = json.loads(lookup_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, ValueError) as exc:
-            raise InstantExportError("EXPORT_REGISTRY_UNVERIFIABLE", status=503) from exc
-        if not isinstance(candidate, dict):
-            raise InstantExportError("EXPORT_REGISTRY_UNVERIFIABLE", status=503)
-        candidate_key = candidate.get("idempotency_key_sha256")
-        candidate_fingerprint = candidate.get("request_fingerprint")
-        key_valid = (
-            isinstance(candidate_key, str)
-            and re.fullmatch(r"[0-9a-f]{64}", candidate_key) is not None
-        )
-        fingerprint_valid = (
-            isinstance(candidate_fingerprint, str)
-            and re.fullmatch(r"[0-9a-f]{64}", candidate_fingerprint) is not None
-        )
-        if not key_valid and not fingerprint_valid:
-            raise InstantExportError("EXPORT_REGISTRY_UNVERIFIABLE", status=503)
-        # Both are durable bindings of the same idempotency request. If one was
-        # damaged or rewritten, the other must still prevent a duplicate; never
-        # identify a candidate by a single mutable-looking field alone.
-        same_key = (
-            (key_valid and candidate_key == digest)
-            or (fingerprint_valid and candidate_fingerprint == request_fingerprint)
-        )
-        if not same_key:
-            continue
-        record, error = _load_snapshot_record(
+    def inspect_candidate(export_id: str) -> tuple[Mapping[str, Any] | None, str]:
+        return _load_snapshot_record(
             export_id, business_date, paths.run_dir.parent, fresh=True
         )
-        if error == "SNAPSHOT_PUBLICATION_REVOKED":
-            continue
-        if error in _UNCERTAIN_SNAPSHOT_ERRORS:
-            raise InstantExportError("EXPORT_REGISTRY_UNVERIFIABLE", status=503)
-        if record is None:
-            raise InstantExportError("REGISTERED_EXPORT_UNAVAILABLE", status=409)
-        if record.get("idempotency_key_sha256") == digest:
-            return record
-        raise InstantExportError("EXPORT_REGISTRY_UNVERIFIABLE", status=503)
-    return None
+
+    return find_idempotent_delivery(
+        INSTANT_SNAPSHOT_NAMESPACE,
+        paths,
+        key_hash=digest,
+        request_fingerprint=INSTANT_SNAPSHOT_NAMESPACE.request_fingerprint(
+            business_date, digest
+        ),
+        business_date=business_date,
+        error_cls=InstantExportError,
+        inspect_candidate=inspect_candidate,
+        revoked_reason="SNAPSHOT_PUBLICATION_REVOKED",
+        uncertain_reasons=_UNCERTAIN_SNAPSHOT_ERRORS,
+    )
+
+
+def _quiesce_and_recover(
+    paths: Any, business_date: str, mono: Callable[[], float], deadline: float
+) -> None:
+    from app.services.audit_deliveries import EXPORT_ID_RE
+
+    quiesce_and_recover(
+        INSTANT_SNAPSHOT_NAMESPACE,
+        paths,
+        business_date,
+        mono,
+        deadline,
+        export_id_re=EXPORT_ID_RE,
+        error_cls=InstantExportError,
+    )
 
 
 def create_instant_snapshot_export(
@@ -1071,10 +738,10 @@ def create_instant_snapshot_export(
             return anchor + timedelta(seconds=mono() - started_monotonic)
 
     requested_at = _iso_now(now if now is not None else wall_clock())
-    key_hash = hashlib.sha256(str(idempotency_key).encode("utf-8")).hexdigest()
-    request_fingerprint = hashlib.sha256(
-        f"{business_date}|{TENANT_ID}|{POOL_ID}|snapshot|{key_hash}".encode("utf-8")
-    ).hexdigest()
+    key_hash = INSTANT_SNAPSHOT_NAMESPACE.idempotency_key_hash(str(idempotency_key))
+    request_fingerprint = INSTANT_SNAPSHOT_NAMESPACE.request_fingerprint(
+        business_date, key_hash
+    )
     paths = runtime_paths(business_date, runtime_root)
     if not paths.state_path.is_file():
         raise InstantExportError("NO_TRUSTED_SNAPSHOT", "当日尚无可信快照，无法生成当前结果", status=409)
@@ -1207,86 +874,36 @@ def create_instant_snapshot_export(
             "captured_at": captured_at,
             "data_version": "snap-" + capture_hash[:20],
         }
-        export_root = paths.run_dir / "instant_exports"
-        attempts_dir = export_root / "attempts"
-        commits_dir = export_root / "commits"
-        revocations_dir = export_root / "revocations"
-        try:
-            attempts_dir.mkdir(parents=True, exist_ok=True)
-            commits_dir.mkdir(parents=True, exist_ok=True)
-            revocations_dir.mkdir(parents=True, exist_ok=True)
-            attempt_dir = attempts_dir / attempt_id
-            attempt_dir.mkdir(exist_ok=False)
-        except FileExistsError as exc:
-            raise InstantExportError("EXPORT_NAME_CONFLICT", status=409) from exc
-        except OSError as exc:
-            raise InstantExportError("EXPORT_PUBLISH_FAILED", status=503) from exc
-        workbook_path = attempt_dir / "workbook.xlsx"
-        record_path = attempt_dir / "record.json"
-        commit_path = attempt_dir / "commit.json"
-        from app.services.audit_deliveries import (
-            _snapshot_commit_path_for_paths,
-            verify_snapshot_delivery,
-        )
+        if mono() >= deadline:
+            raise InstantExportError("EXPORT_TIMEOUT", status=504)
+        from app.services.audit_deliveries import verify_snapshot_delivery
 
-        public_commit_path = _snapshot_commit_path_for_paths(paths, export_id)
-        owner: dict[str, Any] = {
-            "schema_version": 2,
-            "kind": "instant_snapshot_attempt_owner",
-            "attempt_id": attempt_id,
-            "export_id": export_id,
-            "business_date": business_date,
-            "tenant_id": TENANT_ID,
-            "commodity_pool_id": POOL_ID,
-            "nonce": secrets.token_hex(16),
-            "created_pid": os.getpid(),
-            "files": {},
-        }
-        committed = False
-        public_commit_created = False
-        gate: ProcessLock | None = None
-        try:
-            try:
-                _write_exclusive_bytes(attempt_dir / "owner.json", _json_bytes(owner))
-            except OSError as exc:
-                raise InstantExportError("EXPORT_PUBLISH_FAILED", status=503) from exc
-            render_started = time.perf_counter()
-            _write_workbook(workbook_path, captured, wall_clock)
-            timings["render_write_ms"] = round((time.perf_counter() - render_started) * 1000.0, 3)
-            try:
-                _record_owner_file(owner, attempt_dir, "workbook.xlsx")
-            except OSError as exc:
-                raise InstantExportError("EXPORT_REGISTRY_WRITE_FAILED", status=503) from exc
-            if mono() >= deadline:
-                raise InstantExportError("EXPORT_TIMEOUT", status=504)
-            readback_started = time.perf_counter()
-            _validate_written_file(workbook_path, captured)
-            workbook_raw = workbook_path.read_bytes()
-            workbook_hash = hashlib.sha256(workbook_raw).hexdigest()
-            timings["reopen_validate_hash_ms"] = round((time.perf_counter() - readback_started) * 1000.0, 3)
-            if mono() >= deadline:
-                raise InstantExportError("EXPORT_TIMEOUT", status=504)
-            completed_at = _iso_now(wall_clock())
-            captured["completed_at"] = completed_at
-            registration_started = time.perf_counter()
-            timings["pre_register_ms"] = round((registration_started - started_perf) * 1000.0, 3)
-            record = {
+        def write_workbook(path: Path) -> Mapping[str, Any]:
+            _write_workbook(path, captured, wall_clock)
+            return {"rendered_at": captured.get("rendered_at")}
+
+        def validate_written_file(path: Path) -> None:
+            _validate_written_file(path, captured)
+
+        def build_record(context: Mapping[str, Any]) -> Mapping[str, Any]:
+            elapsed_ms = round((mono() - started_monotonic) * 1000.0, 3)
+            return {
                 "schema_version": 2,
-                "delivery_format": "instant_snapshot_commit_v2",
+                "delivery_format": INSTANT_SNAPSHOT_NAMESPACE.delivery_format,
                 "export_id": export_id,
                 "attempt_id": attempt_id,
                 "business_date": business_date,
                 "tenant_id": TENANT_ID,
                 "commodity_pool_id": POOL_ID,
                 "status": "REGISTERED",
-                "display_version": "progress_snapshot_v1",
+                "display_version": INSTANT_SNAPSHOT_NAMESPACE.display_version,
                 "source_snapshot_id": snapshot_id,
                 "membership_source_id": captured["membership_source_id"],
                 "selection": selection,
                 "captured_at": captured_at,
                 "requested_at": requested_at,
-                "rendered_at": captured["rendered_at"],
-                "completed_at": completed_at,
+                "rendered_at": context["rendered_at"],
+                "completed_at": context["completed_at"],
                 "data_version": captured["data_version"],
                 "row_count": len(captured_rows),
                 "completed_count": completed_count,
@@ -1295,8 +912,10 @@ def create_instant_snapshot_export(
                 "capture_sha256": capture_hash,
                 "idempotency_key_sha256": key_hash,
                 "request_fingerprint": request_fingerprint,
-                "workbook_relative_path": f"instant_exports/attempts/{attempt_id}/workbook.xlsx",
-                "workbook_sha256": workbook_hash,
+                "workbook_relative_path": INSTANT_SNAPSHOT_NAMESPACE.workbook_relative_path(
+                    attempt_id
+                ),
+                "workbook_sha256": context["workbook_sha256"],
                 "rows": [
                     {k: v for k, v in row.items() if k not in {"observed_row_json"}}
                     | {"observed_row_sha256": hashlib.sha256(
@@ -1304,186 +923,74 @@ def create_instant_snapshot_export(
                     ).hexdigest()}
                     for row in captured_rows
                 ],
-                "elapsed_ms": round((mono() - started_monotonic) * 1000.0, 3),
-                "timings_ms": dict(timings),
+                "elapsed_ms": elapsed_ms,
+                "timings_ms": dict(context["timings"]),
             }
-            if mono() >= deadline:
-                raise InstantExportError("EXPORT_TIMEOUT", status=504)
-            record_raw = _json_bytes(record)
-            try:
-                _write_exclusive_bytes(record_path, record_raw)
-                _record_owner_file(owner, attempt_dir, "record.json")
-            except OSError as exc:
-                raise InstantExportError("EXPORT_REGISTRY_WRITE_FAILED", status=503) from exc
-            record_digest = hashlib.sha256(record_raw).hexdigest()
-            commit_payload = {
+
+        def build_commit(
+            context: Mapping[str, Any],
+            record: Mapping[str, Any],
+            record_digest: str,
+        ) -> Mapping[str, Any]:
+            return {
                 "schema_version": 2,
-                "kind": "instant_snapshot_commit",
-                "delivery_format": "instant_snapshot_commit_v2",
+                "kind": INSTANT_SNAPSHOT_NAMESPACE.commit_kind,
+                "delivery_format": INSTANT_SNAPSHOT_NAMESPACE.delivery_format,
                 "export_id": export_id,
                 "attempt_id": attempt_id,
                 "business_date": business_date,
                 "tenant_id": TENANT_ID,
                 "commodity_pool_id": POOL_ID,
-                "record_relative_path": f"instant_exports/attempts/{attempt_id}/record.json",
+                "record_relative_path": INSTANT_SNAPSHOT_NAMESPACE.record_relative_path(
+                    attempt_id
+                ),
                 "record_sha256": record_digest,
                 "workbook_relative_path": record["workbook_relative_path"],
-                "workbook_sha256": workbook_hash,
+                "workbook_sha256": context["workbook_sha256"],
                 "capture_sha256": capture_hash,
                 "idempotency_key_sha256": key_hash,
                 "request_fingerprint": request_fingerprint,
                 "source_snapshot_id": snapshot_id,
                 "row_count": len(captured_rows),
-                "completed_at": completed_at,
+                "completed_at": context["completed_at"],
                 "requested_at": requested_at,
-                "rendered_at": captured["rendered_at"],
+                "rendered_at": context["rendered_at"],
             }
-            try:
-                _write_exclusive_bytes(commit_path, _json_bytes(commit_payload))
-                directory_info = os.lstat(attempt_dir)
-                owner["directory_identity"] = {
-                    "device": int(getattr(directory_info, "st_dev", 0)),
-                    "inode": int(getattr(directory_info, "st_ino", 0)),
-                }
-                _record_owner_file(owner, attempt_dir, "commit.json")
-            except OSError as exc:
-                raise InstantExportError("EXPORT_REGISTRY_WRITE_FAILED", status=503) from exc
-            if mono() >= deadline:
-                raise InstantExportError("EXPORT_TIMEOUT", status=504)
-            gate = _publication_gate(
-                paths, deadline, mono,
-                owner={
-                    "pid": os.getpid(),
-                    "command": "instant-snapshot-export",
-                    "business_date": business_date,
-                    "export_id": export_id,
-                    "attempt_id": attempt_id,
-                },
-            )
-            if mono() >= deadline:
-                raise InstantExportError("EXPORT_TIMEOUT", status=504)
-            # Never link a candidate whose private ownership/files changed after staging.
-            if _owner_manifest_for_attempt(paths.run_dir, attempt_id) is None:
-                raise InstantExportError("EXPORT_PUBLISH_FAILED", status=503)
-            if _legacy_export_namespace_occupied(paths, export_id):
-                raise InstantExportError("EXPORT_NAME_CONFLICT", status=409)
-            if mono() >= deadline:
-                raise InstantExportError("EXPORT_TIMEOUT", status=504)
-            try:
-                os.link(commit_path, public_commit_path)
-            except FileExistsError as exc:
-                raise InstantExportError("EXPORT_NAME_CONFLICT", status=409) from exc
-            except OSError as exc:
-                raise InstantExportError("EXPORT_REGISTRY_WRITE_FAILED", status=503) from exc
-            public_commit_created = True
-            # The legacy namespace is retired, but a raced historical creator
-            # must still win without its public files being shadowed or moved.
-            if _legacy_export_namespace_occupied(paths, export_id):
-                raise InstantExportError("EXPORT_NAME_CONFLICT", status=409)
-            if mono() >= deadline:
-                raise InstantExportError("EXPORT_TIMEOUT", status=504)
-            verified = verify_snapshot_delivery(
-                export_id, business_date, runtime_root, fresh=True,
-                _publication_gate_held=True,
-            )
-            if (
-                not verified.get("available")
-                or str(verified.get("workbook_sha256") or "").lower() != workbook_hash
-            ):
-                raise InstantExportError("EXPORT_PUBLISH_FAILED", status=503)
-            if mono() >= deadline:
-                raise InstantExportError("EXPORT_TIMEOUT", status=504)
-            committed = True
-            return {
-                "export_id": export_id,
-                "business_date": business_date,
-                "reused": False,
-                "download_url": f"/dashboard/api/deliveries/snapshot/{export_id}?date={business_date}",
-                "record": _timed_record_view(
-                    record, timings, registration_started, started_perf
-                ),
-            }
-        except BaseException as exc:
-            revocation_written = False
-            if gate is not None and not committed and public_commit_created:
-                revocation_written = _write_revocation_marker(
-                    paths, export_id, attempt_id, business_date,
-                    "EXPORT_TIMEOUT" if isinstance(exc, InstantExportError) and exc.code == "EXPORT_TIMEOUT" else "EXPORT_FAILED",
-                )
-                revoked = False
-                try:
-                    # Only remove the exact inode published by this invocation;
-                    # a colliding replacement is never touched.
-                    if os.path.samefile(public_commit_path, commit_path):
-                        public_commit_path.unlink(missing_ok=True)
-                        revoked = not os.path.lexists(public_commit_path)
-                except OSError:
-                    pass
-                if not revoked:
-                    try:
-                        if os.path.samefile(public_commit_path, commit_path):
-                            revoked_dir = paths.run_dir / "quarantine" / "instant_exports" / "revoked"
-                            revoked_dir.mkdir(parents=True, exist_ok=True)
-                            os.replace(
-                                public_commit_path,
-                                revoked_dir / f"{export_id}.{secrets.token_hex(8)}.json",
-                            )
-                            revoked = not os.path.lexists(public_commit_path)
-                    except OSError:
-                        pass
-                if not revoked and not revocation_written:
-                    try:
-                        if os.path.samefile(public_commit_path, commit_path):
-                            # Last fail-closed option: make our public commit fact
-                            # invalid in place. A replaced inode is never modified.
-                            with commit_path.open("wb") as stream:
-                                stream.write(b'{"revoked":true}')
-                                stream.flush()
-                                os.fsync(stream.fileno())
-                    except OSError:
-                        pass
-            if not committed:
-                if (
-                    isinstance(exc, InstantExportError)
-                    and exc.code == "EXPORT_TIMEOUT"
-                    and gate is not None
-                    and public_commit_created
-                    and not revocation_written
-                ):
-                    # If every durable revocation mechanism failed and the
-                    # atomic commit is still valid, it is a real commit. Never
-                    # report a contradictory timeout for a downloadable result.
-                    try:
-                        still = verify_snapshot_delivery(
-                            export_id, business_date, runtime_root, fresh=True,
-                            _publication_gate_held=True,
-                        )
-                    except Exception:  # noqa: BLE001 - unknown must not become success
-                        still = {}
-                    if (
-                        still.get("available")
-                        and str(still.get("workbook_sha256") or "").lower() == workbook_hash
-                    ):
-                        committed = True
-                        return {
-                            "export_id": export_id,
-                            "business_date": business_date,
-                            "reused": False,
-                            "download_url": f"/dashboard/api/deliveries/snapshot/{export_id}?date={business_date}",
-                            "record": _timed_record_view(
-                                record, timings, registration_started, started_perf
-                            ),
-                        }
-                try:
-                    _quarantine_owned_attempt(paths.run_dir, attempt_id)
-                except OSError:
-                    pass
-            raise
-        finally:
-            if gate is not None:
-                gate.release()
+
+        timed_record = publish_delivery_attempt(
+            INSTANT_SNAPSHOT_NAMESPACE,
+            paths=paths,
+            runtime_root=runtime_root,
+            business_date=business_date,
+            export_id=export_id,
+            attempt_id=attempt_id,
+            requested_at=requested_at,
+            deadline=deadline,
+            monotonic=mono,
+            started_perf=started_perf,
+            started_monotonic=started_monotonic,
+            timings=timings,
+            error_cls=InstantExportError,
+            iso_now=lambda: _iso_now(wall_clock()),
+            write_workbook=write_workbook,
+            validate_written_file=validate_written_file,
+            build_record=build_record,
+            build_commit=build_commit,
+            verify_delivery=verify_snapshot_delivery,
+            publication_conflict_guard=lambda: _legacy_export_namespace_occupied(
+                paths, export_id
+            ),
+        )
+        return {
+            "export_id": export_id,
+            "business_date": business_date,
+            "reused": False,
+            "download_url": f"/dashboard/api/deliveries/snapshot/{export_id}?date={business_date}",
+            "record": timed_record,
+        }
     finally:
         lock.release()
+
 
 __all__ = [
     "InstantExportError",

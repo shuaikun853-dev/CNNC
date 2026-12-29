@@ -205,11 +205,12 @@ def test_only_final_not_same_paints_exact_f_solid_and_preserves_other_cells(tmp_
     identity = inspect_audit_workbook(out)
     assert identity.kind == "formal_final_v2" and identity.approval_allowed is False
     validate_formal_final_v2_fill(out)
-    # Old approval loaders reject both directions before any auth path.
+    # Old approval loaders now require a live FINALIZED registration even for
+    # formal_final_v2, so both directions reject this unregistered file.
     from scripts import approve_saas_audit_excel, reject_saas_audit_excel
-    with pytest.raises(ValueError, match="NEW_FORMAT_APPROVAL_FORBIDDEN"):
+    with pytest.raises(ValueError, match="FORMAL_ACTION_NOT_REGISTERED"):
         approve_saas_audit_excel.load_approve_candidates(out)
-    with pytest.raises(ValueError, match="NEW_FORMAT_APPROVAL_FORBIDDEN"):
+    with pytest.raises(ValueError, match="FORMAL_ACTION_NOT_REGISTERED"):
         reject_saas_audit_excel.load_reject_candidates(out)
 
 
@@ -316,23 +317,11 @@ def test_review_writer_renamed_reject_blocked_before_auth_and_approve_matches_re
     assert identity.evidence == "review_marker"
     assert identity.approval_allowed is True
 
-    # Reference production baseline selected exactly these five legacy-approve
-    # candidates (F2 yellow is excluded).  Its manifest digest is pinned so a
-    # 改名 cannot add/remove a candidate or change the locked action set.
-    approved = approve_saas_audit_excel.load_approve_candidates(renamed)
-    assert [(item.v_commodity_id, item.sku_id) for item in approved] == [
-        ("v2", "sku2"),
-        ("v3", "sku3"),
-        ("v4", "sku4"),
-        ("v5", "sku5"),
-        ("v6", "sku6"),
-    ]
-    assert len(approved) == 5
-    assert approve_saas_audit_excel.candidate_manifest_sha256(approved) == (
-        "3e9062630f7b03f5e648fee597282e5e631d137524c89e95062bd8a02edea7bf"
-    )
-
-    with pytest.raises(ValueError, match="REVIEW_NOT_FINAL"):
+    # fix06: historical review tables are not formal registrations; neither
+    # direction may select rows from an unregistered review, even after rename.
+    with pytest.raises(ValueError, match="FORMAL_ACTION_NOT_REGISTERED"):
+        approve_saas_audit_excel.load_approve_candidates(renamed)
+    with pytest.raises(ValueError, match="FORMAL_ACTION_NOT_REGISTERED"):
         reject_saas_audit_excel.load_reject_candidates(renamed)
 
     calls = {"curl": 0, "auth": 0}
@@ -348,7 +337,7 @@ def test_review_writer_renamed_reject_blocked_before_auth_and_approve_matches_re
 
     monkeypatch.setattr(reject_saas_audit_excel, "load_curl_command", forbidden)
     monkeypatch.setattr(reject_saas_audit_excel, "AuthManager", ForbiddenAuth)
-    with pytest.raises(ValueError, match="REVIEW_NOT_FINAL"):
+    with pytest.raises(ValueError, match="FORMAL_ACTION_NOT_REGISTERED"):
         reject_saas_audit_excel.run_main(
             [
                 "--input-xlsx",

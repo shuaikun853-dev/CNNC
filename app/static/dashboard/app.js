@@ -684,7 +684,15 @@
       }
       return res.json || {};
     }
-    return { post, refresh };
+    // Preserve the HTTP status for callers that must distinguish 200 from 202
+    // or an HTTP error carrying a misleading body.  Existing refresh() callers
+    // keep their old semantics untouched.
+    async function refreshWithStatus(path, body) {
+      const res = await fetchJson(path, { method: "POST", headers: actionHeaders(), body: JSON.stringify(body || {}) });
+      const status = res && typeof res.status === "number" ? res.status : 0;
+      return { status, ok: status === 200, json: (res && res.json) || null };
+    }
+    return { post, refresh, refreshWithStatus };
   }
 
   let drawerJob = null;
@@ -997,27 +1005,12 @@
   // 纯 DOM,幂等:summary 重刷(render)反复调用也不闪文案;finalized 后区域隐藏
   // 仍由 renderFinal 管,这里只负责"操作台不可用/进行中/hydration 未完成/可点"四态。
   function updateCloseoutUI() {
-    const btn = $("#closeout-btn");
-    if (!btn) return;
     const forceBtn = $("#force-closeout-btn");
     const force = forceCloseoutAvailability(lastFinalStatus);
     if (forceBtn) forceBtn.style.display = force.visible ? "" : "none";
-    if (opsUnavailable) {
-      // R3 P2-1:操作台不可用是最高优先级——按钮语义是"人工可发起收口",此时必不
-      // 可能发起;收口运行态由阶段卡 overlay 传达,按钮只需不可点+说明原因。
-      btn.disabled = true;
-      if (btn.textContent !== "操作台不可用") btn.textContent = "操作台不可用";
-    } else if (closeoutUIRunning()) {
-      btn.disabled = true;
-      if (btn.textContent !== "收口中…") btn.textContent = "收口中…";
-    } else if (!(closeoutSummarySeen && closeoutActionsSeen)) {
-      btn.disabled = true;   // hydration 未完成:不得出现可点击"立即收口"
-      if (btn.textContent !== "检查收口状态…") btn.textContent = "检查收口状态…";
-    } else {
-      btn.disabled = false;
-      if (btn.textContent !== "立即收口") btn.textContent = "立即收口";
-    }
     if (!forceBtn) return;
+    // The visible ordinary-closeout button is removed.  This function still
+    // owns the force-closeout button's four states independently of that node.
     if (opsUnavailable) {
       forceBtn.disabled = true;
       forceBtn.textContent = "操作台不可用";
@@ -1203,33 +1196,6 @@
     });
     const rebuildCancel = $("#btn-rebuild-cancel");
     if (rebuildCancel) rebuildCancel.addEventListener("click", hideRebuildConfirm);
-
-    const closeoutBtn = $("#closeout-btn");
-    if (closeoutBtn) closeoutBtn.addEventListener("click", async () => {
-      const st = $("#closeout-status");
-      // 双击/在途兜底:按钮态由 closeoutRunning 权威驱动(服务端 409 亦有 ACTION_IN_FLIGHT)
-      if (closeoutUIRunning() || closeoutBtn.disabled) return;
-      closeoutActionInFlight = true;   // POST 202 已接受→poll 到终态前保持"收口中…"
-      updateCloseoutUI();
-      if (st) st.textContent = "";
-      try {
-        const client = getActionClient();
-        if (!client) { if (st) st.textContent = "操作台不可用"; return; }
-        const res = await client.post("/dashboard/api/actions/closeout", { business_date: businessDate });
-        if (res.error && res.error.code === "ACTION_IN_FLIGHT") {
-          // 409:已有在途收口,同步真实状态为"正在收口",不当失败处理
-          refreshCloseoutActions();
-        }
-        if (st) st.textContent = actionOutcomeText("closeout", res);
-      } catch (e) {
-        if (st) st.textContent = "收口请求失败,请稍后重试";
-      } finally {
-        closeoutActionInFlight = false;   // action client post 已轮询到终态才 resolve
-        refreshCloseoutActions();   // 终态后立即刷新权威列表,马上清掉 backendRunning(FAILED/BLOCKED 不多等一轮轮询)
-        updateCloseoutUI();
-        ctl.run();   // 完成后刷新一次 summary
-      }
-    });
 
     const forceCloseoutBtn = $("#force-closeout-btn");
     if (forceCloseoutBtn) forceCloseoutBtn.addEventListener("click", () => {
@@ -2250,11 +2216,11 @@
     if (invalid && p.server_time) detail += " · 最后成功服务时间 " + fmtShanghaiDateTime(p.server_time);
     const d = p.delivery || {};
     const f = d.final || {};
-    const s = d.snapshot || {};
+    const s = d.early || d.snapshot || {};
     let filesText = f.available
       ? ("正式表：已校验 FINALIZED/冻结/登记/清单/文件哈希 · " + String(f.mode || "normal") + (f.attention ? (" · 注意 " + f.attention) : ""))
       : ("正式表：" + (f.available === false ? (f.state || "不可用") : "尚未生成"));
-    filesText += " ｜ 快照：" + (s.available ? ("已验证 " + String(s.row_count == null ? "?" : s.row_count) + " 行") : (s.state === "NONE" ? "尚无" : String(s.reason_code || "不可用")));
+    filesText += " ｜ 临时提前出表：" + (s.available ? ("已验证 " + String(s.row_count == null ? "?" : s.row_count) + " 行") : (s.state === "NONE" ? "尚无" : String(s.reason_code || "不可用")));
     const h = p.handoff || {};
     if (h.state && h.state !== "NONE") {
       filesText += " ｜ 18点交接：" + h.state + (h.reason_code ? ("（" + h.reason_code + "）") : "");
@@ -2265,7 +2231,7 @@
     return {
       growthText, tone, detail, filesText,
       finalUrl: f.available && f.delivery_id ? ("/dashboard/api/deliveries/formal/" + encodeURIComponent(f.delivery_id) + "?date=" + encodeURIComponent(p.business_date || "")) : "",
-      snapshotUrl: s.available && s.delivery_id ? ("/dashboard/api/deliveries/snapshot/" + encodeURIComponent(s.delivery_id) + "?date=" + encodeURIComponent(p.business_date || "")) : "",
+      snapshotUrl: s.available && s.delivery_id ? ("/dashboard/api/deliveries/early/" + encodeURIComponent(s.delivery_id) + "?date=" + encodeURIComponent(p.business_date || "")) : "",
       hasFinal: Boolean(f.available), hasSnapshot: Boolean(s.available),
     };
   }
@@ -2313,16 +2279,25 @@
   });
 
   let instantExportInFlight = false;
+  function isValidEarlyDownloadUrl(url) {
+    return typeof url === "string" &&
+      /^\/dashboard\/api\/deliveries\/early\/[A-Za-z0-9_-]+\?date=\d{4}-\d{2}-\d{2}$/.test(url);
+  }
+  function earlyExportSucceeded(result) {
+    return Boolean(result && result.status === 200 && result.ok === true &&
+      result.json && result.json.ok === true &&
+      isValidEarlyDownloadUrl(result.json.download_url));
+  }
   function updateInstantExportUI() {
     const btn = $("#instant-export-btn");
     if (!btn) return;
     if (instantExportInFlight) {
-      btn.disabled = true; btn.textContent = "正在生成当前快照…";
+      btn.disabled = true; btn.textContent = "正在生成临时提前出表…";
     } else if (!actionClient || opsUnavailable) {
       btn.disabled = true; btn.textContent = "操作台不可用";
     } else {
       btn.disabled = false;
-      btn.textContent = "立即出表（当前快照）";
+      btn.textContent = "临时提前出表";
     }
   }
   async function instantExportClick() {
@@ -2332,33 +2307,47 @@
     if (!client) { if (st) st.textContent = "操作台不可用"; return; }
     instantExportInFlight = true;
     updateInstantExportUI();
-    if (st) st.textContent = "正在读取同一提交点的当前结果并生成快照…";
+    if (st) st.textContent = "正在读取同一提交点的权威投影并生成临时提前出表…";
     try {
-      const key = "ui-instant-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
-      const res = await client.refresh("/dashboard/api/instant-exports", {
+      const key = "ui-early-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
+      const res = await client.refreshWithStatus("/dashboard/api/early-exports", {
         business_date: businessDate || requestedBusinessDate || undefined,
         idempotency_key: key,
-        snapshot_requested: true,
+        early_export_requested: true,
       });
-      if (res && res.ok === false) {
-        if (st) st.textContent = "未生成快照：" + (res.message || res.error_code || "未知错误");
-        return;
-      }
-      if (res && res.download_url) {
-        if (st) st.textContent = "当前快照已生成并可下载（" + (res.row_count == null ? "?" : res.row_count) + " 行；不可审批）";
-        // Navigate only to the server-returned controlled delivery URL.
+      if (earlyExportSucceeded(res)) {
+        const body = res.json;
+        if (st) {
+          const counts = body.counts || {};
+          st.textContent = "临时提前出表已生成并可下载（" +
+            (body.row_count == null ? "?" : body.row_count) + " 行；A/B/C=" +
+            (counts.A == null ? "?" : counts.A) + "/" +
+            (counts.B == null ? "?" : counts.B) + "/" +
+            (counts.C == null ? "?" : counts.C) + "）";
+        }
+        // Only this validated HTTP 200 + body.ok + controlled URL branch downloads,
+        // and it triggers exactly one navigation.
         const a = document.createElement("a");
-        a.href = res.download_url;
+        a.href = body.download_url;
         a.download = "";
         document.body.appendChild(a);
         a.click();
         a.remove();
         liveSync.wake("after-export");
       } else if (st) {
-        st.textContent = "未收到可下载结果；未将该响应当作成功";
+        const status = res && res.status;
+        const body = (res && res.json) || {};
+        if (status === 202) {
+          st.textContent = "临时提前出表尚未完成（HTTP 202）；未提示成功、未下载";
+        } else if (body.ok === true) {
+          st.textContent = "临时提前出表响应缺少有效受控下载地址；未提示成功、未下载";
+        } else {
+          st.textContent = "未生成临时提前出表：" +
+            (body.message || body.error_code || ("HTTP " + (status || "错误")));
+        }
       }
     } catch (e) {
-      if (st) st.textContent = "生成当前快照失败，请稍后重试";
+      if (st) st.textContent = "生成临时提前出表失败，请稍后重试";
     } finally {
       instantExportInFlight = false;
       updateInstantExportUI();
@@ -2563,7 +2552,7 @@
     createActionClient, actionOutcomeText, cnncStatusText, renderCnncAuth, cnncAuthView,
     cnncLoginTaskView, cnncReminderView,
     createLiveSyncController, liveFactsView, renderLiveFacts, createLiveFetcher, sfDelayMs,
-    updateInstantExportUI, instantExportClick,
+    updateInstantExportUI, instantExportClick, isValidEarlyDownloadUrl, earlyExportSucceeded,
     cnncLoginNoticeText, cnncCurlRefreshNoticeText,
     fmtShanghaiDateTime, createCnncAuthFetcher,
     piStatusText, piStatusWord, piWorkingTreeText, renderProductionIdentity,

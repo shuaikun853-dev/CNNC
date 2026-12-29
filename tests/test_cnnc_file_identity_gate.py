@@ -97,7 +97,7 @@ def test_bind_new_layout_identity_and_reject_both_legacy_actions(
     assert classified.evidence == "embedded_marker"
     assert classified.approval_allowed is False
     for action in (approve.load_approve_candidates, reject.load_reject_candidates):
-        with pytest.raises(ValueError, match="NEW_FORMAT_APPROVAL_FORBIDDEN"):
+        with pytest.raises(ValueError, match="FORMAL_ACTION_NOT_REGISTERED"):
             action(renamed)
 
 
@@ -131,7 +131,7 @@ def test_missing_or_conflicting_marker_fails_closed(tmp_path: Path):
     with pytest.raises(identity.WorkbookIdentityError) as raised:
         identity.inspect_audit_workbook(path)
     assert raised.value.code == "IDENTITY_MARKER_MISSING"
-    with pytest.raises(ValueError, match="IDENTITY_MARKER_MISSING"):
+    with pytest.raises(ValueError, match="FORMAL_ACTION_NOT_REGISTERED"):
         approve.load_approve_candidates(path)
 
     conflicting = _new_layout_workbook(identity.KIND_PROGRESS_SNAPSHOT)
@@ -167,9 +167,13 @@ def test_unknown_and_corrupt_files_fail_closed(tmp_path: Path):
 def test_legacy_gold_candidates_counts_hashes_and_reauthorization_are_unchanged(
     tmp_path: Path,
 ):
+    from tests.test_fix06_approval_gate import _register
+
     path = _legacy_gold(tmp_path)
-    approved = approve.load_approve_candidates(path)
-    rejected = reject.load_reject_candidates(path)
+    root = tmp_path / "registration_runtime"
+    _register(root, day="2026-12-21", workbook_bytes=path.read_bytes())
+    approved = approve.load_approve_candidates(path, runtime_root=root)
+    rejected = reject.load_reject_candidates(path, runtime_root=root)
     assert [item.as_payload_item() for item in approved] == [
         {"vCommodityId": "101", "skuId": "sku-clear", "modelAuditResult": "1"}
     ]
@@ -198,6 +202,8 @@ def test_legacy_gold_candidates_counts_hashes_and_reauthorization_are_unchanged(
 
 
 def test_six_digit_legacy_fill_is_not_silently_promoted(tmp_path: Path):
+    from tests.test_fix06_approval_gate import _register
+
     path = tmp_path / "six-digit.xlsx"
     workbook = Workbook()
     workbook.active.title = "summary"
@@ -218,9 +224,11 @@ def test_six_digit_legacy_fill_is_not_silently_promoted(tmp_path: Path):
     # The six-digit input keeps its existing meaning: it is not promoted to
     # the historical FFFFC7CE reject boundary, while the legacy approve rule
     # (not red/yellow) still classifies it exactly as before.
-    assert approve.load_approve_candidates(path)[0].sku_id == "sku-red"
+    root = tmp_path / "registration_runtime"
+    _register(root, day="2026-12-21", workbook_bytes=path.read_bytes())
+    assert approve.load_approve_candidates(path, runtime_root=root)[0].sku_id == "sku-red"
     with pytest.raises(ValueError, match="no reject candidates"):
-        reject.load_reject_candidates(path)
+        reject.load_reject_candidates(path, runtime_root=root)
 
 
 @pytest.mark.parametrize("kind", [identity.KIND_PROGRESS_SNAPSHOT, identity.KIND_FORMAL_FINAL_V2])
@@ -243,6 +251,6 @@ def test_new_layout_stops_before_any_cURL_or_auth_constructor(tmp_path, monkeypa
     for module in (approve, reject):
         monkeypatch.setattr(module, "load_curl_command", forbidden)
         monkeypatch.setattr(module, "AuthManager", ForbiddenAuth)
-        with pytest.raises(ValueError, match="NEW_FORMAT_APPROVAL_FORBIDDEN"):
+        with pytest.raises(ValueError, match="FORMAL_ACTION_NOT_REGISTERED"):
             module.run_main(["--input-xlsx", str(path), "--curl-file", str(tmp_path / "x.curl")])
     assert calls == {"curl": 0, "auth": 0, "open": 0}
